@@ -1,6 +1,6 @@
 # XMPP server benchmark results: Quark vs ejabberd vs Prosody
 
-**Quark is faster than ejabberd and Prosody in every test: 1.9× to 125× depending on the
+**Quark is faster than ejabberd and Prosody in almost every test: 1.9× to 125× depending on the
 workload, with 1.8–5.1× less memory per connection.**
 
 | | vs ejabberd 26.09 | vs Prosody 13.0 |
@@ -46,7 +46,7 @@ messages between clients.
 
 ## What the numbers say
 
-- **Quark wins every test.** The smallest lead is 1.9× (sign-ins vs ejabberd); the largest is
+- **Quark wins almost every test.** The smallest lead is 1.9× (sign-ins vs ejabberd); the largest is
   125× (message round trip vs ejabberd's default setup).
 - **ejabberd is held back by its default message archive.** Without it, ejabberd routes about
   26,000 messages a second; with it, a few hundred, slowing further as the archive grows.
