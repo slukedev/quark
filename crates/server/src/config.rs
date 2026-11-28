@@ -656,6 +656,24 @@ fn default_renew_days() -> u32 {
 }
 
 /// Whether `url` may be fetched over plain HTTP: only a test server on this machine.
+/// `http.public_url` without a trailing slash, or None when empty. It's the start of every upload
+/// and invite link, so anything a client couldn't put a path after is refused.
+fn normalize_public_url(u: &str) -> Result<Option<String>, ConfigError> {
+    let u = u.trim().trim_end_matches('/');
+    if u.is_empty() {
+        return Ok(None);
+    }
+    let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"));
+    let authority = rest.map(|r| r.split('/').next().unwrap_or_default());
+    let ok = authority.is_some_and(|a| !a.is_empty() && !a.contains('@')) && !u.contains(['?', '#', ' ', '\t', '"', '<', '>', '\\']);
+    if !ok {
+        return Err(ConfigError::Invalid(format!(
+            "http.public_url: \"{u}\" isn't a base address like https://chat.example.com or https://chat.example.com:5443."
+        )));
+    }
+    Ok(Some(u.to_string()))
+}
+
 pub(crate) fn local_test_url(url: &str) -> bool {
     url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")
 }
@@ -896,6 +914,9 @@ impl Config {
             }
             self.acme.email = (!e.is_empty()).then(|| e.to_string());
         }
+        if let Some(u) = self.http.public_url.take() {
+            self.http.public_url = normalize_public_url(&u)?;
+        }
         if !(1..=60).contains(&self.acme.renew_days) {
             return Err(ConfigError::Invalid("acme.renew_days must be between 1 and 60.".into()));
         }
@@ -912,7 +933,8 @@ impl Config {
     /// Applies environment overrides, for containers: `QUARK_DOMAIN` (comma separated) adds
     /// domains, `QUARK_ADMINS` adds admins to them, `QUARK_DATA_DIR` and `QUARK_CERT_DIR` move
     /// the data and the certificates, `QUARK_LISTEN_HTTPS` and `QUARK_PROXY_PROTOCOL` set
-    /// `listen.https` and `listen.proxy_protocol` (comma separated), `QUARK_ACME` turns ACME on
+    /// `listen.https` and `listen.proxy_protocol` (comma separated), `QUARK_PUBLIC_URL` sets
+    /// `http.public_url`, `QUARK_ACME` turns ACME on
     /// with a directory (`letsencrypt`, `letsencrypt-staging`, a URL) or `off`,
     /// `QUARK_ACME_EMAIL` sets its contact, `QUARK_TURN_UDP_BIND` sets `turn.udp_bind`, and
     /// `QUARK_TURN_EXTERNAL_IP` sets `turn.external_ip` (in a container the relay can't see the
@@ -937,6 +959,9 @@ impl Config {
                         .map_err(|_| ConfigError::Invalid(format!("QUARK_LISTEN_HTTPS: \"{a}\" isn't an address like [::]:5443.")))
                 })
                 .collect::<Result<_, _>>()?;
+        }
+        if let Some(url) = env("QUARK_PUBLIC_URL") {
+            self.http.public_url = Some(url);
         }
         if let Some(list) = env("QUARK_PROXY_PROTOCOL") {
             self.listen.proxy_protocol = list
@@ -1212,6 +1237,22 @@ mod tests {
         assert_eq!(Config::parse("", Path::new("x")).unwrap().update.auto, AutoUpdate::Notify);
         assert!(Config::parse("[update]\nauto = \"sometimes\"\n", Path::new("x")).is_err());
         assert!(Config::parse("[update]\nreleases_url = \"http://evil.test/\"\n", Path::new("x")).is_err());
+    }
+
+    #[test]
+    fn public_urls_are_checked_and_trimmed() {
+        let c = Config::parse("[http]\npublic_url = \" https://chat.example.com:5443/ \"\n", Path::new("x")).unwrap();
+        assert_eq!(c.http.public_url.as_deref(), Some("https://chat.example.com:5443"));
+        let c = Config::parse("[http]\npublic_url = \"\"\n", Path::new("x")).unwrap();
+        assert_eq!(c.http.public_url, None);
+        for bad in ["chat.example.com", "https://", "https:///x", "ftp://chat.example.com", "https://a.test/?x=1", "https://me@a.test"] {
+            assert!(Config::parse(&format!("[http]\npublic_url = \"{bad}\"\n"), Path::new("x")).is_err(), "{bad}");
+        }
+        let mut c = Config::parse("", Path::new("x")).unwrap();
+        c.apply_env(|k| (k == "QUARK_PUBLIC_URL").then(|| "https://chat.example.com/".into())).unwrap();
+        assert_eq!(c.http.public_url.as_deref(), Some("https://chat.example.com"));
+        let mut c = Config::parse("", Path::new("x")).unwrap();
+        assert!(c.apply_env(|k| (k == "QUARK_PUBLIC_URL").then(|| "chat.example.com:443".into())).is_err());
     }
 
     #[test]
