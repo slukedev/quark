@@ -31,6 +31,10 @@ pub static MIGRATION: Migration = Migration {
 
 /// How long a token stays valid.
 pub const LIFETIME_MS: i64 = 30 * 86_400_000;
+/// Devices one account keeps tokens for. Every sign-in may name a new device, so without a cap
+/// one account could grow the table without end; past it, the device issued a token longest
+/// ago signs in with its password again.
+pub const MAX_DEVICES: usize = 64;
 
 #[derive(Clone)]
 pub struct FastTokens {
@@ -62,6 +66,11 @@ impl FastTokens {
                         previous_mechanism = CASE WHEN used THEN mechanism ELSE previous_mechanism END,
                         token = excluded.token, expires = excluded.expires, mechanism = excluded.mechanism, used = 0",
                     params![h, u, a, m, t.as_bytes(), expires],
+                )?;
+                tx.execute(
+                    "DELETE FROM fast_tokens WHERE host = ?1 AND user = ?2 AND agent NOT IN
+                       (SELECT agent FROM fast_tokens WHERE host = ?1 AND user = ?2 ORDER BY expires DESC, agent LIMIT ?3)",
+                    params![h, u, MAX_DEVICES as i64],
                 )
             })
             .await?;
@@ -187,6 +196,18 @@ mod tests {
         let (t2, _) = s.issue("a.test", "sam", "phone", "HT-SHA-256-NONE").await.unwrap();
         assert_eq!(valid(&s).await, vec![t2.into_bytes()]);
         assert!(!valid(&s).await.contains(&t1.into_bytes()));
+    }
+
+    #[tokio::test]
+    async fn an_account_keeps_tokens_for_so_many_devices() {
+        let s = store().await;
+        let mut last = String::new();
+        for i in 0..MAX_DEVICES + 10 {
+            last = s.issue("a.test", "sam", &format!("device-{i}"), "HT-SHA-256-NONE").await.unwrap().0;
+        }
+        let tokens = valid(&s).await;
+        assert_eq!(tokens.len(), MAX_DEVICES);
+        assert!(tokens.contains(&last.into_bytes()), "the newest device keeps its token");
     }
 
     #[tokio::test]

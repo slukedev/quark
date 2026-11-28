@@ -547,7 +547,7 @@ impl Negotiation {
                     None => None,
                 };
                 let ua = el.get_child("user-agent", ns::SASL2);
-                let agent_id = ua.and_then(|u| u.attr("id")).map(str::to_string);
+                let agent_id = ua.and_then(|u| u.attr("id")).filter(|id| id.len() <= 256).map(str::to_string);
                 let fast = el.get_child("fast", ns::FAST);
                 let request = el.get_child("request-token", ns::FAST);
                 // A token request is checked before authenticating (XEP-0484 §3.2, §4.1): it
