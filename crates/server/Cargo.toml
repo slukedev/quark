@@ -34,19 +34,19 @@ clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"
 hickory-resolver = "0.26"
-hmac = "0.13"
+hmac = "0.12"
 if-addrs = "0.15"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = "2"
 lru = "0.19"
 idna = "1"
-md-5 = "0.11"
+md-5 = "0.10"
 crc32fast = "1"
 dashmap = "6"
 miniz_oxide = "0.8"
 parking_lot = "0.12"
-pbkdf2 = "0.13"
+pbkdf2 = "0.12"
 rand = "0.10"
 rcgen = "0.14"
 rusqlite = { version = "0.43", features = ["bundled"] }
@@ -59,8 +59,8 @@ serde = { version = "1", features = ["derive"] }
 stringprep = "0.1"
 socket2 = { version = "0.6", features = ["all"] }
 serde_json = "1"
-sha1 = "0.11"
-sha2 = "0.11"
+sha1 = "0.10"
+sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use rand::Rng;
 use serde::Serialize;
@@ -94,7 +94,7 @@ impl ScramHash {
     pub fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
         macro_rules! mac {
             ($h:ty) => {{
-                let mut m = <Hmac<$h> as KeyInit>::new_from_slice(key).expect("HMAC takes keys of any length");
+                let mut m = <Hmac<$h> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length");
                 m.update(data);
                 m.finalize().into_bytes().to_vec()
             }};

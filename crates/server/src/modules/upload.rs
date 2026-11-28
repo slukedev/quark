@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::{Hmac, Mac};
 use quark_core::stanza::{error_reply, iq_result, IqType};
 use quark_core::{ns, Condition, Element, ErrorType, Jid, StanzaError};
 use rand::Rng;
