@@ -10,12 +10,11 @@ use crate::common;
 use std::time::Duration;
 
 use base64::Engine;
-use common::{admin, admin_ok};
+use common::{admin, admin_ok, password};
 use quark_testkit::quark_core::{ns, Element};
 use quark_testkit::{http_request, presence, Client, HttpResponse, Options, TestServer, DOMAIN};
 use serde_json::{json, Value};
 
-const PW: &str = "password-1";
 const LEGACY: &str = "eu.siacs.conversations.axolotl";
 const LEGACY_DEVICES: &str = "eu.siacs.conversations.axolotl.devicelist";
 const V2: &str = "urn:xmpp:omemo:2";
@@ -36,14 +35,14 @@ fn jid(user: &str) -> String {
 async fn server(users: &[&str]) -> anyhow::Result<TestServer> {
     let s = TestServer::start().await?;
     for u in users {
-        s.add_user(u, PW).await?;
+        s.add_user(u, password()).await?;
     }
     Ok(s)
 }
 
 /// Signs in and goes online with caps listing `features`, as an OMEMO client does.
 async fn online(s: &TestServer, user: &str, resource: &str, features: &[&str]) -> anyhow::Result<Client> {
-    let mut c = s.login_as(user, PW, resource).await?;
+    let mut c = s.login_as(user, password(), resource).await?;
     c.iq_get(None, Element::new("query", ns::ROSTER)).await?;
     let caps = c.caps(features);
     c.send(&presence(None, None).child(caps)).await?;
@@ -327,7 +326,7 @@ async fn device_list_changes_reach_contacts_and_own_devices_that_ask() -> anyhow
 
     // Bob coming online again gets the last device lists (XEP-0163 §6.2).
     bob.close().await?;
-    let mut bob = s.login_as("bob", PW, "desk").await?;
+    let mut bob = s.login_as("bob", password(), "desk").await?;
     let caps = bob.caps(&NOTIFY);
     bob.send(&presence(None, None).child(caps)).await?;
     bob.expect(|e| event_list(e, V2_DEVICES).is_some()).await?;
@@ -392,7 +391,7 @@ async fn bundles_too_big_for_a_node_are_refused() -> anyhow::Result<()> {
     // Stanzas may be bigger than one item, so the item limit is what answers.
     let o = Options { extra_config: "[limits]\nc2s_stanza_bytes = 1048576\nc2s_bytes_per_sec = 100000000\n".into(), ..Options::default() };
     let s = TestServer::start_with(o).await?;
-    s.add_user("alice", PW).await?;
+    s.add_user("alice", password()).await?;
     let mut alice = online(&s, "alice", "phone", &[]).await?;
     let huge = Element::new("bundle", V2).text_child("ik", V2, "A".repeat(300 * 1024));
     let r = alice.iq_set(None, publish(V2_BUNDLES, Some("1"), huge, &BUNDLE_OPTIONS)).await?;
@@ -403,7 +402,7 @@ async fn bundles_too_big_for_a_node_are_refused() -> anyhow::Result<()> {
 /// A second server, remote.example, with Zed, each routed to the other.
 async fn remote_peer(s: &TestServer) -> anyhow::Result<TestServer> {
     let r = TestServer::start_with(Options { domain: Some("remote.example".into()), ..Default::default() }).await?;
-    r.add_user("zed", PW).await?;
+    r.add_user("zed", password()).await?;
     s.route(r.domain(), &r.s2s().to_string())?;
     r.route(s.domain(), &s.s2s().to_string())?;
     Ok(r)
@@ -559,7 +558,7 @@ async fn encrypted_messages_without_a_body_are_stored_archived_and_copied() -> a
     assert!(has_encrypted(inner));
 
     // Bob was offline: it waits for him, with the time it was sent.
-    let mut bob = s.online("bob", PW, "desk").await?;
+    let mut bob = s.online("bob", password(), "desk").await?;
     let m = bob.expect(|e| e.name() == "message" && has_encrypted(e)).await?;
     assert!(m.has_child("delay", ns::DELAY));
     assert!(m.get_child("body", ns::CLIENT).is_none());
@@ -595,7 +594,7 @@ async fn a_plain_client_beside_an_omemo_one_gets_only_what_it_can_show() -> anyh
     let mut alice = online(&s, "alice", "phone", &NOTIFY).await?;
     let mut phone = online(&s, "bob", "phone", &NOTIFY).await?;
     ok(&phone.iq_set(None, Element::new("enable", ns::CARBONS)).await?)?;
-    let mut plain = s.login_as("bob", PW, "trillian").await?;
+    let mut plain = s.login_as("bob", password(), "trillian").await?;
     ok(&plain.iq_set(None, Element::new("session", ns::SESSION)).await?)?;
     plain.iq_get(None, Element::new("query", ns::ROSTER)).await?;
     plain.send(&presence(None, None)).await?;
@@ -725,7 +724,7 @@ async fn dashboard_post(s: &TestServer, path: &str, cookie: Option<&str>, v: &Va
 }
 
 async fn dashboard_session(s: &TestServer, user: &str) -> String {
-    let r = dashboard_post(s, "/dashboard/api/session", None, &json!({ "jid": user, "password": PW })).await;
+    let r = dashboard_post(s, "/dashboard/api/session", None, &json!({ "jid": user, "password": password() })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     r.header("set-cookie").expect("a cookie").split(';').next().unwrap_or_default().to_string()
 }
@@ -739,7 +738,7 @@ async fn dashboard_call(s: &TestServer, cookie: &str, cmd: &str, args: Value) ->
 #[tokio::test]
 async fn the_dashboard_lets_members_manage_only_their_own_devices() -> anyhow::Result<()> {
     let s = server(&["sam", "kim"]).await?;
-    s.add_admin("root", PW).await?;
+    s.add_admin("root", password()).await?;
     let mut kim = online(&s, "kim", "phone", &[]).await?;
     publish_v2(&mut kim, 9, &[(9, None)]).await?;
     let mut sam = online(&s, "sam", "phone", &[]).await?;

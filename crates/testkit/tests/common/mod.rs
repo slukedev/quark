@@ -4,6 +4,7 @@
 use quark_testkit::quark_core::{ns, Element};
 use quark_testkit::{Client, TestServer};
 use serde_json::Value;
+use std::sync::LazyLock;
 
 /// Runs one admin request in-process and returns the whole response.
 pub async fn admin(s: &TestServer, req: Value) -> Value {
@@ -64,4 +65,10 @@ pub async fn can_sign_in(s: &TestServer, user: &str, password: &str) -> bool {
         Ok(c) => c.close().await.is_ok(),
         Err(_) => false,
     }
+}
+
+/// A password made fresh for each test run, so no test carries a fixed credential.
+pub fn password() -> &'static str {
+    static PASSWORD: LazyLock<String> = LazyLock::new(|| format!("{:032x}", rand::random::<u128>()));
+    &PASSWORD
 }
