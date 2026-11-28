@@ -295,6 +295,10 @@ pub struct S2sSection {
     /// Incoming server connections at once.
     #[serde(default = "default_s2s_incoming")]
     pub max_incoming: usize,
+    /// Other servers being connected to or linked with at once. Every new domain a message
+    /// names starts a link, so without a cap one account could use up the server's sockets.
+    #[serde(default = "default_s2s_outgoing")]
+    pub max_outgoing: usize,
     /// Seconds to reach another server and sign in before giving up on it.
     #[serde(default = "default_s2s_timeout")]
     pub timeout_secs: u64,
@@ -314,6 +318,7 @@ impl Default for S2sSection {
             dialback_secret: None,
             retry_secs: default_s2s_retry(),
             max_incoming: default_s2s_incoming(),
+            max_outgoing: default_s2s_outgoing(),
             timeout_secs: default_s2s_timeout(),
         }
     }
@@ -743,6 +748,9 @@ fn default_s2s_retry() -> u64 {
     60
 }
 fn default_s2s_incoming() -> usize {
+    2000
+}
+fn default_s2s_outgoing() -> usize {
     2000
 }
 fn default_s2s_timeout() -> u64 {

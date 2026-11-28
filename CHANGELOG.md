@@ -56,6 +56,10 @@
   the client timed out. Behind a TCP proxy (`listen.proxy_protocol`, Fly.io) links stay on 443.
 - Without a TLS listener of its own or `http.public_url`, Quark says at startup that links
   assume a TLS proxy on port 443.
+- Links to other servers are capped (`s2s.max_outgoing`, 2000 by default). Each new domain a
+  message names starts one, so an account could open connections until the server ran out of
+  sockets for everyone; past the cap, messages to servers not yet linked bounce with a "try
+  again later" error.
 
 ## 0.3.0 - 2026-11-28
 

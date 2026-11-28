@@ -97,6 +97,8 @@ require_valid_certs = false   # true: only servers whose certificate verifies (n
 idle_secs = 900
 blocked = ["spam.example"]
 allow_networks = []           # private networks other servers may be found at through DNS, e.g. ["10.0.0.0/8"]
+max_incoming = 2000           # connections other servers open to this one, at once
+max_outgoing = 2000           # other servers this one connects to at once; past it, messages to new ones bounce
 
 [s2s.routes]                  # fixed addresses instead of DNS (always followed, private ones too)
 "chat.internal" = "10.0.0.5:5269"   # or "tls://10.0.0.5:5270" for direct TLS
