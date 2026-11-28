@@ -57,14 +57,31 @@ domain parts).
   calls: { on: boolean, host: string },
   // Quark's own: the push app server (docs/config.md#push-app-server). Off by default.
   pushServer: { on: boolean, host: string /* push.<domain> */, federated: boolean },
+  // Quark's own: a minimum length for new passwords. Off by default (any password but an empty one).
+  minPassword: { on: boolean, length: number /* 1 to 128, 8 by default */ },
+  // Quark's own: dashboard sign-ins for one account wait after wrong passwords. Off by default.
+  lockout: { on: boolean, tries: number /* 1 to 100, 10 */, minutes: number /* 1 to 1440, 5 */ },
   welcome: string | null,
   contact: string | null,
 }
 ```
 
-Quark applies every setting live. Nothing needs a restart. `pushServer` isn't part of Gluon's
-`ChatSettings`: when `settings.set` gets settings without it, it stays as it was. With
-`federated`, accounts on other servers may register devices with the push server too.
+Quark applies every setting live. Nothing needs a restart. `pushServer`, `minPassword` and
+`lockout` aren't part of Gluon's `ChatSettings`: when `settings.set` gets settings without one,
+it stays as it was, and fields left out of one take their defaults. With `federated`, accounts on
+other servers may register devices with the push server too.
+
+`minPassword` applies to passwords people choose themselves (in-band registration and password
+changes, `me.password`) and to those set with `account.create` and `account.update`. Admins
+using the ad-hoc commands in a chat app (XEP-0133) choose any password, and imports keep theirs.
+Passwords already set keep working. An empty password is always refused.
+
+`lockout` applies to dashboard sign-ins and to the current password `me.password` checks: after
+`tries` wrong passwords for one account, each try for it waits, starting at 2 seconds and
+doubling up to `minutes`, from any address, until a right password or an hour (or `minutes`, if
+longer) without failures. Turning it off lifts any wait at once. Chat apps signing in (SASL) are
+never held per account. The limits per address apply either way (see
+[dashboard.md](dashboard.md#signing-in)).
 
 `Invite`:
 
@@ -180,7 +197,7 @@ Accounts move between servers in the Portable Import/Export Format, which Prosod
   serve are skipped (nothing is overwritten); `invalid` when the text isn't an export or holds no
   accounts. Up to 32 MB per request.
   - Keys come from `<scram-credentials/>` (SHA-1, SHA-256, SHA-512 sharing one salt), else from a
-    plain `password` attribute (kept as is, even when shorter than Quark's minimum), else the
+    plain `password` attribute (kept as is, whatever `minPassword` says), else the
     account gets a random password and a note suggests a reset invite.
   - Prosody keeps SCRAM-SHA-1 keys only. Those accounts sign in with SCRAM-SHA-1 or PLAIN; apps
     that insist on SCRAM-SHA-256 fail until the first PLAIN sign-in, which fills in the other
@@ -233,8 +250,10 @@ Accounts move between servers in the Portable Import/Export Format, which Prosod
 ### Your own account (dashboard only)
 Always about the signed-in account; arguments can't name another one.
 - `me.get` `{}` → `{ jid, role, created, passwordChanged, lastActive, devices: [{ resource, client, ip, since,
-  current }], storageMb, canInvite }`.
-- `me.password` `{ current, next }` → `{}`. Ends the account's other dashboard sessions.
+  current }], storageMb, canInvite, minPassword: number | null }`. `minPassword`: the characters
+  a new password needs, null when there is no minimum.
+- `me.password` `{ current, next }` → `{}`. Ends the account's other dashboard sessions. Wrong
+  current passwords count like failed dashboard sign-ins (`rate_limited` once they wait).
 - `me.signout` `{ resource }` → `{}`. Signs that device out.
 - `me.sessions` `{}` → `[{ id, created, lastSeen, ua, current }]`; `me.sessions.revoke` `{ id }` → `{}`.
 - `me.invite` `{}` → `Invite` for a friend (a week, one use). `forbidden` while sign-up is closed.

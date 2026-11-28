@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Passwords and sign-in
+
+- New passwords have no minimum length unless the new `minPassword` setting asks for one (off by
+  default; 1 to 128 characters, 8 when turned on). It applies wherever the 8 character rule did:
+  in-band registration and password changes, `account.create`, `account.update` and the
+  dashboard's own password change. Admins in chat apps (XEP-0133) and imports still choose any
+  password. An empty password is always refused.
+- Dashboard sign-ins no longer make one account wait after wrong passwords unless the new
+  `lockout` setting is on (off by default; after 1 to 100 tries, waits doubling up to 1 to 1440
+  minutes, 10 tries and 5 minutes when turned on). The limits per address stay as they were.
+- Wrong current passwords in the dashboard's password change now count per address too, like
+  failed sign-ins, so a session cookie alone can't guess the password faster.
+- Both are in the dashboard under Settings, Passwords and sign-in. The People and My account
+  pages check new passwords against the minimum before sending them. `me.get` adds `minPassword`. `settings.set` keeps
+  `minPassword` and `lockout` as they were when the settings sent leave them out, like
+  `pushServer`.
+
 ### Push app server
 
 - An optional XEP-0357 app server on `push.<domain>` (the `pushServer` setting, off by default).

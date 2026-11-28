@@ -25,8 +25,14 @@ All of it applies on `reload`.
   Quark never has the password itself.
 - A wrong name and a wrong password get the same answer and take the same time.
 - Failed sign-ins slow down: after 5 from one address (an IPv6 /64 counts as one) each try waits
-  twice as long as the last, up to 15 minutes; after 10 for one account, up to 5 minutes.
-  The counts live in fixed-size tables, so a flood of addresses can't grow memory.
+  twice as long as the last, up to 15 minutes. Wrong current passwords when changing your own
+  count the same way.
+- One account is never made to wait for wrong passwords unless the `lockout` setting is on
+  (Settings, Passwords and sign-in). Then, after its number of tries for one account (10 by
+  default), sign-ins to that account wait from any address, doubling up to its longest wait (5
+  minutes by default). Anyone can make an account wait by failing on purpose, which is why it's
+  off by default.
+- The counts live in fixed-size tables, so a flood of addresses can't grow memory.
 - Turned-off accounts can't sign in. Sign-in over plain HTTP from a public address is refused:
   put Quark behind a TLS proxy and list it in `http.trusted_proxies`.
 

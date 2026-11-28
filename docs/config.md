@@ -3,8 +3,9 @@
 Quark reads `quark.toml` (default `/etc/quark/quark.toml`, or `--config` / `QUARK_CONFIG`). Every
 key is optional. On first start without a file, Quark writes a starter one from the environment.
 
-Day-to-day chat settings (who can sign up, history, group chats, files, push, the push server,
-federation, web, calls, welcome message, admin contact) are **not** in this file: they live in the database, apply
+Day-to-day chat settings (who can sign up, a minimum password length, the account lockout,
+history, group chats, files, push, the push server, federation, web, calls, welcome message,
+admin contact) are **not** in this file: they live in the database, apply
 live, and are changed with `quark ctl` (`settings.set`) or Gluon. A `[host.settings]` table only
 seeds them for a domain Quark hasn't seen before.
 
@@ -43,6 +44,8 @@ admins = ["you@chat.example.com"]   # outrank roles set through the admin API
 [host.settings]                     # optional seed, Gluon's ChatSettings shape (snake or camel case)
 sign_up = "invite"                  # closed | invite | open
 history = "3m"                      # off | 1w | 1m | 3m | 1y | never
+min_password = { on = false, length = 8 }           # off: any password but an empty one
+lockout = { on = false, tries = 10, minutes = 5 }   # dashboard waits per account; off by default
 
 [listen]
 c2s = ["[::]:5222"]        # clients, STARTTLS
