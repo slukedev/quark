@@ -65,6 +65,9 @@
   did this.
 - A bug that panicked while using the database no longer leaves every later read or write
   failing until a restart: the half-done transaction is rolled back and the next one goes on.
+- A session whose task fails on a bug is signed out, so contacts see it leave and new messages
+  go to the account's other devices or offline storage, instead of it staying online and
+  swallowing them until a restart.
 
 ## 0.3.0 - 2026-11-28
 
