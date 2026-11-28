@@ -79,14 +79,6 @@ impl<K: Hash + Eq> Backoff<K> {
     }
 }
 
-/// IPv4 addresses one by one; IPv6 by /64, since one host usually has a whole /64.
-pub fn ip_key(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
-        v4 => v4,
-    }
-}
-
 /// The dashboard's sign-in limits: per address, per account, and checks at once (each one
 /// hashes a password, so a flood from many addresses can't hold every hashing slot that chat
 /// apps signing in need too).
@@ -121,13 +113,13 @@ impl Default for Limits {
 impl Limits {
     /// The longer of the two waits, when either applies.
     pub fn wait(&self, ip: IpAddr, account: &(String, String), now: Instant) -> Option<Duration> {
-        let a = self.by_ip.wait(&ip_key(ip), now);
+        let a = self.by_ip.wait(&crate::s2s::ip_key(ip), now);
         let b = self.by_account.wait(account, now);
         a.max(b)
     }
 
     pub fn fail(&self, ip: IpAddr, account: (String, String), now: Instant) {
-        self.by_ip.fail(ip_key(ip), now);
+        self.by_ip.fail(crate::s2s::ip_key(ip), now);
         self.by_account.fail(account, now);
     }
 
@@ -182,13 +174,6 @@ mod tests {
         assert_eq!(b.fail(9_999, t), None, "its first failure is remembered");
         assert!(b.fail(9_999, t).is_some(), "the third failure starts a wait");
         assert_eq!(b.fail(0, t), None, "the oldest key was forgotten and starts over");
-    }
-
-    #[test]
-    fn ipv6_addresses_in_one_network_share_a_count() {
-        assert_eq!(ip_key("2001:db8::1".parse().unwrap()), ip_key("2001:db8::ffff:2".parse().unwrap()));
-        assert_ne!(ip_key("2001:db8:0:1::1".parse().unwrap()), ip_key("2001:db8:0:2::1".parse().unwrap()));
-        assert_eq!(ip_key("::ffff:192.0.2.1".parse().unwrap()), "192.0.2.1".parse::<IpAddr>().unwrap());
     }
 
     #[test]

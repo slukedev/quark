@@ -298,9 +298,7 @@ fn sign_in_account(srv: &Server, given: &str) -> Option<(String, String)> {
 }
 
 async fn read_body(body: Body, max: usize) -> Result<axum::body::Bytes, Refusal> {
-    axum::body::to_bytes(body, max)
-        .await
-        .map_err(|_| Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, ApiError::invalid("The request is too big.")))
+    crate::admin::read_body(body, max).await.map_err(|e| Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, e))
 }
 
 async fn sign_in(State(srv): State<Arc<Server>>, Extension(conn): Extension<Conn>, headers: HeaderMap, body: Body) -> Response {

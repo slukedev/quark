@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
@@ -385,13 +385,23 @@ pub fn http_router(srv: &Arc<Server>) -> axum::Router {
             None
         }
     };
-    axum::Router::new()
-        .route("/admin/api", axum::routing::post(http_api))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST))
-        .with_state(HttpState { srv: srv.clone(), token })
+    axum::Router::new().route("/admin/api", axum::routing::post(http_api)).with_state(HttpState { srv: srv.clone(), token })
 }
 
-async fn http_api(State(st): State<HttpState>, headers: HeaderMap, body: String) -> Response {
+/// How long a client has to send a request body over HTTP.
+pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Reads a request body of at most `max` bytes within [`BODY_TIMEOUT`], so a client trickling
+/// one byte at a time can't hold a request open.
+pub(crate) async fn read_body(body: axum::body::Body, max: usize) -> Result<axum::body::Bytes, ApiError> {
+    match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, max)).await {
+        Ok(Ok(b)) => Ok(b),
+        Ok(Err(_)) => Err(ApiError::invalid("The request is too big.")),
+        Err(_) => Err(ApiError::invalid("The request took too long to arrive.")),
+    }
+}
+
+async fn http_api(State(st): State<HttpState>, headers: HeaderMap, body: axum::body::Body) -> Response {
     use subtle::ConstantTimeEq;
     if !st.srv.config().http.admin_api {
         return StatusCode::NOT_FOUND.into_response();
@@ -405,7 +415,12 @@ async fn http_api(State(st): State<HttpState>, headers: HeaderMap, body: String)
         return (StatusCode::UNAUTHORIZED, [(header::CONTENT_TYPE, "application/json"), (header::WWW_AUTHENTICATE, "Bearer")], body)
             .into_response();
     }
-    let out = handle(&st.srv, &body, "http").await;
+    // The token is checked before the body is read, so nobody without it can send 32 MB.
+    let out = match read_body(body, MAX_REQUEST).await.map(|b| String::from_utf8(b.to_vec())) {
+        Ok(Ok(text)) => handle(&st.srv, &text, "http").await,
+        Ok(Err(_)) => respond(Err(ApiError::invalid("The request isn't valid UTF-8."))),
+        Err(e) => respond(Err(e)),
+    };
     ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], out).into_response()
 }
 

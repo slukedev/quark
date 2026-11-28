@@ -26,27 +26,33 @@ use crate::transport::{StreamError, TcpTransport, Transport};
 pub use fast::FastTokens;
 
 /// Failed sign-ins per address, so password guessing gets slow.
-#[derive(Default)]
 pub struct AuthLimiter {
-    map: Mutex<HashMap<IpAddr, (u32, std::time::Instant)>>,
+    /// Failures per address (an IPv6 /64 counts as one, or rotating addresses would dodge the
+    /// limit) in the current window. Fixed capacity: the addresses that failed longest ago are
+    /// forgotten first.
+    map: Mutex<lru::LruCache<IpAddr, (u32, std::time::Instant)>>,
+}
+
+impl Default for AuthLimiter {
+    fn default() -> Self {
+        AuthLimiter { map: Mutex::new(lru::LruCache::new(Self::CAPACITY)) }
+    }
 }
 
 impl AuthLimiter {
     const WINDOW: Duration = Duration::from_secs(60);
+    const CAPACITY: std::num::NonZeroUsize = std::num::NonZeroUsize::new(65_536).expect("a non-zero capacity");
 
     pub fn blocked(&self, ip: Option<IpAddr>, limit: u32) -> bool {
         let Some(ip) = ip else { return false };
         let m = self.map.lock();
-        m.get(&ip).is_some_and(|(n, t)| *n >= limit && t.elapsed() < Self::WINDOW)
+        m.peek(&crate::s2s::ip_key(ip)).is_some_and(|(n, t)| *n >= limit && t.elapsed() < Self::WINDOW)
     }
 
     pub fn failed(&self, ip: Option<IpAddr>) {
         let Some(ip) = ip else { return };
         let mut m = self.map.lock();
-        if m.len() > 100_000 {
-            m.retain(|_, (_, t)| t.elapsed() < Self::WINDOW);
-        }
-        let e = m.entry(ip).or_insert((0, std::time::Instant::now()));
+        let e = m.get_or_insert_mut(crate::s2s::ip_key(ip), || (0, std::time::Instant::now()));
         if e.1.elapsed() >= Self::WINDOW {
             *e = (0, std::time::Instant::now());
         }
@@ -877,6 +883,20 @@ impl Negotiation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_sign_ins_count_per_ipv6_network_in_bounded_memory() {
+        let l = AuthLimiter::default();
+        for i in 0..10u16 {
+            l.failed(Some(IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 1, i, i, i, i))));
+        }
+        assert!(l.blocked(Some("2001:db8:0:1::99".parse().unwrap()), 10), "rotating inside a /64 doesn't help");
+        assert!(!l.blocked(Some("2001:db8:0:2::1".parse().unwrap()), 10));
+        for i in 0..100_000u32 {
+            l.failed(Some(IpAddr::V4(std::net::Ipv4Addr::from(i))));
+        }
+        assert_eq!(l.map.lock().len(), AuthLimiter::CAPACITY.get());
+    }
+
     use super::*;
 
     #[test]
