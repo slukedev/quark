@@ -286,7 +286,7 @@ impl Accounts {
         Self::with_slots(db, std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 16))
     }
 
-    fn with_slots(db: Db, slots: usize) -> Self {
+    pub(crate) fn with_slots(db: Db, slots: usize) -> Self {
         Accounts { db, slots: Arc::new(Semaphore::new(slots)), known: Arc::default() }
     }
 

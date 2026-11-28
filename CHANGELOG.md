@@ -60,6 +60,9 @@
   message names starts one, so an account could open connections until the server ran out of
   sockets for everyone; past the cap, messages to servers not yet linked bounce with a "try
   again later" error.
+- A PLAIN sign-in with a username that doesn't exist takes as long to fail as one with a wrong
+  password, so the timing no longer tells which accounts exist. SCRAM and the dashboard already
+  did this.
 
 ## 0.3.0 - 2026-11-28
 
