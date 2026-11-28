@@ -1,0 +1,155 @@
+.page {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  min-height: 100dvh;
+  background: var(--ground);
+}
+
+@media (min-width: 900px) {
+  .page {
+    grid-template-rows: none;
+    grid-template-columns: minmax(0, 1.05fr) minmax(420px, 0.95fr);
+  }
+}
+
+.art {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 168px;
+  padding: 24px;
+  background: var(--rail);
+  overflow: hidden;
+}
+
+.artInner {
+  width: min(100%, 560px);
+  aspect-ratio: 5 / 4;
+}
+
+@media (max-width: 899px) {
+  .art {
+    min-height: 0;
+    height: clamp(150px, 30vh, 240px);
+    padding: 16px;
+  }
+  .artInner {
+    height: 100%;
+    width: auto;
+  }
+}
+
+.formSide {
+  display: grid;
+  place-items: start center;
+  padding: 32px var(--gutter) calc(40px + env(safe-area-inset-bottom));
+}
+
+.card {
+  display: grid;
+  gap: 18px;
+  width: min(100%, 380px);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.mark {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--rail);
+  color: var(--rail-ink);
+  --mark-arrow: #95a2ff;
+}
+
+.wordmark {
+  font-size: 1.125rem;
+  font-weight: 640;
+  font-stretch: 86%;
+  letter-spacing: -0.01em;
+}
+
+.title {
+  font-size: 2rem;
+  font-weight: 620;
+  font-stretch: 82%;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+}
+
+.lede {
+  margin-top: -10px;
+  color: var(--ink-2);
+}
+
+.form {
+  display: grid;
+  gap: 16px;
+}
+
+.submit {
+  width: 100%;
+  height: 44px;
+  font-size: var(--text-base);
+}
+
+.server {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 0 6px 0 14px;
+  border-radius: var(--radius-control);
+  background: var(--sunk);
+  font-size: var(--text-sm);
+}
+
+.serverName {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.change {
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--charge);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .change:hover {
+    background: color-mix(in oklab, var(--charge) 10%, transparent);
+  }
+}
+
+.problem {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+}
+
+.problem > :first-child,
+.problem > :nth-child(2) {
+  justify-self: stretch;
+}
+
+@media (min-width: 900px) {
+  .formSide {
+    place-items: center;
+  }
+}

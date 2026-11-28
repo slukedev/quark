@@ -1,0 +1,138 @@
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: var(--backdrop);
+  transition: opacity var(--dur-slow) var(--ease-out);
+}
+
+.backdrop[data-starting-style],
+.backdrop[data-ending-style] {
+  opacity: 0;
+}
+
+.viewport {
+  position: fixed;
+  inset: 0;
+  z-index: 41;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  overflow-y: auto;
+}
+
+.popup {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 520px);
+  max-height: calc(100dvh - 48px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-dialog);
+  background: var(--panel);
+  box-shadow: var(--shadow-dialog);
+  outline: 0;
+  transition:
+    opacity var(--dur-slow) var(--ease-out),
+    transform var(--dur-slow) var(--ease-out);
+}
+
+.popup[data-wide] {
+  width: min(100%, 640px);
+}
+
+.popup[data-starting-style],
+.popup[data-ending-style] {
+  opacity: 0;
+  transform: scale(calc(1 - 0.04 * var(--motion)));
+}
+
+.popup[data-ending-style] {
+  transition-duration: var(--dur-fast);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 14px 0 22px;
+}
+
+.title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 640;
+  font-stretch: 90%;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+
+.close {
+  display: grid;
+  place-items: center;
+  width: var(--control-sm);
+  height: var(--control-sm);
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .close:hover {
+    background: color-mix(in oklab, var(--ink) 7%, transparent);
+    color: var(--ink);
+  }
+}
+
+.body {
+  display: grid;
+  gap: 16px;
+  padding: 14px 22px 22px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 4px 22px calc(20px + env(safe-area-inset-bottom));
+}
+
+.consequences {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--ink-2);
+}
+
+@media (max-width: 640px) {
+  .viewport {
+    place-items: end stretch;
+    padding: 0;
+  }
+  .popup,
+  .popup[data-wide] {
+    width: 100%;
+    max-height: calc(100dvh - 32px);
+    border-radius: 16px 16px 0 0;
+    border-bottom-width: 0;
+    transition-timing-function: var(--ease-drawer);
+    transition-duration: 380ms;
+  }
+  .popup[data-starting-style],
+  .popup[data-ending-style] {
+    opacity: calc(1 - var(--motion));
+    transform: translateY(calc(100% * var(--motion)));
+  }
+  .popup[data-ending-style] {
+    transition-duration: 240ms;
+  }
+  .footer > * {
+    flex: 1;
+  }
+}

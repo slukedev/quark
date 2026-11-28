@@ -1,0 +1,322 @@
+.stateWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.state {
+  position: relative;
+  flex: none;
+  display: inline-block;
+  width: 2px;
+  height: 14px;
+  border-radius: 1px;
+  background: var(--ink);
+  transition:
+    transform var(--dur) var(--ease-out),
+    opacity var(--dur) var(--ease-out),
+    background-color var(--dur) ease;
+}
+
+.state[data-state="ok"] {
+  background: var(--ok);
+}
+
+.state[data-state="starting"] {
+  background: repeating-linear-gradient(to bottom, var(--ink-2) 0 3px, transparent 3px 5px);
+}
+
+.state[data-state="fault"] {
+  background: var(--fault);
+  transform: translateY(3.85px) scaleY(0.45);
+}
+
+.state[data-state="off"] {
+  background: var(--ink);
+  opacity: 0.28;
+}
+
+.state[data-state="unknown"] {
+  background: repeating-linear-gradient(to bottom, var(--muted) 0 2px, transparent 2px 4px);
+  opacity: 0.7;
+}
+
+.state[data-state="attention"] {
+  background: var(--attn);
+  box-shadow: 4px 0 0 var(--attn);
+  margin-right: 4px;
+}
+
+.stateLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  font-weight: 560;
+  color: var(--ink-2);
+}
+
+.notice {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-popup);
+  background: var(--panel-2);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.notice[data-tone="attention"] {
+  background: var(--attn-soft);
+}
+
+.notice[data-tone="fault"] {
+  background: var(--fault-soft);
+}
+
+.noticeText {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 520px) {
+  .notice {
+    grid-template-columns: auto 1fr;
+  }
+  .noticeAction {
+    grid-column: 2;
+  }
+}
+
+.skeleton {
+  display: block;
+  max-width: 100%;
+  border-radius: 4px;
+  background: var(--sunk);
+  opacity: 0;
+  animation:
+    skeletonIn 200ms ease 120ms forwards,
+    skeletonPulse 1.6s ease-in-out 320ms infinite;
+}
+
+@keyframes skeletonIn {
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes skeletonPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton {
+    animation: skeletonIn 200ms ease 120ms forwards;
+  }
+}
+
+.copy {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--control);
+  padding: 0 12px 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 560;
+  cursor: pointer;
+  transition: transform 160ms var(--ease-out);
+}
+
+.copy::before {
+  content: "";
+  position: absolute;
+  inset: -6px -2px;
+}
+
+.copy[data-size="sm"] {
+  height: var(--control-sm);
+  padding: 0 10px 0 8px;
+}
+
+.copy[data-variant="ghost"] {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-2);
+}
+
+.copy[data-icon-only] {
+  width: var(--control-sm);
+  padding: 0;
+  justify-content: center;
+}
+
+.copy:active {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .copy:hover {
+    background: var(--panel-2);
+  }
+}
+
+.copyIcons {
+  position: relative;
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+}
+
+.copyA,
+.copyB {
+  grid-area: 1 / 1;
+  transition:
+    opacity var(--dur) var(--ease-out),
+    transform var(--dur) var(--ease-out),
+    filter var(--dur) ease;
+}
+
+.copyB {
+  opacity: 0;
+  transform: scale(calc(1 - 0.4 * var(--motion)));
+  color: var(--ok);
+}
+
+.copy[data-state="done"] .copyA {
+  opacity: 0;
+  transform: scale(calc(1 - 0.4 * var(--motion)));
+  filter: blur(2px);
+}
+
+.copy[data-state="done"] .copyB {
+  opacity: 1;
+  transform: none;
+}
+
+.copyText {
+  min-width: 4.2em;
+  text-align: left;
+}
+
+.copyField {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--panel-2);
+}
+
+.copyField[data-multiline] {
+  align-items: flex-start;
+}
+
+.copyValue {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: all;
+  color: var(--ink);
+}
+
+.disclosure {
+  min-width: 0;
+}
+
+.disclosureTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 10px 0 4px;
+  margin-left: -4px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .disclosureTrigger:hover {
+    background: color-mix(in oklab, var(--ink) 6%, transparent);
+  }
+}
+
+.disclosureIcon {
+  color: var(--muted);
+  transition: transform var(--dur) var(--ease-out);
+}
+
+.disclosureTrigger[data-panel-open] .disclosureIcon {
+  transform: rotate(90deg);
+}
+
+.disclosurePanel {
+  height: var(--collapsible-panel-height);
+  overflow: hidden;
+  transition: height var(--dur-slow) var(--ease-out);
+}
+
+.disclosurePanel[data-starting-style],
+.disclosurePanel[data-ending-style] {
+  height: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .disclosurePanel {
+    transition: none;
+  }
+}
+
+.qr {
+  display: block;
+  border-radius: 8px;
+  max-width: 100%;
+  height: auto;
+}
+
+.empty {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 28px 0;
+}
+
+.emptyArt {
+  color: var(--faint);
+}
+
+.emptyTitle {
+  font-size: var(--text-md);
+  font-weight: 600;
+  font-stretch: 92%;
+}
+
+.emptyBody {
+  color: var(--muted);
+  max-width: 52ch;
+}
