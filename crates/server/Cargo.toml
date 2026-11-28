@@ -74,6 +74,10 @@ x509-parser = "0.18"
 webpki-roots = "1"
 qrcode = { version = "0.14", default-features = false }
 httpdate = "1"
+http = "1"
+http-body-util = "0.1"
+# Certificates from Let's Encrypt and other ACME CAs, signing with ring like the rest.
+instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "rcgen"] }
 percent-encoding = "2"
 # Release checks and self-updates: rustls with the ring provider the rest of the server uses.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }

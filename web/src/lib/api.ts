@@ -31,11 +31,8 @@ export class ApiError extends Error {
 }
 
 export interface Transport {
-  /** Absolute base for /dashboard/api, without a trailing slash. */
+  /** Base for /dashboard/api, without a trailing slash. */
   base: string;
-  /** Bearer token for a hosted dashboard; null in the embedded (cookie) mode. */
-  token: string | null;
-  hosted: boolean;
 }
 
 export interface Commands {
@@ -88,9 +85,8 @@ function parseRetryAfter(v: string | null): number | null {
 export async function request<T>(t: Transport, method: "GET" | "POST" | "DELETE", path: string, body?: unknown, opts: { signal?: AbortSignal; auth?: boolean } = {}): Promise<T> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (body !== undefined) headers["content-type"] = "application/json";
-  // Every request carries it: it forces a CORS preflight, which is the server's CSRF guard (sign-in included).
+  // Every request carries it: another site can't send it without a CORS preflight, which the server never allows.
   headers["x-quark-dashboard"] = "1";
-  if (t.token) headers.authorization = `Bearer ${t.token}`;
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
 
@@ -100,7 +96,7 @@ export async function request<T>(t: Transport, method: "GET" | "POST" | "DELETE"
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      credentials: t.hosted ? "omit" : "same-origin",
+      credentials: "same-origin",
       cache: "no-store",
       redirect: "error",
       referrerPolicy: "no-referrer",
@@ -153,7 +149,6 @@ export function call<K extends Cmd>(t: Transport, cmd: K, args: Commands[K][0], 
 }
 
 export interface SignInResult {
-  token: string;
   expires: number;
   user: { jid: string; host: string; role: Role };
 }

@@ -1,20 +1,14 @@
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
 import path from "node:path";
-import { WEB, build, playwright, preview, stopAll } from "./lib.mjs";
+import { WEB, playwright } from "./lib.mjs";
 
 /**
  * The same flows against a real Quark built with this dashboard inside (QUARK_WEB_DIST=web/dist):
  *   QUARK_URL=http://localhost:15280 node e2e/real.mjs
- * The server needs admin luke / "correct horse", member sam / "sam password", and
- * http://localhost:4175 in dashboard.origins for the hosted check.
+ * The server needs admin luke / "correct horse" and member sam / "sam password".
  */
 const SERVER = process.env.QUARK_URL ?? "http://localhost:15280";
 const APP = `${SERVER}/dashboard`;
-const HOSTED = "http://localhost:4175";
-
-build({ VITE_QUARK_URL: SERVER.replace("localhost", "127.0.0.1") }, "dist-e2e-real");
-await preview({ port: 4175, outDir: "dist-e2e-real", env: { QUARK_MOCK: "0", VITE_QUARK_URL: SERVER } });
 
 const { chromium } = playwright();
 const browser = await chromium.launch();
@@ -42,8 +36,8 @@ async function test(name, fn) {
   }
 }
 
-async function signIn(page, jid, password, base = APP) {
-  await page.goto(`${base}/sign-in`);
+async function signIn(page, jid, password) {
+  await page.goto(`${APP}/sign-in`);
   await page.getByLabel("Chat address").fill(jid);
   await page.getByLabel("Password", { exact: true }).fill(password);
   await page.getByRole("button", { name: "Sign in" }).click();
@@ -167,14 +161,15 @@ await test("a session ended elsewhere sends the page to sign-in", async (page) =
   await page.waitForURL(/\/sign-in\?next=%2Fpeople&expired=1$/, { timeout: 12_000 });
 });
 
-await test("hosted build signs in with a bearer token", async (page) => {
-  await page.goto(`${HOSTED}/sign-in`);
-  await signIn(page, "luke", "correct horse", HOSTED);
-  assert.ok(await page.evaluate(() => sessionStorage.getItem("quark.token")));
+await test("the session token stays in the HttpOnly cookie", async (page) => {
+  const answer = page.waitForResponse((r) => r.url().endsWith("/dashboard/api/session") && r.request().method() === "POST");
+  await signIn(page, "luke", "correct horse");
+  assert.equal("token" in (await (await answer).json()).value, false);
+  assert.doesNotMatch(await page.evaluate(() => document.cookie), /quark_dash/);
+  const bearer = await page.evaluate(async () => (await fetch("/dashboard/api/session", { headers: { authorization: "Bearer x" }, credentials: "omit" })).status);
+  assert.equal(bearer, 401);
 });
 
 await browser.close();
-stopAll();
-rmSync(path.join(WEB, "dist-e2e-real"), { recursive: true, force: true });
 process.stdout.write(`\n${passed} passed, ${failed} failed against ${SERVER}\n`);
 process.exit(failed ? 1 : 0);

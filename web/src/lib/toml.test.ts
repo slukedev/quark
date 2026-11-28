@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { addOrigin, parseOrigin, readPrefs, setAuto, setChannel, setOrigins } from "./config-edit";
-import { parseStringArray, readKey, writeKey } from "./toml";
+import { readPrefs, setAuto, setChannel } from "./config-edit";
+import { readKey, writeKey } from "./toml";
 
 const FILE = `# Quark
 [server]
@@ -12,7 +12,7 @@ admins = ["luke@chat.example.com"]
 
 [dashboard]   # web UI
 enabled = true
-origins = ["https://a.example"] # who may sign in
+session_hours = 12 # idle
 
 [update]
 auto = "notify"    # off | notify | install
@@ -38,19 +38,16 @@ describe("quark.toml edits", () => {
     expect(next).toBe('[server]\nlog = "info"\n\n[update]\nauto = "off"\n');
   });
 
-  it("reads arrays with comments and commas inside strings", () => {
-    expect(readPrefs(FILE).origins).toEqual(["https://a.example"]);
-    expect(parseStringArray('["a,b", \'c#d\' ,"e\\"f"]')).toEqual(["a,b", "c#d", 'e"f']);
-    expect(parseStringArray("[1, 2]")).toBeNull();
-    const next = setOrigins(addOrigin(["https://a.example"], "https://b.example"))(FILE)!;
-    expect(next).toContain('origins = ["https://a.example", "https://b.example"] # who may sign in');
+  it("keeps a trailing comment when the value has a # inside its quotes", () => {
+    const text = '[update]\nchannel = "st#able" # pick one\n';
+    expect(setChannel("edge")(text)).toBe('[update]\nchannel = "edge" # pick one\n');
   });
 
   it("refuses shapes it can't edit safely instead of guessing", () => {
     expect(setAuto("off")('update.auto = "notify"\n')).toBeNull();
     expect(setAuto("off")('[update]\n[update]\nauto = "x"\n')).toBeNull();
-    expect(readKey('[dashboard]\norigins = [\n  "https://a.example",\n]\n', "dashboard", "origins")).toEqual({ unsupported: true });
-    expect(readPrefs('[dashboard]\norigins = [\n "x",\n]\n').locked.origins).toBe(true);
+    expect(readKey('[host]\nadmins = [\n  "a@b.example",\n]\n', "host", "admins")).toEqual({ unsupported: true });
+    expect(readPrefs('[update]\nchannel = """edge"""\n').locked.updates).toBe(true);
     expect(readPrefs('[update]\nauto = "sometimes"\n').locked.updates).toBe(true);
   });
 
@@ -58,14 +55,5 @@ describe("quark.toml edits", () => {
     const text = '[turn]\nauto = "yes"\n\n[update]\nchannel = "stable"\n';
     expect(readPrefs(text).auto).toBe("notify");
     expect(setAuto("off")(text)).toBe('[turn]\nauto = "yes"\n\n[update]\nchannel = "stable"\nauto = "off"\n');
-  });
-
-  it("accepts only bare https origins", () => {
-    expect(parseOrigin("quark.vercel.app")).toEqual({ ok: true, origin: "https://quark.vercel.app" });
-    expect(parseOrigin("https://Quark.Vercel.app/")).toEqual({ ok: true, origin: "https://quark.vercel.app" });
-    expect(parseOrigin("http://localhost:5174")).toEqual({ ok: true, origin: "http://localhost:5174" });
-    expect(parseOrigin("http://quark.example").ok).toBe(false);
-    expect(parseOrigin("https://quark.example/dashboard").ok).toBe(false);
-    expect(parseOrigin("").ok).toBe(false);
   });
 });

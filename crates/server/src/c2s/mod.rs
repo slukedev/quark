@@ -6,7 +6,7 @@ pub mod fast;
 pub mod session;
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use base64::Engine;
 use parking_lot::Mutex;
 use quark_core::xml::StreamEvent;
 use quark_core::{ns, Element, Jid};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::sasl::{self, Failure, Sasl, Step};
@@ -152,27 +152,44 @@ pub async fn accept_loop(srv: Arc<Server>, listener: TcpListener, direct_tls: bo
             },
             _ = shutdown.changed() => return Ok(()),
         };
-        // Held from before the TLS handshake until the client has signed in.
-        let Some(slot) = srv.begin_preauth(Some(addr.ip())) else {
-            tracing::debug!(peer = %addr, "too many clients signing in; refusing one");
-            continue;
-        };
-        let srv = srv.clone();
-        let (starttls, direct) = (starttls.clone(), direct.clone());
-        tokio::spawn(async move {
-            let cfg = srv.config();
-            let t: Box<dyn Transport> = if direct_tls {
-                let accept = tokio_rustls::TlsAcceptor::from(direct).accept(tcp);
-                match tokio::time::timeout(Duration::from_secs(15), accept).await {
-                    Ok(Ok(tls)) => Box::new(TcpTransport::tls(tls, ns::CLIENT, cfg.limits.c2s_stanza_bytes, srv.certs.clone())),
-                    _ => return,
-                }
-            } else {
-                Box::new(TcpTransport::plain(tcp, ns::CLIENT, cfg.limits.c2s_stanza_bytes, srv.certs.clone(), starttls))
-            };
-            serve_counted(srv, t, Some(slot)).await;
-        });
+        let tls = if direct_tls { direct.clone() } else { starttls.clone() };
+        if crate::proxy::from_proxy(&srv.config().listen.proxy_protocol, addr) {
+            let Some(waiting) = crate::proxy::pending() else { continue };
+            let srv = srv.clone();
+            tokio::spawn(async move {
+                let mut tcp = tcp;
+                let Some(client) = crate::proxy::client_addr(&mut tcp, addr).await else { return };
+                drop(waiting);
+                accept_one(&srv, tcp, client, direct_tls, tls);
+            });
+        } else {
+            accept_one(&srv, tcp, addr, direct_tls, tls);
+        }
     }
+}
+
+/// Starts a client connection from `addr` (the client's address, after any PROXY header).
+fn accept_one(srv: &Arc<Server>, tcp: TcpStream, addr: SocketAddr, direct_tls: bool, tls: Arc<rustls::ServerConfig>) {
+    // Held from before the TLS handshake until the client has signed in.
+    let Some(slot) = srv.begin_preauth(Some(addr.ip())) else {
+        tracing::debug!(peer = %addr, "too many clients signing in; refusing one");
+        return;
+    };
+    let srv = srv.clone();
+    tokio::spawn(async move {
+        let cfg = srv.config();
+        let max = cfg.limits.c2s_stanza_bytes;
+        let t: Box<dyn Transport> = if direct_tls {
+            let accept = tokio_rustls::TlsAcceptor::from(tls).accept(tcp);
+            match tokio::time::timeout(Duration::from_secs(15), accept).await {
+                Ok(Ok(stream)) => Box::new(TcpTransport::tls(stream, ns::CLIENT, max, srv.certs.clone()).with_peer(addr.ip())),
+                _ => return,
+            }
+        } else {
+            Box::new(TcpTransport::plain(tcp, ns::CLIENT, max, srv.certs.clone(), tls).with_peer(addr.ip()))
+        };
+        serve_counted(srv, t, Some(slot)).await;
+    });
 }
 
 /// Runs a client connection from the first byte to the end of its session. The transport holds

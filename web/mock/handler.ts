@@ -18,11 +18,6 @@ class Refusal extends Error {
   }
 }
 
-export interface MockOptions {
-  /** Browser origins allowed cross-origin (the hosted dashboard). */
-  origins: string[];
-}
-
 export interface Mock {
   handle(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
   world(): World;
@@ -64,7 +59,7 @@ const str = (v: unknown, what: string): string => {
   return v;
 };
 
-export function createMock(opts: MockOptions, scenario: Scenario = "default"): Mock {
+export function createMock(scenario: Scenario = "default"): Mock {
   let w = createWorld(scenario);
   let latency = 0;
   const failNext = new Map<string, string>();
@@ -105,13 +100,8 @@ export function createMock(opts: MockOptions, scenario: Scenario = "default"): M
   }
 
   function session(req: IncomingMessage, mutating: boolean): DashSessionRec {
-    const auth = req.headers.authorization;
-    let token: string | null;
-    if (auth?.startsWith("Bearer ")) token = auth.slice(7);
-    else {
-      token = cookie(req, "quark_dash");
-      if (token && mutating && req.headers["x-quark-dashboard"] !== "1") throw new Refusal(403, "forbidden", "This request is missing the dashboard header.");
-    }
+    const token = cookie(req, "quark_dash");
+    if (token && mutating && req.headers["x-quark-dashboard"] !== "1") throw new Refusal(403, "forbidden", "This request is missing the dashboard header.");
     const s = token ? w.sessions.get(token) : undefined;
     if (!s || s.expires < Date.now()) {
       if (token) w.sessions.delete(token);
@@ -327,22 +317,6 @@ export function createMock(opts: MockOptions, scenario: Scenario = "default"): M
     }
   }
 
-  function cors(req: IncomingMessage): Record<string, string> | null {
-    const origin = req.headers.origin;
-    if (!origin) return {};
-    const self = `http://${req.headers.host}`;
-    if (origin === self) return {};
-    if (!opts.origins.includes(origin)) return null;
-    return {
-      "access-control-allow-origin": origin,
-      vary: "Origin",
-      "access-control-allow-headers": "authorization, content-type, x-quark-dashboard",
-      "access-control-allow-methods": "GET, POST, DELETE",
-      "access-control-expose-headers": "retry-after",
-      "access-control-max-age": "600",
-    };
-  }
-
   async function control(path: string, req: IncomingMessage, res: ServerResponse) {
     const body = await readJson(req);
     if (path === "/__mock/reset") {
@@ -372,32 +346,28 @@ export function createMock(opts: MockOptions, scenario: Scenario = "default"): M
         return true;
       }
       if (!path.startsWith("/dashboard/api/")) return false;
-      const headers = cors(req);
       if (req.method === "OPTIONS") {
-        res.writeHead(headers ? 204 : 403, headers ?? {});
+        res.writeHead(405);
         res.end();
         return true;
       }
       if (latency) await new Promise((r) => setTimeout(r, latency));
       const route = path.slice("/dashboard/api".length);
-      const h = headers ?? {};
       try {
         if (Date.now() < w.update.restartUntil && Date.now() > w.update.installingUntil) throw new Refusal(503, "internal", "Quark is restarting.");
         if (route === "/meta" && req.method === "GET") {
-          return send(res, 200, { ok: true, value: { server: "quark", version: w.version, hosts: w.hosts.map((x) => x.host), dashboard: true } }, h), true;
+          return send(res, 200, { ok: true, value: { server: "quark", version: w.version, hosts: w.hosts.map((x) => x.host), dashboard: true } }), true;
         }
         if (route === "/session") {
           if (req.method === "POST") {
             if (req.headers["x-quark-dashboard"] !== "1") throw new Refusal(403, "forbidden", "This request is missing the dashboard header.");
             const rec = signIn(req, await readJson(req));
-            const cross = Boolean(req.headers.origin && headers && Object.keys(headers).length);
-            const setCookie: Record<string, string> = cross ? {} : { "set-cookie": `quark_dash=${rec.token}; HttpOnly; SameSite=Strict; Path=/dashboard` };
             const [, host] = rec.jid.split("@");
-            return send(res, 200, { ok: true, value: { token: rec.token, expires: rec.expires, user: { jid: rec.jid, host, role: rec.role } } }, { ...h, ...setCookie }), true;
+            return send(res, 200, { ok: true, value: { expires: rec.expires, user: { jid: rec.jid, host, role: rec.role } } }, { "set-cookie": `quark_dash=${rec.token}; HttpOnly; SameSite=Strict; Path=/dashboard` }), true;
           }
           if (req.method === "GET") {
             const s = session(req, false);
-            return send(res, 200, { ok: true, value: { jid: s.jid, host: s.jid.split("@")[1], role: s.role, expires: s.expires } }, h), true;
+            return send(res, 200, { ok: true, value: { jid: s.jid, host: s.jid.split("@")[1], role: s.role, expires: s.expires } }), true;
           }
           if (req.method === "DELETE") {
             try {
@@ -406,23 +376,23 @@ export function createMock(opts: MockOptions, scenario: Scenario = "default"): M
             } catch {
               /* already gone */
             }
-            return send(res, 200, { ok: true, value: {} }, { ...h, "set-cookie": "quark_dash=; HttpOnly; SameSite=Strict; Path=/dashboard; Max-Age=0" }), true;
+            return send(res, 200, { ok: true, value: {} }, { "set-cookie": "quark_dash=; HttpOnly; SameSite=Strict; Path=/dashboard; Max-Age=0" }), true;
           }
         }
         if (route === "/call" && req.method === "POST") {
           const s = session(req, true);
           const body = await readJson(req);
           const value = call(s, str(body.cmd, "Command"), (body.args as Record<string, unknown>) ?? {});
-          return send(res, 200, { ok: true, value }, h), true;
+          return send(res, 200, { ok: true, value }), true;
         }
         throw new Refusal(404, "not_found", "No such endpoint.");
       } catch (e) {
         if (e instanceof Refusal) {
           // Admin command refusals travel as HTTP 200 envelopes; only auth, permission and rate limits use the status.
           const status = route === "/call" && ![401, 403, 429, 503].includes(e.status) ? 200 : e.status;
-          send(res, status, { ok: false, code: e.code, error: e.message }, { ...h, ...(e.retryAfter ? { "retry-after": String(e.retryAfter) } : {}) });
+          send(res, status, { ok: false, code: e.code, error: e.message }, e.retryAfter ? { "retry-after": String(e.retryAfter) } : {});
         } else {
-          send(res, 500, { ok: false, code: "internal", error: "Something went wrong inside Quark." }, h);
+          send(res, 500, { ok: false, code: "internal", error: "Something went wrong inside Quark." });
         }
         return true;
       }

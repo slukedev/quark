@@ -24,6 +24,8 @@ pub struct CertInfo {
 }
 
 struct Entry {
+    /// The certificate file it was read from.
+    path: PathBuf,
     key: Arc<CertifiedKey>,
     names: Vec<String>,
     info: CertInfo,
@@ -129,9 +131,29 @@ impl CertStore {
         })
     }
 
+    /// The certificate for `name`: one naming it exactly before a wildcard, and of those the
+    /// one that lasts longest (a renewed certificate wins over the one it replaces).
     fn find(&self, name: &str) -> Option<Arc<Entry>> {
         let entries = self.entries.read();
-        entries.iter().find(|e| e.names.iter().any(|n| n == name)).or_else(|| entries.iter().find(|e| covers(&e.names, name))).cloned()
+        let longest = |it: &mut dyn Iterator<Item = &Arc<Entry>>| it.max_by_key(|e| e.info.not_after).cloned();
+        longest(&mut entries.iter().filter(|e| e.names.iter().any(|n| n == name)))
+            .or_else(|| longest(&mut entries.iter().filter(|e| covers(&e.names, name))))
+    }
+
+    /// The domains a certificate is wanted for.
+    pub fn domains(&self) -> Vec<String> {
+        self.domains.read().clone()
+    }
+
+    /// When the longest-lasting real certificate for `name` from outside the folder `except`
+    /// expires: one someone else looks after.
+    pub fn expiry_elsewhere(&self, name: &str, except: &Path) -> Option<i64> {
+        self.entries
+            .read()
+            .iter()
+            .filter(|e| !e.info.self_signed && !e.path.starts_with(except) && covers(&e.names, name))
+            .filter_map(|e| e.info.not_after)
+            .max()
     }
 
     fn default_entry(&self) -> Option<Arc<Entry>> {
@@ -283,7 +305,7 @@ fn load_entry(crt: &Path, key: &Path, self_signed: bool) -> Result<Entry, TlsErr
         "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" => sha2::Sha512::digest(&leaf).to_vec(),
         _ => sha2::Sha256::digest(&leaf).to_vec(),
     };
-    Ok(Entry { key: Arc::new(ck), names, info: CertInfo { self_signed, not_after, issuer }, end_point })
+    Ok(Entry { path: crt.to_path_buf(), key: Arc::new(ck), names, info: CertInfo { self_signed, not_after, issuer }, end_point })
 }
 
 /// The first PKCS#8, PKCS#1 or SEC1 private key in the file; sections that don't decode are skipped.

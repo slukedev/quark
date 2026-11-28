@@ -165,6 +165,7 @@ impl Server {
             }
         }
 
+        config.warn_ignored();
         let certs = CertStore::new(&config.tls.cert_dir, &config.server.data_dir, config.tls.self_signed_fallback);
         let (shutdown, _) = watch::channel(false);
         let srv = Arc::new(Server {
@@ -206,8 +207,11 @@ impl Server {
 
     /// Swaps in a new config (from `reload` or `config.set`): domains, admins, certificates.
     pub fn set_config(self: &Arc<Self>, config: Config) -> Result<(), StartError> {
+        config.warn_ignored();
         *self.config.write() = Arc::new(config);
-        self.load_hosts()
+        self.load_hosts()?;
+        crate::acme::wake(self);
+        Ok(())
     }
 
     fn load_hosts(self: &Arc<Self>) -> Result<(), StartError> {

@@ -7,6 +7,7 @@ mod blind_util;
 mod blind_xep;
 mod common;
 
+mod acme;
 mod addressing;
 mod adhoc;
 mod admin;
@@ -41,6 +42,7 @@ mod dashboard;
 mod delivery;
 mod extdisco;
 mod hardening;
+mod hosting;
 mod http;
 mod invites;
 mod mam;

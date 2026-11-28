@@ -1,14 +1,14 @@
 # Dashboard
 
-Quark serves a web dashboard at `/dashboard` on its web listener (port 5280, behind your TLS
-proxy). Sign in with a chat account and its password. Admins see and change everything the
+Quark serves a web dashboard at `/dashboard` on its web listener (port 5280 behind your TLS
+proxy, or its own HTTPS listener). The page and its API share one origin; no other site can use
+the API. Sign in with a chat account and its password. Admins see and change everything the
 [admin API](admin-api.md) can; members see their own account: devices, dashboard sessions,
 password, and invites for friends when sign-up allows them.
 
 ```toml
 [dashboard]
 enabled = true
-origins = []         # other sites that may host the UI, e.g. ["https://my-quark.vercel.app"]
 session_hours = 12   # a session ends after this long unused, and after 7 days whatever
 
 [update]
@@ -32,11 +32,14 @@ All of it applies on `reload`.
 ## Sessions
 
 - The token is 256 random bits. The database keeps only its SHA-256.
-- Same-site, it is an HttpOnly cookie (`quark_dash`, Secure, SameSite=Strict, Path=/dashboard).
-  Requests that change something with the cookie must send `X-Quark-Dashboard: 1`, which a page
-  on another site can't add without a CORS preflight that Quark refuses.
-- A UI hosted elsewhere (listed in `dashboard.origins`) sends the token as
-  `Authorization: Bearer`. Cross-origin requests never carry credentials.
+- It only travels as an HttpOnly cookie (`quark_dash`, Secure, SameSite=Strict,
+  Path=/dashboard). Sign-in doesn't return it in the JSON, so page scripts never see it, and an
+  `Authorization` header is ignored.
+- Requests that change something must send `X-Quark-Dashboard: 1`, which a page on another site
+  can't add without a CORS preflight. Quark answers no preflight and sends no CORS headers on the
+  dashboard API.
+- `origins` in `[dashboard]` (from 0.3.0) is still read so old configs load, logs a warning once,
+  and does nothing.
 - Each account keeps its 10 newest sessions. Changing the password ends the others (all of them
   when an admin resets it); turning the account off, changing its role or deleting it ends all.
 - Every change made from the dashboard goes to the audit log (`quark::audit`) with the

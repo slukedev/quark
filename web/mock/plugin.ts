@@ -9,7 +9,7 @@ const EMBEDDED_HEADERS = {
 };
 
 export function mockQuark(enabled: boolean): Plugin {
-  const mock = createMock({ origins: [] });
+  const mock = createMock();
   const middleware = (strictHeaders: boolean) => (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse, next: () => void) => {
     if (strictHeaders && !req.url?.includes("/@") && !req.url?.includes("/__mock")) for (const [k, v] of Object.entries(EMBEDDED_HEADERS)) res.setHeader(k, v);
     mock.handle(req, res).then((done) => done || next(), next);

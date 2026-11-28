@@ -1,11 +1,11 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "react-router";
 import { ApiError, call } from "../lib/api";
-import { addOrigin, parseOrigin, readPrefs, setAuto, setChannel, setOrigins, type Edit } from "../lib/config-edit";
+import { readPrefs, setAuto, setChannel, type Edit } from "../lib/config-edit";
 import { refreshSnapshot, saveSettings, useCmd, useHost } from "../lib/data";
 import { count, relative } from "../lib/format";
 import { useNow } from "../lib/hooks";
-import { HOSTED, transport } from "../lib/session";
+import { transport } from "../lib/session";
 import type { ConfigCheck, HistoryKeep, HostSnapshot, Settings as S, Snapshot, UpdateAuto, UpdateChannel } from "../lib/types";
 import { PageHeader, useUpdateInfo } from "../shell/Shell";
 import { Notice, Skeleton, StateLine } from "../ui/bits";
@@ -32,7 +32,6 @@ const SECTIONS = [
   { id: "welcome", label: "Welcome" },
   { id: "contact", label: "Contact" },
   { id: "updates", label: "Updates" },
-  { id: "dashboard", label: "Dashboard" },
   { id: "config", label: "Config file" },
 ] as const;
 
@@ -390,15 +389,12 @@ function ConfigSettings() {
   const config = useCmd("config.get", {}, { revalidateOnFocus: false });
   const update = useUpdateInfo(true);
   const now = useNow(60_000);
-  const [pending, setPending] = useState<{ auto?: UpdateAuto; channel?: UpdateChannel; origins?: string[] }>({});
+  const [pending, setPending] = useState<{ auto?: UpdateAuto; channel?: UpdateChannel }>({});
   const [checking, setChecking] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
-  const [origin, setOrigin] = useState("");
-  const [originError, setOriginError] = useState<string | null>(null);
   const prefs = config.data ? readPrefs(config.data.text) : null;
   const auto = pending.auto ?? prefs?.auto ?? "notify";
   const channel = pending.channel ?? prefs?.channel ?? "stable";
-  const origins = pending.origins ?? prefs?.origins ?? [];
 
   async function change(next: typeof pending, edit: Edit, what: string): Promise<boolean> {
     setPending((p) => ({ ...p, ...next }));
@@ -431,7 +427,6 @@ function ConfigSettings() {
     }
   }
 
-  const thisSite = HOSTED ? window.location.origin : null;
   const info = update.data;
   // On servers with several domains, server-wide settings belong to the first domain's admins.
   if (config.error?.status === 403) return null;
@@ -501,46 +496,6 @@ function ConfigSettings() {
           }
         />
         {prefs?.locked.updates && <p className={s.locked}>Set in the config file in a form this screen doesn't edit.</p>}
-      </Section>
-
-      <Section id="dashboard" title="Dashboard">
-        <Row title="Other sites" description="Dashboards hosted elsewhere, like on Vercel, that may sign in here.">
-          <div className={s.more}>
-            {config.isLoading ? (
-              <Skeleton h={40} r={8} />
-            ) : origins.length === 0 ? (
-              <p className={s.none}>Only this server.</p>
-            ) : (
-              <ul className={s.origins}>
-                {origins.map((o) => (
-                  <li key={o} className={s.origin}>
-                    <code className={s.originText}>{o}</code>
-                    {o === thisSite && <span className={s.thisSite}>This site</span>}
-                    <Button size="sm" variant="ghost" icon="close" label={`Remove ${o}`} disabled={prefs?.locked.origins || o === thisSite} onClick={() => void change({ origins: origins.filter((x) => x !== o) }, setOrigins(origins.filter((x) => x !== o)), "the dashboard sites")} />
-                  </li>
-                ))}
-              </ul>
-            )}
-            <form
-              className={s.addOrigin}
-              onSubmit={(e) => {
-                e.preventDefault();
-                const p = parseOrigin(origin);
-                if (!p.ok) return setOriginError(p.error);
-                setOriginError(null);
-                const list = addOrigin(origins, p.origin);
-                void change({ origins: list }, setOrigins(list), "the dashboard sites").then((ok) => ok && setOrigin(""));
-              }}
-            >
-              <Field label="Add a site" error={originError}>
-                {(p) => <Input {...p} mono value={origin} onChange={(e) => setOrigin(e.target.value)} placeholder="https://quark.vercel.app" inputMode="url" autoCapitalize="off" spellCheck={false} disabled={prefs?.locked.origins} />}
-              </Field>
-              <Button type="submit" disabled={prefs?.locked.origins}>
-                Add
-              </Button>
-            </form>
-          </div>
-        </Row>
       </Section>
 
       {info?.latest && <UpdateDialog info={info} open={updateOpen} onOpenChange={setUpdateOpen} onDone={() => void (refreshSnapshot(), update.mutate())} />}

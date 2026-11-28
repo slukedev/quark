@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Host it on Fly.io
+
+- `fly.toml` and docs/fly.md: one Machine with one volume runs chat apps, federation, calls,
+  web chat and the dashboard, every port passed through to Quark.
+- Certificates from Let's Encrypt or any ACME CA (`[acme]`, off by default): one per domain and
+  component over HTTP-01 on the web listener, stored in `<cert_dir>/<name>.acme/` and hot
+  reloaded, renewed 30 days before expiry (a third of the life for short-lived ones) with
+  jitter, retried with backoff, never blocking startup. Names with a valid certificate from
+  elsewhere are left alone.
+- PROXY protocol v2 on every TCP listener for proxies in `listen.proxy_protocol`, so limits and
+  logs see the real client behind a pass-through proxy.
+- `listen.https`: the web listener with Quark's own TLS; plain HTTP then redirects there, except
+  ACME challenges, `/health` and `/metrics`.
+- `turn.udp_bind` binds the call relay's UDP elsewhere than its TCP (Fly's
+  `fly-global-services`).
+- New environment overrides: `QUARK_CERT_DIR`, `QUARK_LISTEN_HTTPS`, `QUARK_PROXY_PROTOCOL`,
+  `QUARK_ACME`, `QUARK_ACME_EMAIL`, `QUARK_TURN_UDP_BIND`.
+- With several certificates for a name, the one that lasts longest is used.
+
+### Dashboard
+
+- The dashboard is same-origin only. The Vercel deploy and the hosted build of the UI are gone,
+  and so are `[dashboard] origins`, CORS on `/dashboard/api` and bearer tokens for dashboard
+  sessions: the session cookie is the only way in, and sign-in no longer returns the token. An
+  `origins` line left in `quark.toml` is ignored with a warning. The admin token on
+  `/admin/api` is unchanged.
+
 ## 0.3.0 - 2026-11-28
 
 ### Dashboard and updates

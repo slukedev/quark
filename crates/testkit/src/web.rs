@@ -44,7 +44,46 @@ pub async fn http_request(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> anyhow::Result<HttpResponse> {
+    http_exchange(TcpStream::connect(addr).await?, method, path, headers, body).await
+}
+
+/// [`http_request`] with `prefix` written first on the connection (a PROXY protocol header).
+pub async fn http_request_with_prefix(
+    addr: SocketAddr,
+    prefix: &[u8],
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> anyhow::Result<HttpResponse> {
     let mut tcp = TcpStream::connect(addr).await?;
+    tcp.write_all(prefix).await?;
+    http_exchange(tcp, method, path, headers, b"").await
+}
+
+/// [`http_request`] over TLS (any certificate accepted) with SNI `server_name`, after `prefix`
+/// in the clear (a PROXY protocol header, or nothing).
+pub async fn https_request(
+    addr: SocketAddr,
+    prefix: &[u8],
+    server_name: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> anyhow::Result<HttpResponse> {
+    let mut tcp = TcpStream::connect(addr).await?;
+    tcp.write_all(prefix).await?;
+    let tls = crate::tls_connect(tcp, server_name, &[b"http/1.1"]).await?;
+    http_exchange(tls, method, path, headers, body).await
+}
+
+async fn http_exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut tcp: S,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> anyhow::Result<HttpResponse> {
     let mut head = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
     let has = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
     if !has("host") {
@@ -61,7 +100,16 @@ pub async fn http_request(
     tcp.write_all(body).await?;
     tcp.flush().await?;
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(90), tcp.read_to_end(&mut raw)).await.context("timed out waiting for an HTTP response")??;
+    match tokio::time::timeout(Duration::from_secs(90), tcp.read_to_end(&mut raw))
+        .await
+        .context("timed out waiting for an HTTP response")?
+    {
+        // A TLS peer that closes without close_notify, after a complete answer.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {}
+        r => {
+            r?;
+        }
+    }
     parse_http_response(&raw, method == "HEAD")
 }
 

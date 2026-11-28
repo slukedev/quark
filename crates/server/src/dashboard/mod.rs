@@ -1,11 +1,10 @@
 //! The web dashboard at `/dashboard` (docs/dashboard.md): the embedded UI and its JSON API.
 //!
-//! People sign in with their chat account. The session token goes to the browser as an
-//! HttpOnly cookie for the UI served here, and in the answer for a UI on another origin, which
-//! sends it as a bearer token. A request that changes something with the cookie must carry
+//! People sign in with their chat account. The session token only ever travels as an HttpOnly
+//! cookie for the UI served here. A request that changes something must carry
 //! `X-Quark-Dashboard: 1`: a page on another site can only add that header after a CORS
-//! preflight, which only `dashboard.origins` pass, so the header is the CSRF guard. Admins can
-//! run every admin command; members only their own `me.*` ones.
+//! preflight, and Quark answers no preflight, so the header is the CSRF guard. Admins can run
+//! every admin command; members only their own `me.*` ones.
 
 pub mod assets;
 mod limit;
@@ -82,9 +81,9 @@ pub fn router(srv: &Arc<Server>) -> Router {
     Router::new()
         .route("/dashboard", get(page_root))
         .route("/dashboard/", get(page_root))
-        .route("/dashboard/api/meta", get(meta).options(preflight))
-        .route("/dashboard/api/session", post(sign_in).get(whoami).delete(sign_out).options(preflight))
-        .route("/dashboard/api/call", post(call).options(preflight))
+        .route("/dashboard/api/meta", get(meta))
+        .route("/dashboard/api/session", post(sign_in).get(whoami).delete(sign_out))
+        .route("/dashboard/api/call", post(call))
         .route("/dashboard/api/{*rest}", any(api_missing))
         .route("/dashboard/{*path}", get(page))
         .with_state(srv.clone())
@@ -131,84 +130,42 @@ impl Refusal {
     }
 }
 
-/// The browser origins allowed cross-origin, as configured.
-fn allowed_origin<'a>(cfg: &Config, req: &'a HeaderMap) -> Option<&'a str> {
-    let origin = req.get(header::ORIGIN)?.to_str().ok()?;
-    cfg.dashboard.origins.iter().any(|o| o.eq_ignore_ascii_case(origin)).then_some(origin)
-}
-
-fn finish(cfg: &Config, req: &HeaderMap, mut r: Response) -> Response {
+fn answer(status: StatusCode, result: Result<Value, ApiError>) -> Response {
+    let mut r = (status, [(header::CONTENT_TYPE, "application/json")], crate::admin::respond(result)).into_response();
     let h = r.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    h.insert(header::VARY, HeaderValue::from_static("origin"));
-    if let Some(o) = allowed_origin(cfg, req).and_then(|o| HeaderValue::from_str(o).ok()) {
-        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
-        h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("retry-after"));
-    }
     r
 }
 
-fn answer(cfg: &Config, req: &HeaderMap, status: StatusCode, result: Result<Value, ApiError>) -> Response {
-    let r = (status, [(header::CONTENT_TYPE, "application/json")], crate::admin::respond(result)).into_response();
-    finish(cfg, req, r)
-}
-
-fn refuse(cfg: &Config, req: &HeaderMap, f: Refusal) -> Response {
-    let mut r = answer(cfg, req, f.status, Err(f.error));
+fn refuse(f: Refusal) -> Response {
+    let mut r = answer(f.status, Err(f.error));
     if let Some(secs) = f.retry_after {
         r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
     }
     r
 }
 
-async fn preflight(State(srv): State<Arc<Server>>, headers: HeaderMap) -> Response {
+async fn api_missing(State(srv): State<Arc<Server>>) -> Response {
     let cfg = srv.config();
     if !cfg.dashboard.enabled {
         return off();
     }
-    let Some(origin) = allowed_origin(&cfg, &headers).and_then(|o| HeaderValue::from_str(o).ok()) else {
-        return (StatusCode::FORBIDDEN, [(header::VARY, "origin")]).into_response();
-    };
-    (
-        StatusCode::NO_CONTENT,
-        [
-            (header::ACCESS_CONTROL_ALLOW_ORIGIN, origin),
-            (header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, DELETE")),
-            (header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("authorization, content-type, x-quark-dashboard")),
-            (header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600")),
-            (header::VARY, HeaderValue::from_static("origin")),
-        ],
-    )
-        .into_response()
+    answer(StatusCode::NOT_FOUND, Err(ApiError::not_found("There's no such dashboard API.")))
 }
 
-async fn api_missing(State(srv): State<Arc<Server>>, headers: HeaderMap) -> Response {
-    let cfg = srv.config();
-    if !cfg.dashboard.enabled {
-        return off();
-    }
-    answer(&cfg, &headers, StatusCode::NOT_FOUND, Err(ApiError::not_found("There's no such dashboard API.")))
-}
-
-async fn meta(State(srv): State<Arc<Server>>, headers: HeaderMap) -> Response {
+async fn meta(State(srv): State<Arc<Server>>) -> Response {
     let cfg = srv.config();
     if !cfg.dashboard.enabled {
         return off();
     }
     let hosts: Vec<String> = srv.hosts().iter().map(|h| h.domain.clone()).collect();
     let v = json!({ "server": "quark", "version": env!("CARGO_PKG_VERSION"), "hosts": hosts, "dashboard": true });
-    answer(&cfg, &headers, StatusCode::OK, Ok(v))
+    answer(StatusCode::OK, Ok(v))
 }
 
 // ------------------------------------------------------------------------------ sessions
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Via {
-    Cookie,
-    Bearer,
-}
 
 /// A signed-in request.
 pub(crate) struct Session {
@@ -229,12 +186,6 @@ fn cookie_token(h: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
-fn bearer_token(h: &HeaderMap) -> Option<&str> {
-    let v = h.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = v.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
-}
-
 fn changes(m: &Method) -> bool {
     !matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)
 }
@@ -243,14 +194,11 @@ fn has_csrf_header(h: &HeaderMap) -> bool {
     h.get(CSRF_HEADER).is_some_and(|v| v.as_bytes() == b"1")
 }
 
-/// Which session a request belongs to, refusing cookie requests that change something without
-/// the CSRF header.
+/// Which session a request belongs to, refusing requests that change something without the
+/// CSRF header.
 async fn authenticate(srv: &Server, headers: &HeaderMap, method: &Method) -> Result<Session, Refusal> {
-    let (token, via) = match bearer_token(headers) {
-        Some(t) => (t, Via::Bearer),
-        None => (cookie_token(headers).ok_or_else(Refusal::unauthorized)?, Via::Cookie),
-    };
-    if via == Via::Cookie && changes(method) && !has_csrf_header(headers) {
+    let token = cookie_token(headers).ok_or_else(Refusal::unauthorized)?;
+    if changes(method) && !has_csrf_header(headers) {
         return Err(Refusal::forbidden("This request needs the X-Quark-Dashboard header."));
     }
     let idle = i64::from(srv.config().dashboard.session_hours) * HOUR_MS;
@@ -308,7 +256,7 @@ async fn sign_in(State(srv): State<Arc<Server>>, Extension(conn): Extension<Conn
     }
     match sign_in_inner(&srv, &cfg, &conn, &headers, body).await {
         Ok(r) => r,
-        Err(f) => refuse(&cfg, &headers, f),
+        Err(f) => refuse(f),
     }
 }
 
@@ -378,11 +326,10 @@ async fn sign_in_inner(srv: &Arc<Server>, cfg: &Config, conn: &Conn, headers: &H
     let role = if host.is_admin_jid(&bare) { Role::Admin } else { Role::Member };
     tracing::info!(target: "quark::audit", via = "dashboard", actor = %jid, %ip, session = %issued.id, "dashboard sign-in");
     let v = json!({
-        "token": issued.token,
         "expires": issued.expires,
         "user": { "jid": bare.to_string(), "host": host.domain, "role": role },
     });
-    let mut r = answer(cfg, headers, StatusCode::OK, Ok(v));
+    let mut r = answer(StatusCode::OK, Ok(v));
     r.headers_mut().insert(header::SET_COOKIE, set_cookie(&issued.token, max / 1000));
     Ok(r)
 }
@@ -393,10 +340,8 @@ async fn whoami(State(srv): State<Arc<Server>>, headers: HeaderMap) -> Response 
         return off();
     }
     match authenticate(&srv, &headers, &Method::GET).await {
-        Ok(s) => {
-            answer(&cfg, &headers, StatusCode::OK, Ok(json!({ "jid": s.jid, "host": s.host.domain, "role": s.role, "expires": s.expires })))
-        }
-        Err(f) => refuse(&cfg, &headers, f),
+        Ok(s) => answer(StatusCode::OK, Ok(json!({ "jid": s.jid, "host": s.host.domain, "role": s.role, "expires": s.expires }))),
+        Err(f) => refuse(f),
     }
 }
 
@@ -409,12 +354,12 @@ async fn sign_out(State(srv): State<Arc<Server>>, headers: HeaderMap) -> Respons
         Ok(s) => match store::revoke(&srv.db, &s.host.domain, &s.user, &s.id).await {
             Ok(_) => {
                 tracing::info!(target: "quark::audit", via = "dashboard", actor = %s.jid, session = %s.id, "dashboard sign-out");
-                answer(&cfg, &headers, StatusCode::OK, Ok(json!({})))
+                answer(StatusCode::OK, Ok(json!({})))
             }
-            Err(e) => answer(&cfg, &headers, StatusCode::INTERNAL_SERVER_ERROR, Err(ApiError::internal(e))),
+            Err(e) => answer(StatusCode::INTERNAL_SERVER_ERROR, Err(ApiError::internal(e))),
         },
-        Err(f) if f.status == StatusCode::UNAUTHORIZED => answer(&cfg, &headers, StatusCode::OK, Ok(json!({}))),
-        Err(f) => return refuse(&cfg, &headers, f),
+        Err(f) if f.status == StatusCode::UNAUTHORIZED => answer(StatusCode::OK, Ok(json!({}))),
+        Err(f) => return refuse(f),
     };
     r.headers_mut().insert(header::SET_COOKIE, clear_cookie());
     r
@@ -470,18 +415,18 @@ async fn call(State(srv): State<Arc<Server>>, headers: HeaderMap, body: Body) ->
     }
     let s = match authenticate(&srv, &headers, &Method::POST).await {
         Ok(s) => s,
-        Err(f) => return refuse(&cfg, &headers, f),
+        Err(f) => return refuse(f),
     };
     let max = if s.role == Role::Admin { crate::admin::MAX_REQUEST } else { MEMBER_BODY_MAX };
     let raw = match read_body(body, max).await {
         Ok(b) => b,
-        Err(f) => return refuse(&cfg, &headers, f),
+        Err(f) => return refuse(f),
     };
     let parsed =
         std::str::from_utf8(&raw).map_err(|_| ApiError::invalid("The request isn't valid UTF-8.")).and_then(crate::admin::parse_request);
     let (cmd, mut args) = match parsed {
         Ok(x) => x,
-        Err(e) => return answer(&cfg, &headers, StatusCode::OK, Err(e)),
+        Err(e) => return answer(StatusCode::OK, Err(e)),
     };
     let r = if cmd.starts_with("me.") {
         me::run(&srv, &s, &cmd, args).await
@@ -489,11 +434,11 @@ async fn call(State(srv): State<Arc<Server>>, headers: HeaderMap, body: Body) ->
         crate::admin::execute(&srv, &cmd, json!({}), "dashboard", Some(&s.jid)).await
     } else if s.role != Role::Admin {
         crate::admin::audit("dashboard", Some(&s.jid), &cmd, "", Some(&ApiError::forbidden("")));
-        return refuse(&cfg, &headers, Refusal::forbidden("Only admins can do that."));
+        return refuse(Refusal::forbidden("Only admins can do that."));
     } else {
         if let Err(f) = scope(&srv, &s.host, &cmd, &mut args) {
             crate::admin::audit("dashboard", Some(&s.jid), &cmd, "", Some(&f.error));
-            return refuse(&cfg, &headers, f);
+            return refuse(f);
         }
         let mut r = crate::admin::execute(&srv, &cmd, args, "dashboard", Some(&s.jid)).await;
         if cmd == "snapshot" {
@@ -504,9 +449,9 @@ async fn call(State(srv): State<Arc<Server>>, headers: HeaderMap, body: Body) ->
         r
     };
     match r {
-        Err(e) if e.code == "forbidden" => refuse(&cfg, &headers, Refusal::new(StatusCode::FORBIDDEN, e)),
-        Err(e) if e.code == "rate_limited" => refuse(&cfg, &headers, Refusal::new(StatusCode::TOO_MANY_REQUESTS, e)),
-        r => answer(&cfg, &headers, StatusCode::OK, r),
+        Err(e) if e.code == "forbidden" => refuse(Refusal::new(StatusCode::FORBIDDEN, e)),
+        Err(e) if e.code == "rate_limited" => refuse(Refusal::new(StatusCode::TOO_MANY_REQUESTS, e)),
+        r => answer(StatusCode::OK, r),
     }
 }
 
@@ -534,12 +479,12 @@ mod tests {
     }
 
     #[test]
-    fn tokens_come_from_bearer_first_then_the_cookie() {
+    fn the_token_comes_only_from_the_cookie() {
         let both = h(&[("authorization", "Bearer abc"), ("cookie", "x=1; quark_dash=def")]);
-        assert_eq!(bearer_token(&both), Some("abc"));
         assert_eq!(cookie_token(&both), Some("def"));
+        assert_eq!(cookie_token(&h(&[("authorization", "Bearer abc")])), None);
         assert_eq!(cookie_token(&h(&[("cookie", "quark_dashboard=nope")])), None);
-        assert_eq!(bearer_token(&h(&[("authorization", "Basic abc")])), None);
+        assert_eq!(cookie_token(&h(&[("cookie", "a=1"), ("cookie", "quark_dash=two")])), Some("two"));
     }
 
     #[test]

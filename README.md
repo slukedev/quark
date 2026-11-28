@@ -39,11 +39,24 @@ cargo build --release
 
 On first start without a config, Quark writes a starter one from `QUARK_DOMAIN`/`QUARK_ADMINS`.
 Put a real certificate in `/etc/quark/certs/<domain>.crt` + `.key` (Gluon copies Caddy's for
-you); until then Quark uses a self-signed one.
+you), or let Quark get one from Let's Encrypt with `[acme]` ([docs/config.md](docs/config.md));
+until then it uses a self-signed one.
 
 Point DNS (and ideally SRV records `_xmpp-client._tcp`, `_xmpps-client._tcp`,
 `_xmpp-server._tcp`) at the box, and a TLS proxy such as Caddy at port 5280 for web chat, uploads
 and invite pages.
+
+## Host it on Fly.io
+
+The repository's `fly.toml` runs everything on one Fly.io Machine: chat apps, federation, calls,
+web chat and the dashboard, with Let's Encrypt certificates Quark renews itself.
+
+```sh
+fly launch --from https://github.com/slukedev/quark --into quark --copy-config --no-deploy --ha=false
+```
+
+Then follow [docs/fly.md](docs/fly.md): a dedicated IPv4 for calls, the domain, DNS records and
+the first admin account.
 
 ## With Gluon
 
@@ -61,21 +74,9 @@ people, invites, group chats, every chat setting (applied live), updates and the
 Members see their own devices, dashboard sessions and password, and can invite friends when
 sign-up allows it. See [docs/dashboard.md](docs/dashboard.md) for how sign-in and sessions work.
 
-It is built into the binary and the image. You can also host it yourself on Vercel:
-
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/slukedev/quark&root-directory=web&env=VITE_QUARK_URL&envDescription=Your%20Quark%20server%27s%20address%2C%20like%20https%3A%2F%2Fchat.example.com&project-name=quark-dashboard)
-
-Set `VITE_QUARK_URL` to your server's address (or leave it empty and type the address on the
-sign-in screen), then allow the site in `quark.toml`:
-
-```toml
-[dashboard]
-origins = ["https://quark-dashboard.vercel.app"]
-```
-
-The hosted dashboard keeps its sign-in token in the browser tab only and talks to nothing but
-your server. To work on it: `cd web && npm ci && npm run dev` runs it against a built-in mock
-server; `npm test`, `npm run typecheck`, `npm run lint` and `npm run e2e` check it.
+It is built into the binary and the image, and served only by Quark itself. To work on it:
+`cd web && npm ci && npm run dev` runs it against a built-in mock server; `npm test`,
+`npm run typecheck`, `npm run lint` and `npm run e2e` check it.
 
 ## What it supports
 

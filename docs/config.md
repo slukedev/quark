@@ -16,6 +16,12 @@ seeds them for a domain Quark hasn't seen before.
 | `QUARK_DOMAIN` | Comma-separated domains to serve, added to those in the file. |
 | `QUARK_ADMINS` | Comma-separated admin JIDs (each added to its domain). |
 | `QUARK_DATA_DIR` | Overrides `server.data_dir`. |
+| `QUARK_CERT_DIR` | Overrides `tls.cert_dir`. |
+| `QUARK_LISTEN_HTTPS` | Comma-separated addresses for `listen.https`, e.g. `[::]:5443`. |
+| `QUARK_PROXY_PROTOCOL` | Comma-separated networks for `listen.proxy_protocol`, e.g. `172.16.0.0/16`. |
+| `QUARK_ACME` | Turns `[acme]` on with a directory: `letsencrypt`, `letsencrypt-staging` or a URL; `off` turns it off. |
+| `QUARK_ACME_EMAIL` | Overrides `acme.email`. |
+| `QUARK_TURN_UDP_BIND` | Overrides `turn.udp_bind`. |
 | `QUARK_TURN_PORT`, `QUARK_TURN_RELAY_MIN`, `QUARK_TURN_RELAY_MAX` | Move the call relay (`turn.listen` port and relay range). In a container, publish them with the same numbers outside and inside. |
 | `QUARK_LOG` | Overrides `server.log` (a `tracing` filter, e.g. `quark=debug`). |
 | `QUARK_INSTALL` | `container` or `binary`: how Quark was installed, which decides whether it may update itself. The image sets `container`. |
@@ -42,6 +48,8 @@ c2s_tls = ["[::]:5223"]    # clients, TLS from the first byte (XEP-0368)
 s2s = ["[::]:5269"]        # other servers
 s2s_tls = ["[::]:5270"]
 http = ["[::]:5280"]       # WebSocket, BOSH, uploads, invite pages, metrics (plain HTTP; put a TLS proxy in front)
+https = []                 # the same with Quark's own TLS, e.g. ["[::]:5443"]; plain http then redirects here
+proxy_protocol = []        # networks of TCP proxies that send PROXY v2 headers, e.g. ["172.16.0.0/16"] (see below)
 
 [limits]
 c2s_stanza_bytes = 262144         # also caps PEP items replies, with s2s_stanza_bytes
@@ -69,12 +77,18 @@ strip_photo_metadata = false              # strip EXIF/GPS from JPEG uploads (br
 
 [dashboard]                   # docs/dashboard.md
 enabled = true
-origins = []                  # other sites that may host the UI and call its API with a bearer token
 session_hours = 12            # idle lifetime of a sign-in; at most 168 (a week, also the absolute cap)
 
 [update]
 auto = "notify"               # off | notify | install (binary installs only)
 channel = "stable"            # stable | edge (pre-releases too)
+
+[acme]                        # certificates from Let's Encrypt (see below)
+enabled = false
+directory = "letsencrypt"     # letsencrypt | letsencrypt-staging | a directory URL
+email = "you@example.com"     # optional contact for the CA account
+renew_days = 30               # renew this long before expiry (or with a third of the life left)
+ca_file = "/etc/quark/ca.pem" # optional: the CA certificate of a private ACME server's HTTPS
 
 [s2s]
 require_tls = true
@@ -89,6 +103,7 @@ allow_networks = []           # private networks other servers may be found at t
 [turn]
 enabled = true
 listen = "0.0.0.0:3478"
+udp_bind = "fly-global-services"   # optional: bind UDP here instead (an IP or a name), TCP stays on listen
 public_host = "turn.example.com"   # optional, defaults to the calls host
 external_ip = "203.0.113.7"        # when behind NAT or in Docker (or QUARK_TURN_EXTERNAL_IP)
 relay_min = 49160
@@ -128,6 +143,32 @@ Relayed addresses that never get a permission end after 3 minutes, so the ones p
 setting up a call and don't use give their ports back quickly. The listener on `[::]` also takes
 IPv4 (UDP and TCP). TCP connections must authenticate within 30 seconds and one address (or IPv6
 /64) may have at most 16 open.
+
+### Certificates from Let's Encrypt
+
+With `[acme] enabled = true` Quark gets a certificate for every domain and component it serves
+(`chat.example.com`, `rooms.chat.example.com`, `upload.chat.example.com`), each on its own, so a
+name without DNS yet doesn't hold the others back. The CA checks each name over HTTP-01: it
+fetches `http://<name>/.well-known/acme-challenge/...` on port 80, which must reach Quark's web
+listener (directly, or through a proxy that passes that path on). Certificates are stored in
+`<cert_dir>/<name>.acme/` and picked up like any other; until the first arrives the self-signed
+one serves. A name that already has a valid certificate from elsewhere in `cert_dir` (Gluon
+copying Caddy's) is left alone. The CA account lives in `<data_dir>/acme/`.
+
+It all runs in the background: startup never waits for the CA. Renewal happens `renew_days`
+before expiry, or once a third of the certificate's life is left if that's later, moved
+forward by a random part of a day. A failure is retried after 10 minutes, then 20, 40 and so on
+up to every 6 hours. Changes to `[acme]` apply on `reload`.
+
+### TCP proxies and the PROXY protocol
+
+`listen.proxy_protocol` names the networks of proxies that pass TCP connections through and put
+a PROXY protocol version 2 header first (Fly.io, HAProxy with `send-proxy-v2`, AWS NLB). It
+applies to every TCP listener: clients, servers, web and the call relay. The header's source
+address then counts as the client's for limits and logs. Connections from other addresses are
+never read for a header, so no one else can claim an address. A connection from a listed
+network without a header (a health check from the proxy's host) keeps its own address; a broken
+header drops it. Version 1 (text) headers aren't read.
 
 ### Federation and private addresses
 

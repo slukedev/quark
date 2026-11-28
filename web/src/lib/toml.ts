@@ -1,5 +1,5 @@
 /**
- * Line-level edits to quark.toml for the few keys the dashboard owns ([update] auto/channel, [dashboard] origins).
+ * Line-level edits to quark.toml for the few keys the dashboard owns ([update] auto and channel).
  * Everything else in the file, comments and layout included, is left byte for byte as it was. Shapes this can't edit
  * safely (dotted keys, inline tables, multi-line values) are reported instead of guessed at.
  */
@@ -133,28 +133,4 @@ export function parseString(raw: string): string | null {
   } catch {
     return null;
   }
-}
-
-export function parseStringArray(raw: string): string[] | null {
-  if (!raw.startsWith("[") || !raw.endsWith("]")) return null;
-  const inner = raw.slice(1, -1).trim();
-  if (!inner) return [];
-  const out: string[] = [];
-  const re = /\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(,|$)/y;
-  let pos = 0;
-  while (pos < inner.length) {
-    re.lastIndex = pos;
-    const m = re.exec(inner);
-    if (!m) return null;
-    const v = parseString(m[1]!);
-    if (v === null) return null;
-    out.push(v);
-    pos = re.lastIndex;
-    if (m[2] === "") break;
-  }
-  return out;
-}
-
-export function stringArray(values: string[]): string {
-  return `[${values.map(tomlString).join(", ")}]`;
 }

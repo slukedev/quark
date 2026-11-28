@@ -266,6 +266,12 @@ impl TcpTransport {
         }
     }
 
+    /// The client's address when it isn't the socket's own (a PROXY protocol header named it).
+    pub fn with_peer(mut self, ip: IpAddr) -> Self {
+        self.peer = Some(ip.to_canonical());
+        self
+    }
+
     fn writer(&mut self) -> io::Result<&mut TcpOut> {
         self.writer.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))
     }

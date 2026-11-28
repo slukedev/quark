@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, call, onUnauthorized, request, type Transport } from "./api";
 
-const embedded: Transport = { base: "/dashboard/api", token: null, hosted: false };
-const hosted: Transport = { base: "https://chat.example.com/dashboard/api", token: "tok123", hosted: true };
+const embedded: Transport = { base: "/dashboard/api" };
 
 function respond(status: number, body: unknown, headers: Record<string, string> = {}) {
   const text = typeof body === "string" ? body : JSON.stringify(body);
@@ -17,19 +16,20 @@ const nope = (): never => {
 const asError = (e: unknown) => e as ApiError;
 
 describe("request", () => {
-  it("sends the CSRF header on every request, and the token only when hosted", async () => {
+  it("sends the CSRF header and the same-origin cookie on every request, and never an authorization header", async () => {
     const f = respond(200, { ok: true, value: 1 });
     vi.stubGlobal("fetch", f);
     await request(embedded, "GET", "/meta");
-    await call(hosted, "status", {});
-    const [, a] = f.mock.calls[0] as unknown as [string, RequestInit];
-    const [url, b] = f.mock.calls[1] as unknown as [string, RequestInit];
-    expect((a.headers as Record<string, string>)["x-quark-dashboard"]).toBe("1");
-    expect((a.headers as Record<string, string>).authorization).toBeUndefined();
-    expect(a.credentials).toBe("same-origin");
-    expect(url).toBe("https://chat.example.com/dashboard/api/call");
-    expect((b.headers as Record<string, string>).authorization).toBe("Bearer tok123");
-    expect(b.credentials).toBe("omit");
+    await call(embedded, "status", {});
+    for (const [url, init] of f.mock.calls as unknown as [string, RequestInit][]) {
+      const headers = init.headers as Record<string, string>;
+      expect(headers["x-quark-dashboard"]).toBe("1");
+      expect(headers.authorization).toBeUndefined();
+      expect(init.credentials).toBe("same-origin");
+      expect(init.redirect).toBe("error");
+      expect(url.startsWith("/dashboard/api/")).toBe(true);
+    }
+    const [, b] = f.mock.calls[1] as unknown as [string, RequestInit];
     expect(JSON.parse(b.body as string)).toEqual({ cmd: "status", args: {} });
   });
 

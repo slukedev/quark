@@ -1,5 +1,5 @@
 //! The web dashboard (docs/dashboard.md): signing in with the chat account, sessions, the
-//! cookie and CSRF rule, CORS, what members may do, and update checks.
+//! cookie and CSRF rule, no cross-origin access, what members may do, and update checks.
 
 use crate::common;
 
@@ -25,37 +25,25 @@ async fn sign_in_as(s: &TestServer, jid: &str, password: &str) -> HttpResponse {
     post(s, "/dashboard/api/session", &[CSRF], &json!({ "jid": jid, "password": password })).await
 }
 
-/// A signed-in session: (token, cookie header value).
-async fn session(s: &TestServer, jid: &str, password: &str) -> (String, String) {
+/// A signed-in session: the `Cookie` header value the browser would send.
+async fn session(s: &TestServer, jid: &str, password: &str) -> String {
     let r = sign_in_as(s, jid, password).await;
     assert_eq!(r.status, 200, "{}", r.text());
-    let token = body(&r)["value"]["token"].as_str().expect("a token").to_string();
+    assert!(body(&r)["value"].get("token").is_none(), "the token never reaches page scripts");
     let cookie = r.header("set-cookie").expect("a cookie").split(';').next().unwrap_or_default().to_string();
-    assert_eq!(cookie, format!("quark_dash={token}"));
-    (token, cookie)
+    assert!(cookie.starts_with("quark_dash=") && cookie.len() > 40, "{cookie}");
+    cookie
 }
 
-async fn call_bearer(s: &TestServer, token: &str, cmd: &str, args: Value) -> HttpResponse {
-    let auth = format!("Bearer {token}");
-    post(s, "/dashboard/api/call", &[("Authorization", &auth)], &json!({ "cmd": cmd, "args": args })).await
+async fn call(s: &TestServer, cookie: &str, cmd: &str, args: Value) -> HttpResponse {
+    post(s, "/dashboard/api/call", &[("Cookie", cookie), CSRF], &json!({ "cmd": cmd, "args": args })).await
 }
 
-async fn whoami(s: &TestServer, token: &str) -> u16 {
-    let auth = format!("Bearer {token}");
-    http_request(s.http().expect("web listener"), "GET", "/dashboard/api/session", &[("Authorization", &auth)], b"")
+async fn whoami(s: &TestServer, cookie: &str) -> u16 {
+    http_request(s.http().expect("web listener"), "GET", "/dashboard/api/session", &[("Cookie", cookie)], b"")
         .await
         .expect("an HTTP answer")
         .status
-}
-
-async fn preflight(addr: std::net::SocketAddr, origin: &str) -> anyhow::Result<HttpResponse> {
-    let headers =
-        [("Origin", origin), ("Access-Control-Request-Method", "POST"), ("Access-Control-Request-Headers", "authorization,content-type")];
-    http_request(addr, "OPTIONS", "/dashboard/api/call", &headers, b"").await
-}
-
-fn with_origins() -> Options {
-    Options { extra_config: "[dashboard]\norigins = [\"https://dash.example\"]\n".into(), ..Default::default() }
 }
 
 #[tokio::test]
@@ -119,9 +107,9 @@ async fn accounts_with_keys_for_only_one_scram_hash_sign_in() -> anyhow::Result<
 async fn a_turned_off_account_is_told_only_with_the_right_password() -> anyhow::Result<()> {
     let s = TestServer::start().await?;
     s.add_user("sam", "correct horse").await?;
-    let (token, _) = session(&s, "sam", "correct horse").await;
+    let cookie = session(&s, "sam", "correct horse").await;
     s.set_enabled("sam", false).await?;
-    assert_eq!(whoami(&s, &token).await, 401, "turning the account off ends its sessions");
+    assert_eq!(whoami(&s, &cookie).await, 401, "turning the account off ends its sessions");
     assert_eq!(sign_in_as(&s, "sam", "wrong horse").await.status, 401);
     let r = sign_in_as(&s, "sam", "correct horse").await;
     assert_eq!((r.status, body(&r)["code"].clone()), (403, json!("forbidden")));
@@ -147,7 +135,7 @@ async fn repeated_failures_are_slowed_down() -> anyhow::Result<()> {
 async fn the_cookie_needs_the_dashboard_header_to_change_anything() -> anyhow::Result<()> {
     let s = TestServer::start().await?;
     s.add_admin("root", "correct horse").await?;
-    let (_, cookie) = session(&s, "root", "correct horse").await;
+    let cookie = session(&s, "root", "correct horse").await;
     let cookie_h = ("Cookie", cookie.as_str());
     let addr = s.http().unwrap();
 
@@ -176,28 +164,37 @@ async fn the_cookie_needs_the_dashboard_header_to_change_anything() -> anyhow::R
 }
 
 #[tokio::test]
-async fn bearer_tokens_work_cross_origin_for_listed_origins_only() -> anyhow::Result<()> {
-    let s = TestServer::start_with(with_origins()).await?;
+async fn other_sites_get_no_way_in_even_with_old_origins_config() -> anyhow::Result<()> {
+    let opts = Options { extra_config: "[dashboard]\norigins = [\"https://dash.example\"]\n".into(), ..Default::default() };
+    let s = TestServer::start_with(opts).await?;
     s.add_admin("root", "correct horse").await?;
     let addr = s.http().unwrap();
-    let ok = preflight(addr, "https://dash.example").await?;
-    assert_eq!(ok.status, 204);
-    assert_eq!(ok.header("access-control-allow-origin"), Some("https://dash.example"));
-    assert!(ok.header("access-control-allow-headers").unwrap().contains("authorization"));
-    assert!(ok.header("access-control-allow-credentials").is_none(), "no credentials cross-origin");
-    let evil = preflight(addr, "https://evil.example").await?;
-    assert_eq!(evil.status, 403);
-    assert!(evil.header("access-control-allow-origin").is_none());
+    let cookie = session(&s, "root", "correct horse").await;
+    let token = cookie.trim_start_matches("quark_dash=");
 
-    let (token, _) = session(&s, "root", "correct horse").await;
+    let preflight = [
+        ("Origin", "https://dash.example"),
+        ("Access-Control-Request-Method", "POST"),
+        ("Access-Control-Request-Headers", "x-quark-dashboard"),
+    ];
+    let r = http_request(addr, "OPTIONS", "/dashboard/api/call", &preflight, b"").await?;
+    assert!(r.status >= 400, "{}", r.status);
+    assert!(r.header("access-control-allow-origin").is_none() && r.header("access-control-allow-headers").is_none());
+
+    // The token as a bearer header is just a request without a session.
     let auth = format!("Bearer {token}");
     let req = json!({ "cmd": "status", "args": {} });
-    let r = post(&s, "/dashboard/api/call", &[("Authorization", &auth), ("Origin", "https://dash.example")], &req).await;
-    assert_eq!(r.status, 200, "bearer requests don't need the CSRF header");
-    assert_eq!(r.header("access-control-allow-origin"), Some("https://dash.example"));
-    let r = post(&s, "/dashboard/api/call", &[("Authorization", &auth), ("Origin", "https://evil.example")], &req).await;
-    assert!(r.header("access-control-allow-origin").is_none(), "the browser keeps the answer from other sites");
-    assert_eq!(whoami(&s, "x".repeat(43).as_str()).await, 401);
+    let r = post(&s, "/dashboard/api/call", &[("Authorization", &auth), CSRF], &req).await;
+    assert_eq!((r.status, body(&r)["code"].clone()), (401, json!("unauthorized")));
+    let r = http_request(addr, "GET", "/dashboard/api/session", &[("Authorization", &auth)], b"").await?;
+    assert_eq!(r.status, 401);
+
+    let r = post(&s, "/dashboard/api/call", &[("Cookie", &cookie), CSRF, ("Origin", "https://dash.example")], &req).await;
+    assert_eq!(r.status, 200);
+    assert!(r.header("access-control-allow-origin").is_none(), "the browser keeps the answer from the other site");
+    let r = http_request(addr, "GET", "/dashboard/api/meta", &[("Origin", "https://dash.example")], b"").await?;
+    assert!(r.header("access-control-allow-origin").is_none());
+    assert_eq!(whoami(&s, &format!("quark_dash={}", "x".repeat(43))).await, 401);
     Ok(())
 }
 
@@ -206,8 +203,8 @@ async fn members_only_reach_their_own_account() -> anyhow::Result<()> {
     let s = TestServer::start().await?;
     s.add_user("sam", "correct horse").await?;
     s.add_user("kim", "battery staple").await?;
-    let (sam, _) = session(&s, "sam", "correct horse").await;
-    let (kim, _) = session(&s, "kim", "battery staple").await;
+    let sam = session(&s, "sam", "correct horse").await;
+    let kim = session(&s, "kim", "battery staple").await;
     let host = s.domain();
 
     for (cmd, args) in [
@@ -218,18 +215,18 @@ async fn members_only_reach_their_own_account() -> anyhow::Result<()> {
         ("update.check", json!({})),
         ("update.install", json!({})),
     ] {
-        let r = call_bearer(&s, &sam, cmd, args).await;
+        let r = call(&s, &sam, cmd, args).await;
         assert_eq!((r.status, body(&r)["code"].clone()), (403, json!("forbidden")), "{cmd}");
     }
     assert!(can_sign_in(&s, "kim", "battery staple").await, "kim's account is untouched");
 
-    let me = body(&call_bearer(&s, &sam, "me.get", json!({ "jid": "kim@quark.test" })).await)["value"].clone();
+    let me = body(&call(&s, &sam, "me.get", json!({ "jid": "kim@quark.test" })).await)["value"].clone();
     assert_eq!((me["jid"].clone(), me["role"].clone()), (json!("sam@quark.test"), json!("member")), "arguments can't name someone else");
-    assert_eq!(body(&call_bearer(&s, &sam, "status", json!({})).await)["ok"], true);
+    assert_eq!(body(&call(&s, &sam, "status", json!({})).await)["ok"], true);
 
     // Kim's dashboard session can't be ended from Sam's.
-    let kims = body(&call_bearer(&s, &kim, "me.sessions", json!({})).await)["value"][0]["id"].as_str().unwrap().to_string();
-    let r = body(&call_bearer(&s, &sam, "me.sessions.revoke", json!({ "id": kims })).await);
+    let kims = body(&call(&s, &kim, "me.sessions", json!({})).await)["value"][0]["id"].as_str().unwrap().to_string();
+    let r = body(&call(&s, &sam, "me.sessions.revoke", json!({ "id": kims })).await);
     assert_eq!(r["code"], "not_found");
     assert_eq!(whoami(&s, &kim).await, 200);
     Ok(())
@@ -242,18 +239,18 @@ async fn members_sign_out_their_own_devices() -> anyhow::Result<()> {
     s.add_user("kim", "battery staple").await?;
     let mut phone = s.login("sam", "correct horse").await?;
     let mut kims = s.login("kim", "battery staple").await?;
-    let (sam, _) = session(&s, "sam", "correct horse").await;
-    let me = body(&call_bearer(&s, &sam, "me.get", json!({})).await)["value"].clone();
+    let sam = session(&s, "sam", "correct horse").await;
+    let me = body(&call(&s, &sam, "me.get", json!({})).await)["value"].clone();
     let devices = me["devices"].as_array().unwrap();
     assert_eq!(devices.len(), 1);
     let resource = devices[0]["resource"].as_str().unwrap().to_string();
 
     let kim_res = kims.jid.clone().unwrap().split('/').nth(1).unwrap().to_string();
     if kim_res != resource {
-        let r = body(&call_bearer(&s, &sam, "me.signout", json!({ "resource": kim_res })).await);
+        let r = body(&call(&s, &sam, "me.signout", json!({ "resource": kim_res })).await);
         assert_eq!(r["code"], "not_found", "another account's device isn't Sam's to end");
     }
-    assert_eq!(body(&call_bearer(&s, &sam, "me.signout", json!({ "resource": resource })).await)["ok"], true);
+    assert_eq!(body(&call(&s, &sam, "me.signout", json!({ "resource": resource })).await)["ok"], true);
     assert_eq!(stream_error(&mut phone).await, "reset");
     kims.send_raw("<presence/>").await?;
     assert!(s.srv.sessions.is_online(&quark_testkit::quark_core::Jid::parse("kim@quark.test")?));
@@ -264,14 +261,14 @@ async fn members_sign_out_their_own_devices() -> anyhow::Result<()> {
 async fn a_new_password_ends_the_other_dashboard_sessions() -> anyhow::Result<()> {
     let s = TestServer::start().await?;
     s.add_user("sam", "correct horse").await?;
-    let (here, _) = session(&s, "sam", "correct horse").await;
-    let (laptop, _) = session(&s, "sam", "correct horse").await;
+    let here = session(&s, "sam", "correct horse").await;
+    let laptop = session(&s, "sam", "correct horse").await;
 
-    let r = body(&call_bearer(&s, &here, "me.password", json!({ "current": "wrong horse", "next": "battery staple" })).await);
+    let r = body(&call(&s, &here, "me.password", json!({ "current": "wrong horse", "next": "battery staple" })).await);
     assert_eq!(r["code"], "invalid");
-    let r = body(&call_bearer(&s, &here, "me.password", json!({ "current": "correct horse", "next": "short" })).await);
+    let r = body(&call(&s, &here, "me.password", json!({ "current": "correct horse", "next": "short" })).await);
     assert_eq!(r["code"], "invalid", "the usual length rule");
-    let r = body(&call_bearer(&s, &here, "me.password", json!({ "current": "correct horse", "next": "battery staple" })).await);
+    let r = body(&call(&s, &here, "me.password", json!({ "current": "correct horse", "next": "battery staple" })).await);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(whoami(&s, &laptop).await, 401);
     assert_eq!(whoami(&s, &here).await, 200, "the session it was changed from stays");
@@ -289,21 +286,21 @@ async fn role_changes_and_deletion_end_sessions() -> anyhow::Result<()> {
     let s = TestServer::start().await?;
     s.add_admin("root", "correct horse").await?;
     s.add_user("sam", "battery staple").await?;
-    let (root, _) = session(&s, "root", "correct horse").await;
-    let (sam, _) = session(&s, "sam", "battery staple").await;
+    let root = session(&s, "root", "correct horse").await;
+    let sam = session(&s, "sam", "battery staple").await;
     let host = s.domain();
 
     // Setting the role it already has changes nothing.
-    let r = call_bearer(&s, &root, "account.update", json!({ "host": host, "user": "sam", "role": "member" })).await;
+    let r = call(&s, &root, "account.update", json!({ "host": host, "user": "sam", "role": "member" })).await;
     assert_eq!(body(&r)["ok"], true);
     assert_eq!(whoami(&s, &sam).await, 200);
-    call_bearer(&s, &root, "account.update", json!({ "host": host, "user": "sam", "role": "admin" })).await;
+    call(&s, &root, "account.update", json!({ "host": host, "user": "sam", "role": "admin" })).await;
     assert_eq!(whoami(&s, &sam).await, 401);
 
-    let (sam, _) = session(&s, "sam", "battery staple").await;
-    let snapshot = call_bearer(&s, &sam, "snapshot", json!({})).await;
+    let sam = session(&s, "sam", "battery staple").await;
+    let snapshot = call(&s, &sam, "snapshot", json!({})).await;
     assert_eq!(snapshot.status, 200, "an admin now");
-    assert_eq!(body(&call_bearer(&s, &root, "account.delete", json!({ "host": host, "user": "sam" })).await)["ok"], true);
+    assert_eq!(body(&call(&s, &root, "account.delete", json!({ "host": host, "user": "sam" })).await)["ok"], true);
     assert_eq!(whoami(&s, &sam).await, 401);
     Ok(())
 }
@@ -312,14 +309,14 @@ async fn role_changes_and_deletion_end_sessions() -> anyhow::Result<()> {
 async fn members_invite_friends_only_when_sign_up_allows_it() -> anyhow::Result<()> {
     let s = TestServer::start().await?;
     s.add_user("sam", "correct horse").await?;
-    let (sam, _) = session(&s, "sam", "correct horse").await;
-    let inv = body(&call_bearer(&s, &sam, "me.invite", json!({})).await)["value"].clone();
+    let sam = session(&s, "sam", "correct horse").await;
+    let inv = body(&call(&s, &sam, "me.invite", json!({})).await)["value"].clone();
     assert_eq!((inv["inviter"].clone(), inv["role"].clone()), (json!("sam@quark.test"), json!("member")));
 
     let mut settings = s.srv.host(s.domain()).unwrap().settings().as_ref().clone();
     settings.sign_up = quark::settings::SignUp::Closed;
     s.srv.set_settings(s.domain(), settings).await.map_err(anyhow::Error::msg)?;
-    let r = call_bearer(&s, &sam, "me.invite", json!({})).await;
+    let r = call(&s, &sam, "me.invite", json!({})).await;
     assert_eq!((r.status, body(&r)["code"].clone()), (403, json!("forbidden")));
     Ok(())
 }
@@ -328,16 +325,15 @@ async fn members_invite_friends_only_when_sign_up_allows_it() -> anyhow::Result<
 async fn admin_calls_answer_like_the_admin_api() -> anyhow::Result<()> {
     let s = TestServer::start().await?;
     s.add_admin("root", "correct horse").await?;
-    let (root, _) = session(&s, "root", "correct horse").await;
+    let root = session(&s, "root", "correct horse").await;
     let r =
-        call_bearer(&s, &root, "account.create", json!({ "host": s.domain(), "user": "new", "password": "pw for new", "role": "member" }))
-            .await;
+        call(&s, &root, "account.create", json!({ "host": s.domain(), "user": "new", "password": "pw for new", "role": "member" })).await;
     assert_eq!(body(&r), json!({ "ok": true, "value": true }));
-    let r = call_bearer(&s, &root, "account.create", json!({ "host": s.domain(), "user": "new", "password": "pw for new" })).await;
+    let r = call(&s, &root, "account.create", json!({ "host": s.domain(), "user": "new", "password": "pw for new" })).await;
     assert_eq!((r.status, body(&r)["code"].clone()), (200, json!("exists")));
-    let r = call_bearer(&s, &root, "no.such", json!({})).await;
+    let r = call(&s, &root, "no.such", json!({})).await;
     assert_eq!(body(&r)["code"], "invalid");
-    let snap = body(&call_bearer(&s, &root, "snapshot", json!({})).await);
+    let snap = body(&call(&s, &root, "snapshot", json!({})).await);
     assert!(snap["value"]["hosts"][0]["accounts"].as_array().unwrap().iter().any(|a| a["user"] == "new"));
     Ok(())
 }
@@ -396,8 +392,8 @@ async fn update_checks_report_the_newest_release_for_the_channel() -> anyhow::Re
     let cfg = format!("[update]\nauto = \"off\"\nreleases_url = \"{url}\"\n");
     let s = TestServer::start_with(Options { extra_config: cfg, ..Default::default() }).await?;
     s.add_admin("root", "correct horse").await?;
-    let (root, _) = session(&s, "root", "correct horse").await;
-    let v = body(&call_bearer(&s, &root, "update.check", json!({})).await)["value"].clone();
+    let root = session(&s, "root", "correct horse").await;
+    let v = body(&call(&s, &root, "update.check", json!({})).await)["value"].clone();
     assert_eq!(v["current"], env!("CARGO_PKG_VERSION"));
     assert_eq!((v["latest"].clone(), v["notes"].clone()), (json!("98.1.0"), json!("Fixes")), "stable skips the release candidate");
     assert_eq!(v["auto"], "off");

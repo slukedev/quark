@@ -157,7 +157,6 @@ cert_dir = "/etc/quark/certs"
 
 [dashboard]
 enabled = true
-origins = []
 session_hours = 12
 
 [update]

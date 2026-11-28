@@ -28,7 +28,7 @@ use tokio::net::TcpStream;
 pub use quark_core;
 
 mod web;
-pub use web::{http_request, BoshClient, HttpResponse, WsClient, VIA_TLS_PROXY};
+pub use web::{http_request, http_request_with_prefix, https_request, BoshClient, HttpResponse, WsClient, VIA_TLS_PROXY};
 pub mod turn;
 
 /// The domain every test server serves.
@@ -60,6 +60,8 @@ pub struct Options {
     pub s2s_tls: bool,
     /// Certificates for the cert folder: (domain, certificate PEM, key PEM).
     pub certs: Vec<(String, String, String)>,
+    /// Extra TOML lines inside `[listen]` (e.g. `https = ["127.0.0.1:0"]`).
+    pub listen_extra: String,
 }
 
 impl TestServer {
@@ -82,10 +84,10 @@ impl TestServer {
         let local = "127.0.0.1:0";
         let text = format!(
             "[server]\ndata_dir = {data:?}\nlog = \"warn\"\n\n[tls]\ncert_dir = {certs:?}\nrequire_c2s = {}\n\n\
-             [listen]\nc2s = [\"{local}\"]\nc2s_tls = [\"{local}\"]\ns2s = [\"{local}\"]\ns2s_tls = {s2s_tls}\nhttp = [\"{local}\"]\n\n\
+             [listen]\nc2s = [\"{local}\"]\nc2s_tls = [\"{local}\"]\ns2s = [\"{local}\"]\ns2s_tls = {s2s_tls}\nhttp = [\"{local}\"]\n{}\n\n\
              [turn]\nlisten = \"{local}\"\n\n\
              [[host]]\ndomain = \"{domain}\"\nadmins = [\"admin@{domain}\"]\n\n{}",
-            !o.allow_plain, o.extra_config
+            !o.allow_plain, o.listen_extra, o.extra_config
         );
         let path = dir.path().join("quark.toml");
         std::fs::write(&path, &text)?;
@@ -154,6 +156,11 @@ impl TestServer {
     /// The HTTP port, when the web listener is running.
     pub fn http(&self) -> Option<SocketAddr> {
         self.listening.http.first().copied()
+    }
+
+    /// Every web port: the `http` ones, then the `https` ones.
+    pub fn web_ports(&self) -> &[SocketAddr] {
+        &self.listening.http
     }
 
     pub async fn add_user(&self, user: &str, password: &str) -> anyhow::Result<()> {
@@ -321,6 +328,32 @@ impl Client {
         };
         c.open().await?;
         Ok(c)
+    }
+
+    /// Like [`Client::connect`], with `prefix` written first (a PROXY protocol header).
+    pub async fn connect_with_prefix(addr: SocketAddr, domain: &str, prefix: &[u8]) -> anyhow::Result<Client> {
+        let mut tcp = TcpStream::connect(addr).await?;
+        tcp.write_all(prefix).await?;
+        let mut c = Self::from_tcp(tcp, domain);
+        c.open().await?;
+        Ok(c)
+    }
+
+    fn from_tcp(tcp: TcpStream, domain: &str) -> Client {
+        let (r, w) = tokio::io::split(Io::Plain(tcp));
+        Client {
+            reader: Some(StreamReader::new(r, 16 << 20)),
+            writer: Some(w),
+            domain: domain.to_string(),
+            features: None,
+            jid: None,
+            header: Vec::new(),
+            alpn: None,
+            backlog: Default::default(),
+            exporter: None,
+            disco: None,
+            disco_queries: 0,
+        }
     }
 
     /// Opens a TCP connection and sends nothing, for tests that write their own stream header.
@@ -683,7 +716,11 @@ impl Client {
     }
 }
 
-async fn tls_connect(tcp: TcpStream, domain: &str, alpn: &[&[u8]]) -> anyhow::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+pub(crate) async fn tls_connect(
+    tcp: TcpStream,
+    domain: &str,
+    alpn: &[&[u8]],
+) -> anyhow::Result<tokio_rustls::client::TlsStream<TcpStream>> {
     tls_connect_with(tcp, domain, alpn, rustls::DEFAULT_VERSIONS).await
 }
 
