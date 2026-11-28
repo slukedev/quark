@@ -63,6 +63,8 @@
 - A PLAIN sign-in with a username that doesn't exist takes as long to fail as one with a wrong
   password, so the timing no longer tells which accounts exist. SCRAM and the dashboard already
   did this.
+- A bug that panicked while using the database no longer leaves every later read or write
+  failing until a restart: the half-done transaction is rolled back and the next one goes on.
 
 ## 0.3.0 - 2026-11-28
 

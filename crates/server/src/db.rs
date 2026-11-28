@@ -4,7 +4,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -16,8 +16,6 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("database task failed: {0}")]
     Join(String),
-    #[error("database lock poisoned")]
-    Poisoned,
 }
 
 /// A feature's schema history: `steps[n]` takes the schema from version n to n+1. Never edit a
@@ -40,6 +38,16 @@ struct Inner {
 }
 
 const READERS: usize = 4;
+
+/// Locks a connection even after a call panicked while holding it: the panic rolled its
+/// transaction back as it unwound, so the connection is fine, and refusing it would stop every
+/// later read or write until a restart.
+fn lock(m: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    m.lock().unwrap_or_else(|e| {
+        m.clear_poison();
+        e.into_inner()
+    })
+}
 
 fn tune(c: &Connection) -> rusqlite::Result<()> {
     c.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -73,7 +81,7 @@ impl Db {
 
     /// Brings every feature's tables up to date, each in its own transaction.
     pub fn migrate(&self, migrations: &[&Migration]) -> Result<(), DbError> {
-        let mut c = self.inner.writer.lock().map_err(|_| DbError::Poisoned)?;
+        let mut c = lock(&self.inner.writer);
         c.execute_batch("CREATE TABLE IF NOT EXISTS schema_versions (module TEXT PRIMARY KEY, version INTEGER NOT NULL)")?;
         for m in migrations {
             let have: usize = c
@@ -103,7 +111,7 @@ impl Db {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
             if inner.readers.is_empty() {
-                let c = inner.writer.lock().map_err(|_| DbError::Poisoned)?;
+                let c = lock(&inner.writer);
                 return f(&c).map_err(DbError::from);
             }
             // A free reader if there is one, so one slow query doesn't hold up the reads queued
@@ -111,13 +119,16 @@ impl Db {
             let n = inner.readers.len();
             let start = inner.next.fetch_add(1, Ordering::Relaxed);
             let free = (0..n).find_map(|i| match inner.readers[(start + i) % n].try_lock() {
-                Ok(c) => Some(Ok(c)),
-                Err(std::sync::TryLockError::Poisoned(_)) => Some(Err(DbError::Poisoned)),
-                Err(std::sync::TryLockError::WouldBlock) => None,
+                Ok(c) => Some(c),
+                Err(TryLockError::Poisoned(e)) => {
+                    inner.readers[(start + i) % n].clear_poison();
+                    Some(e.into_inner())
+                }
+                Err(TryLockError::WouldBlock) => None,
             });
             let c = match free {
-                Some(c) => c?,
-                None => inner.readers[start % n].lock().map_err(|_| DbError::Poisoned)?,
+                Some(c) => c,
+                None => lock(&inner.readers[start % n]),
             };
             f(&c).map_err(DbError::from)
         })
@@ -133,7 +144,7 @@ impl Db {
     {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
-            let mut c = inner.writer.lock().map_err(|_| DbError::Poisoned)?;
+            let mut c = lock(&inner.writer);
             let tx = c.transaction()?;
             let out = f(&tx)?;
             tx.commit()?;
@@ -145,7 +156,7 @@ impl Db {
 
     /// Synchronous write for startup and tests (not from async code).
     pub fn write_blocking<T>(&self, f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>) -> Result<T, DbError> {
-        let mut c = self.inner.writer.lock().map_err(|_| DbError::Poisoned)?;
+        let mut c = lock(&self.inner.writer);
         let tx = c.transaction()?;
         let out = f(&tx)?;
         tx.commit()?;
@@ -167,6 +178,29 @@ mod tests {
         db.write(|t| t.execute("INSERT INTO a (x, y) VALUES (1, 'z')", [])).await.unwrap();
         let y: String = db.read(|c| c.query_row("SELECT y FROM a", [], |r| r.get(0))).await.unwrap();
         assert_eq!(y, "z");
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_one_call_leaves_the_database_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("q.db")).unwrap();
+        db.migrate(&[&M]).unwrap();
+        let r = db
+            .write(|t| {
+                t.execute("INSERT INTO a (x) VALUES (1)", [])?;
+                panic!("a bug in one module");
+                #[allow(unreachable_code)]
+                Ok(())
+            })
+            .await;
+        assert!(matches!(r, Err(DbError::Join(_))), "{r:?}");
+        for _ in 0..READERS {
+            let r: Result<(), DbError> = db.read(|_| panic!("a bug in a read")).await;
+            assert!(r.is_err());
+        }
+        db.write(|t| t.execute("INSERT INTO a (x) VALUES (2)", [])).await.unwrap();
+        let xs: Vec<i64> = db.read(|c| c.prepare("SELECT x FROM a")?.query_map([], |r| r.get(0))?.collect()).await.unwrap();
+        assert_eq!(xs, [2], "the half-done transaction was rolled back");
     }
 
     #[tokio::test]
