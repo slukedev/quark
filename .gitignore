@@ -5,3 +5,10 @@
 /data
 /.claude/worktrees
 /target-*
+
+# Web dashboard
+web/node_modules/
+web/dist/
+web/dist-*/
+web/e2e/report/
+web/.vercel/

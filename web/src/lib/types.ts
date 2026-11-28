@@ -1,0 +1,153 @@
+export type Role = "admin" | "member";
+export type SignUp = "closed" | "invite" | "open";
+export type HistoryKeep = "off" | "1w" | "1m" | "3m" | "1y" | "never";
+
+export interface Settings {
+  signUp: SignUp;
+  history: HistoryKeep;
+  groups: { on: boolean; host: string; whoCreates: "everyone" | "admins" };
+  files: { on: boolean; host: string; maxMb: number; keepDays: number };
+  push: boolean;
+  federation: boolean;
+  web: boolean;
+  calls: { on: boolean; host: string };
+  welcome: string | null;
+  contact: string | null;
+}
+
+export interface Invite {
+  token: string;
+  username: string | null;
+  role: Role;
+  created: number;
+  expires: number;
+  uri: string;
+  page: string | null;
+  reusable: boolean;
+  reset: boolean;
+  inviter?: string | null;
+  uses?: number;
+}
+
+export interface Device {
+  resource: string;
+  client: string | null;
+  ip: string | null;
+  secure: boolean;
+  since: number | null;
+  resumable: boolean;
+  inactive: boolean;
+}
+
+export interface Account {
+  user: string;
+  role: Role;
+  enabled: boolean;
+  created: number | null;
+  passwordChanged: number | null;
+  lastActive: number | null;
+  devices: Device[];
+}
+
+export interface Room {
+  jid: string;
+  name: string | null;
+  description: string | null;
+  public: boolean;
+  membersOnly: boolean;
+  persistent: boolean;
+  occupants: number;
+}
+
+export interface Tls {
+  selfSigned: boolean;
+  notAfter: number | null;
+  issuer: string | null;
+}
+
+export interface HostSnapshot {
+  host: string;
+  settings: Settings;
+  admins: string[];
+  accounts: Account[];
+  invites: Invite[];
+  rooms: Room[];
+  groupsHost: string | null;
+  filesHost: string | null;
+  modules: string[];
+  requireEncryption: boolean;
+  tls: Tls | null;
+}
+
+export interface Snapshot {
+  server: "quark";
+  version: string;
+  startedAt: number;
+  configFile: string;
+  certDir: string;
+  hosts: HostSnapshot[];
+  turn: { builtIn: boolean; port: number; relayMin: number; relayMax: number; running: boolean };
+  stats: { c2s: number; s2sIn: number; s2sOut: number; stanzasIn: number; stanzasOut: number };
+}
+
+export interface Meta {
+  server: "quark";
+  version: string;
+  hosts: string[];
+  dashboard: boolean;
+}
+
+export interface SessionUser {
+  jid: string;
+  host: string;
+  role: Role;
+  expires: number;
+}
+
+export interface MyDevice {
+  resource: string;
+  client: string | null;
+  ip?: string | null;
+  since: number | null;
+  current?: boolean;
+}
+
+export interface Me {
+  jid: string;
+  role: Role;
+  created: number | null;
+  passwordChanged?: number | null;
+  lastActive?: number | null;
+  devices: MyDevice[];
+  storageMb?: number;
+  canInvite?: boolean;
+}
+
+export interface DashSession {
+  id: string;
+  created: number;
+  lastSeen: number;
+  ua?: string | null;
+  current: boolean;
+}
+
+export type UpdateAuto = "off" | "notify" | "install";
+export type UpdateChannel = "stable" | "edge";
+
+export interface UpdateInfo {
+  current: string;
+  latest: string | null;
+  notes: string | null;
+  url: string | null;
+  published: number | null;
+  mode: "binary" | "container";
+  canInstall: boolean;
+  auto: UpdateAuto;
+  checkedAt: number;
+}
+
+export interface ConfigCheck {
+  ok: boolean;
+  line: number | null;
+  message: string;
+}
