@@ -23,7 +23,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use parking_lot::Mutex;
-use quark_core::xml::{escape, Node, StreamEvent, XmlError};
+use quark_core::xml::{escape, node_budget, Node, StreamEvent, XmlError};
 use quark_core::{ns, Element};
 use rand::Rng;
 use tokio::sync::{mpsc, Notify};
@@ -169,7 +169,9 @@ pub(super) async fn handler(State(st): AppState, Extension(conn): Extension<Conn
         Ok(Err(_)) => return terminate("policy-violation"),
         Err(_) => return (StatusCode::REQUEST_TIMEOUT, "The request body took too long.\n").into_response(),
     };
-    let Some(el) = std::str::from_utf8(&bytes).ok().and_then(|t| Element::parse(t).ok()).filter(|e| e.is("body", ns::BOSH)) else {
+    let nodes = node_budget(u64::try_from(limit).unwrap_or(u64::MAX));
+    let Some(el) = std::str::from_utf8(&bytes).ok().and_then(|t| Element::parse_limited(t, nodes).ok()).filter(|e| e.is("body", ns::BOSH))
+    else {
         return terminate("bad-request");
     };
     let Some(rid) = el.attr("rid").and_then(|r| r.trim().parse::<u64>().ok()) else { return terminate("bad-request") };

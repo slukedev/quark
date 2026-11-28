@@ -56,6 +56,11 @@
   the client timed out. Behind a TCP proxy (`listen.proxy_protocol`, Fly.io) links stay on 443.
 - Without a TLS listener of its own or `http.public_url`, Quark says at startup that links
   assume a TLS proxy on port 443.
+- A stanza made of tens of thousands of tiny elements took some forty times its size in
+  memory, so a few connections could exhaust a small server before signing in. Stanzas may
+  now hold one element, attribute or text per 16 bytes of the stanza limit, on every transport
+  and on links between servers, and before signing in a client's elements are limited to
+  32 KB. Ordinary stanzas, large bodies included, are far below both.
 - Links to other servers are capped (`s2s.max_outgoing`, 2000 by default). Each new domain a
   message names starts one, so an account could open connections until the server ran out of
   sockets for everyone; past the cap, messages to servers not yet linked bounce with a "try

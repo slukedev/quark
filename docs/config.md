@@ -53,8 +53,8 @@ https = []                 # the same with Quark's own TLS, e.g. ["[::]:5443"]; 
 proxy_protocol = []        # networks of TCP proxies that send PROXY v2 headers, e.g. ["172.16.0.0/16"] (see below)
 
 [limits]
-c2s_stanza_bytes = 262144         # also caps PEP items replies, with s2s_stanza_bytes
-s2s_stanza_bytes = 524288
+c2s_stanza_bytes = 262144         # also caps PEP items replies, with s2s_stanza_bytes; 32 KB before signing in
+s2s_stanza_bytes = 524288         # a stanza may also hold one element, attribute or text per 16 bytes of these
 c2s_bytes_per_sec = 65536       # sustained, with a 4x burst
 auth_timeout_secs = 60
 resume_secs = 600               # how long a dropped phone can resume its session

@@ -193,3 +193,34 @@ async fn connections_signing_in_are_capped_per_address() -> anyhow::Result<()> {
     assert_eq!(r.attr("type"), Some("result"), "{r}");
     Ok(())
 }
+
+#[tokio::test]
+async fn elements_before_signing_in_stay_small() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    let mut c = crate::common::unauthenticated(&s).await?;
+    let name = "x".repeat(64 * 1024);
+    c.send_raw(&format!("<iq type='set' id='r'><query xmlns='jabber:iq:register'><username>{name}</username></query></iq>")).await?;
+    assert_eq!(crate::common::stream_error(&mut c).await, "policy-violation");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stanzas_of_countless_tiny_elements_end_the_stream() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", PW).await?;
+    s.add_user("bob", PW).await?;
+    let mut alice = s.online("alice", PW, "phone").await?;
+    let mut bob = s.online("bob", PW, "laptop").await?;
+    // Big but ordinary, once signed in: delivered.
+    let text = "y".repeat(100 * 1024);
+    alice.send_raw(&format!("<message to='{}' type='chat'><body>{text}</body></message>", jid("bob"))).await?;
+    let got = bob.expect(|e| e.name() == "message").await?;
+    assert_eq!(got.child_text("body", ns::CLIENT).map(|b| b.len()), Some(text.len()));
+    // Smaller, but tens of thousands of elements, each of which costs far more in memory than
+    // on the wire.
+    let tiny = "<a xmlns='urn:x'/>".repeat(20_000);
+    alice.send_raw(&format!("<message to='{}' type='chat'>{tiny}</message>", jid("bob"))).await?;
+    assert_eq!(crate::common::stream_error(&mut alice).await, "policy-violation");
+    bob.expect_silence(QUIET).await?;
+    Ok(())
+}

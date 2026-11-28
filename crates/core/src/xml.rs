@@ -29,6 +29,13 @@ const MAX_NS_DECLS: usize = 32;
 /// prefix lookup, which scans the bindings in scope.
 const MAX_NS_IN_SCOPE: usize = MAX_DEPTH + MAX_NS_DECLS;
 
+/// The elements, attributes and text nodes a stanza of at most `max_bytes` may hold: one per 16
+/// bytes. Each takes about a hundred bytes or more in memory, so without this a stanza of
+/// nothing but `<a/>` would take some forty times its size.
+pub fn node_budget(max_bytes: u64) -> usize {
+    usize::try_from(max_bytes / 16).unwrap_or(usize::MAX).max(256)
+}
+
 use crate::ns;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -360,11 +367,19 @@ impl Element {
 
     /// Parses one complete element (a WebSocket frame, a stored stanza).
     pub fn parse(s: &str) -> Result<Element, XmlError> {
+        Self::parse_limited(s, usize::MAX)
+    }
+
+    /// [`Element::parse`] for something a remote party sent: refused with
+    /// [`XmlError::TooBig`] past `max_nodes` elements, attributes and text nodes (see
+    /// [`node_budget`]).
+    pub fn parse_limited(s: &str, max_nodes: usize) -> Result<Element, XmlError> {
         let mut r = NsReader::from_str(s);
         configure(&mut r);
         let mut stack: Vec<Element> = Vec::new();
         // Text and the references inside it come as separate events: joined back into one node.
         let mut text = String::new();
+        let mut nodes = Nodes::new(max_nodes);
         loop {
             let (res, ev) = r.read_resolved_event().map_err(XmlError::from)?;
             match text_piece(&ev)? {
@@ -376,7 +391,10 @@ impl Element {
                     }
                     continue;
                 }
-                None => flush_text(&mut stack, &mut text),
+                None => {
+                    nodes.text(&stack, &text)?;
+                    flush_text(&mut stack, &mut text)
+                }
             }
             let ens = element_ns(&res);
             match ev {
@@ -384,10 +402,13 @@ impl Element {
                     if stack.len() >= MAX_DEPTH {
                         return Err(XmlError::TooDeep);
                     }
-                    stack.push(start_element(r.resolver(), ens, &e)?)
+                    let el = start_element(r.resolver(), ens, &e)?;
+                    nodes.element(&el)?;
+                    stack.push(el)
                 }
                 Event::Empty(e) => {
                     let el = start_element(r.resolver(), ens, &e)?;
+                    nodes.element(&el)?;
                     match stack.last_mut() {
                         Some(p) => p.append(el),
                         None => return finish_single(&mut r, el),
@@ -404,6 +425,7 @@ impl Element {
                 Event::CData(t) => {
                     let t = checked(t.into_inner())?;
                     if let Some(p) = stack.last_mut() {
+                        nodes.add(1)?;
                         p.append_text(t.into_owned());
                     }
                 }
@@ -412,6 +434,38 @@ impl Element {
                 Event::Eof => return Err(XmlError::Malformed("incomplete document".into())),
             }
         }
+    }
+}
+
+/// Counts what one element and its descendants hold against a [`node_budget`].
+struct Nodes {
+    used: usize,
+    max: usize,
+}
+
+impl Nodes {
+    fn new(max: usize) -> Nodes {
+        Nodes { used: 0, max }
+    }
+
+    fn add(&mut self, n: usize) -> Result<(), XmlError> {
+        self.used = self.used.saturating_add(n);
+        if self.used > self.max {
+            return Err(XmlError::TooBig);
+        }
+        Ok(())
+    }
+
+    fn element(&mut self, el: &Element) -> Result<(), XmlError> {
+        self.add(1 + el.attrs.len())
+    }
+
+    /// The text about to be flushed into the open element, if any.
+    fn text(&mut self, stack: &[Element], text: &str) -> Result<(), XmlError> {
+        if text.is_empty() || stack.is_empty() {
+            return Ok(());
+        }
+        self.add(1)
     }
 }
 
@@ -709,7 +763,9 @@ pub struct StreamReader<R> {
     /// Text of the open element not yet appended (text and references come as separate events).
     text: String,
     opened: bool,
-    /// Largest top-level element, in bytes.
+    /// What the top-level element being read holds so far (see [`node_budget`]).
+    nodes: Nodes,
+    /// Largest top-level element, in bytes. Its [`node_budget`] applies too.
     pub max_stanza: u64,
     /// jabber:server elements become jabber:client, so the rest of the server sees one namespace.
     pub server_ns: bool,
@@ -734,6 +790,7 @@ impl<R: AsyncRead + Unpin> StreamReader<R> {
             stack: Vec::new(),
             text: String::new(),
             opened: false,
+            nodes: Nodes::new(node_budget(max_stanza)),
             max_stanza,
             server_ns: false,
         }
@@ -800,6 +857,7 @@ impl<R: AsyncRead + Unpin> StreamReader<R> {
             if self.stack.is_empty() {
                 // Each top-level element gets its own allowance, counted from what's been read so far.
                 self.limit.store(self.count.load(Ordering::Relaxed) + self.max_stanza + READ_AHEAD, Ordering::Relaxed);
+                self.nodes = Nodes::new(node_budget(self.max_stanza));
             }
             self.buf.clear();
             let (res, ev) = match self.reader.read_resolved_event_into_async(&mut self.buf).await {
@@ -817,6 +875,7 @@ impl<R: AsyncRead + Unpin> StreamReader<R> {
                 }
                 continue;
             }
+            self.nodes.text(&self.stack, &self.text)?;
             flush_text(&mut self.stack, &mut self.text);
             match ev {
                 Event::Decl(_) => {}
@@ -856,6 +915,7 @@ impl<R: AsyncRead + Unpin> StreamReader<R> {
                 }
                 Event::Start(e) => {
                     let mut el = start_element(self.reader.resolver(), res, &e)?;
+                    self.nodes.element(&el)?;
                     if self.server_ns && el.ns == ns::SERVER {
                         el.ns = ns::CLIENT.to_string();
                     }
@@ -866,6 +926,7 @@ impl<R: AsyncRead + Unpin> StreamReader<R> {
                 }
                 Event::Empty(e) => {
                     let mut el = start_element(self.reader.resolver(), res, &e)?;
+                    self.nodes.element(&el)?;
                     if self.server_ns && el.ns == ns::SERVER {
                         el.ns = ns::CLIENT.to_string();
                     }
@@ -885,6 +946,7 @@ impl<R: AsyncRead + Unpin> StreamReader<R> {
                 Event::CData(t) => {
                     if let Some(p) = self.stack.last_mut() {
                         let t = checked(t.into_inner())?;
+                        self.nodes.add(1)?;
                         p.append_text(t.into_owned());
                     }
                 }
@@ -1087,5 +1149,42 @@ mod tests {
         let mut r = StreamReader::new(&data[..], 1024);
         r.next().await.unwrap();
         assert!(matches!(r.next().await, Err(XmlError::TooBig)));
+    }
+
+    /// `n` copies of `unit` inside one message.
+    fn message_of(unit: &str, n: usize) -> String {
+        format!("<message xmlns='jabber:client'>{}</message>", unit.repeat(n))
+    }
+
+    #[tokio::test]
+    async fn stanzas_of_tiny_nodes_are_refused_before_they_fill_memory() {
+        let max = 64 * 1024;
+        let budget = node_budget(max);
+        // Each with the nodes it holds: elements, attributes, text.
+        for (unit, nodes) in [("<a/>", 1), ("x<a/>", 2), ("<a b='' c='' d=''/>", 4), ("<![CDATA[x]]><a/>", 2)] {
+            let fits = message_of(unit, budget / nodes / 2);
+            let dense = message_of(unit, budget / nodes + 1);
+            assert!(dense.len() < max as usize, "{unit}: within the byte limit, so only the node budget refuses it");
+            let data = format!("<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'>{fits}{dense}{fits}");
+            let mut r = StreamReader::new(data.as_bytes(), max);
+            r.next().await.unwrap();
+            assert!(matches!(r.next().await, Ok(Some(StreamEvent::Stanza(_)))), "{unit}");
+            assert!(matches!(r.next().await, Err(XmlError::TooBig)), "{unit}");
+            assert!(Element::parse_limited(&fits, budget).is_ok(), "{unit}");
+            assert!(matches!(Element::parse_limited(&dense, budget), Err(XmlError::TooBig)), "{unit}");
+            assert!(Element::parse(&dense).is_ok(), "{unit}: trusted documents have no budget");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_budget_is_per_stanza() {
+        let max = 64 * 1024;
+        let one = message_of("<a/>", node_budget(max) / 2);
+        let data = format!("<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'>{}", one.repeat(5));
+        let mut r = StreamReader::new(data.as_bytes(), max);
+        r.next().await.unwrap();
+        for _ in 0..5 {
+            assert!(matches!(r.next().await, Ok(Some(StreamEvent::Stanza(_)))));
+        }
     }
 }

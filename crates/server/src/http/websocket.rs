@@ -17,13 +17,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use quark_core::xml::{StreamEvent, XmlError};
+use quark_core::xml::{node_budget, StreamEvent, XmlError};
 use quark_core::{ns, Element};
 
 use super::{AppState, Conn};
 use crate::sasl::ChannelBindings;
 use crate::server::Server;
-use crate::transport::{StanzaReader, StanzaWriter, StreamError, Transport};
+use crate::transport::{StanzaReader, StanzaWriter, StreamError, Transport, SIGN_IN_STANZA_BYTES};
 
 /// Room for the frame around a maximum-size stanza.
 const FRAME_SLACK: u64 = 4096;
@@ -65,7 +65,7 @@ pub(super) async fn handler(
         let (tx, rx) = socket.split();
         let t = WsTransport {
             srv: st.srv.clone(),
-            reader: WsReader { rx, max_stanza, bytes: 0 },
+            reader: WsReader { rx, max_stanza: max_stanza.min(SIGN_IN_STANZA_BYTES), signed_in: max_stanza, bytes: 0 },
             writer: WsWriter::new(tx, written),
             ip: peer.ip,
             secure: peer.secure,
@@ -78,8 +78,8 @@ pub(super) async fn handler(
 }
 
 /// Parses one frame: `<open/>`, `<close/>` or a stanza-level element.
-pub(crate) fn parse_frame(text: &str) -> Result<StreamEvent, XmlError> {
-    let mut el = Element::parse(text)?;
+pub(crate) fn parse_frame(text: &str, max_nodes: usize) -> Result<StreamEvent, XmlError> {
+    let mut el = Element::parse_limited(text, max_nodes)?;
     if el.ns().is_empty() {
         // RFC 7395 wants an explicit jabber:client, but some libraries leave it out.
         el.rewrite_ns("", ns::CLIENT);
@@ -110,6 +110,8 @@ fn open_frame(from: &str, id: &str, to: Option<&str>) -> Element {
 struct WsReader {
     rx: SplitStream<WebSocket>,
     max_stanza: u64,
+    /// `max_stanza` once the client has signed in.
+    signed_in: u64,
     bytes: u64,
 }
 
@@ -127,7 +129,7 @@ impl WsReader {
                     if t.len() as u64 > self.max_stanza {
                         return Err(XmlError::TooBig);
                     }
-                    return parse_frame(t.as_str()).map(Some);
+                    return parse_frame(t.as_str(), node_budget(self.max_stanza)).map(Some);
                 }
                 Message::Binary(_) => return Err(XmlError::Malformed("binary frames aren't XMPP".into())),
                 // Pongs are answered by the WebSocket layer itself.
@@ -289,6 +291,7 @@ impl Transport for WsTransport {
     fn split(self: Box<Self>) -> (Box<dyn StanzaReader>, Box<dyn StanzaWriter>) {
         let mut me = *self;
         me.negotiating = None;
+        me.reader.max_stanza = me.reader.signed_in;
         (Box::new(me.reader), Box::new(me.writer))
     }
 }
@@ -328,7 +331,7 @@ mod tests {
 
     #[test]
     fn frames_parse() {
-        let open = parse_frame("<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' to='a.test' version='1.0'/>").unwrap();
+        let open = parse_frame("<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' to='a.test' version='1.0'/>", usize::MAX).unwrap();
         match open {
             StreamEvent::Open { attrs, default_ns } => {
                 assert_eq!(default_ns, ns::FRAMING);
@@ -336,15 +339,15 @@ mod tests {
             }
             e => panic!("{e:?}"),
         }
-        assert!(matches!(parse_frame("<close xmlns='urn:ietf:params:xml:ns:xmpp-framing'/>").unwrap(), StreamEvent::Close));
-        assert!(parse_frame("<bogus xmlns='urn:ietf:params:xml:ns:xmpp-framing'/>").is_err());
-        assert!(parse_frame("<message xmlns='jabber:client'/><message xmlns='jabber:client'/>").is_err());
-        assert!(parse_frame("not xml").is_err());
+        assert!(matches!(parse_frame("<close xmlns='urn:ietf:params:xml:ns:xmpp-framing'/>", usize::MAX).unwrap(), StreamEvent::Close));
+        assert!(parse_frame("<bogus xmlns='urn:ietf:params:xml:ns:xmpp-framing'/>", usize::MAX).is_err());
+        assert!(parse_frame("<message xmlns='jabber:client'/><message xmlns='jabber:client'/>", usize::MAX).is_err());
+        assert!(parse_frame("not xml", usize::MAX).is_err());
     }
 
     #[test]
     fn unqualified_stanzas_become_jabber_client() {
-        match parse_frame("<message to='b@a.test'><body>hi</body></message>").unwrap() {
+        match parse_frame("<message to='b@a.test'><body>hi</body></message>", usize::MAX).unwrap() {
             StreamEvent::Stanza(el) => {
                 assert!(el.is("message", ns::CLIENT));
                 assert_eq!(el.child_text("body", ns::CLIENT).as_deref(), Some("hi"));
