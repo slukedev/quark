@@ -18,6 +18,8 @@ seeds them for a domain Quark hasn't seen before.
 | `QUARK_DATA_DIR` | Overrides `server.data_dir`. |
 | `QUARK_TURN_PORT`, `QUARK_TURN_RELAY_MIN`, `QUARK_TURN_RELAY_MAX` | Move the call relay (`turn.listen` port and relay range). In a container, publish them with the same numbers outside and inside. |
 | `QUARK_LOG` | Overrides `server.log` (a `tracing` filter, e.g. `quark=debug`). |
+| `QUARK_INSTALL` | `container` or `binary`: how Quark was installed, which decides whether it may update itself. The image sets `container`. |
+| `QUARK_WEB_DIST` | At build time: the dashboard UI to embed, instead of `web/dist`. |
 | `QUARK_TURN_EXTERNAL_IP` | Overrides `turn.external_ip`: the public IP the call relay advertises. Needed in Docker and behind NAT. |
 
 ## Reference
@@ -64,6 +66,15 @@ trusted_proxies = ["127.0.0.0/8", "::1"]  # reverse proxies whose X-Forwarded-Fo
 metrics = true                            # /metrics for loopback, or private clients through a trusted proxy (see below)
 metrics_token = "long-random-string"      # optional: /metrics then needs "Authorization: Bearer <token>", from anywhere
 strip_photo_metadata = false              # strip EXIF/GPS from JPEG uploads (breaks shared file hashes; see below)
+
+[dashboard]                   # docs/dashboard.md
+enabled = true
+origins = []                  # other sites that may host the UI and call its API with a bearer token
+session_hours = 12            # idle lifetime of a sign-in; at most 168 (a week, also the absolute cap)
+
+[update]
+auto = "notify"               # off | notify | install (binary installs only)
+channel = "stable"            # stable | edge (pre-releases too)
 
 [s2s]
 require_tls = true

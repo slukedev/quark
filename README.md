@@ -29,9 +29,10 @@ echo '{"cmd":"account.create","args":{"host":"chat.example.com","user":"you","pa
 ```
 
 Or download a binary for x86_64 or aarch64 Linux from the
-[releases](https://github.com/slukedev/quark/releases), or build one (Rust 1.89 or newer):
+[releases](https://github.com/slukedev/quark/releases), or build one (Rust 1.89 or newer; Node.js LTS for the dashboard UI, optional):
 
 ```sh
+(cd web && npm ci && npm run build)   # optional: embeds the dashboard
 cargo build --release
 ./target/release/quark --config quark.toml
 ```
@@ -96,6 +97,9 @@ administration (XEP-0050/0133), ping, time, version, last activity, account expo
 - Every chat setting applies live; nothing needs a restart. Certificates hot-reload from a folder.
 - One typed JSON admin API (Unix socket, `quark ctl`, optional HTTP) and an MCP server
   (`quark mcp`) so AI assistants can manage the server with the same tools.
+- A web dashboard at `/dashboard`: sign in with your chat account; admins manage everything,
+  members their own devices and password ([docs/dashboard.md](docs/dashboard.md)).
+- Update checks, and self-updates for binary installs with checksum checks and rollback.
 - Built-in call relay, so calls work across networks without a separate coturn.
 - No passwords stored, only SCRAM keys; usernames can't be probed through SCRAM.
 - Write batching per connection, CSI batching on phones, backpressure on slow clients and fast
