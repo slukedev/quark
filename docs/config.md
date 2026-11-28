@@ -19,6 +19,7 @@ seeds them for a domain Quark hasn't seen before.
 | `QUARK_CERT_DIR` | Overrides `tls.cert_dir`. |
 | `QUARK_LISTEN_HTTPS` | Comma-separated addresses for `listen.https`, e.g. `[::]:5443`. |
 | `QUARK_PROXY_PROTOCOL` | Comma-separated networks for `listen.proxy_protocol`, e.g. `172.16.0.0/16`. |
+| `QUARK_PUBLIC_URL` | Overrides `http.public_url`, e.g. `https://chat.example.com` for a container that publishes `listen.https` on another port (see [Upload links](#upload-links)). |
 | `QUARK_ACME` | Turns `[acme]` on with a directory: `letsencrypt`, `letsencrypt-staging` or a URL; `off` turns it off. |
 | `QUARK_ACME_EMAIL` | Overrides `acme.email`. |
 | `QUARK_TURN_UDP_BIND` | Overrides `turn.udp_bind`. |
@@ -69,7 +70,7 @@ require_c2s = true
 self_signed_fallback = true
 
 [http]
-public_url = "https://chat.example.com"   # default https://<domain>
+public_url = "https://chat.example.com"   # where clients reach the web listener; see "Upload links" below
 admin_api = false                         # POST /admin/api with the token in <data_dir>/admin.token
 trusted_proxies = ["127.0.0.0/8", "::1"]  # reverse proxies whose X-Forwarded-For/-Proto count (see below)
 metrics = true                            # /metrics for loopback, or private clients through a trusted proxy (see below)
@@ -212,6 +213,35 @@ the proxy's own address says nothing about the client. A proxy that adds no head
 (nginx's default `proxy_pass`) on loopback looks exactly like a local scraper, so if yours
 forwards `/metrics` that way, set `metrics_token` (or don't route `/metrics` through it). With a
 token set, only the token counts: local requests need it as well.
+
+### Upload links
+
+Upload slots (XEP-0363) and invite links start with `http.public_url` when it's set. Without
+it they use the chat domain:
+
+- with Quark's own TLS (`listen.https`, or `http.tls`), on that listener's port, e.g.
+  `https://chat.example.com:5443`, unless `listen.proxy_protocol` is set (Fly.io), where the
+  public port is 443;
+- otherwise `https://chat.example.com`, port 443, where a TLS proxy (Caddy) has to pass requests
+  on to the web listener.
+
+Quark can't see how ports are mapped in front of it. A container that publishes its HTTPS
+listener under another number (`-p 443:5443`) needs `http.public_url` (or `QUARK_PUBLIC_URL`)
+saying where clients get through, or else publish the same number on both sides. Quark logs at
+startup which address links use.
+
+Behind a reverse proxy, a PUT may arrive chunked rather than with a `Content-Length` (proxies do
+that for HTTP/2 and HTTP/3 clients); either is fine, and the size the slot named is enforced as
+the body streams to disk. A proxy that limits request bodies has to allow the largest file
+(`files.maxMb`): nginx needs `client_max_body_size`, and `proxy_request_buffering off` so files
+aren't buffered twice.
+
+Files are served with the type the slot was asked for (or one guessed from the name), whatever
+type the PUT claims, with `X-Content-Type-Options: nosniff` and a sandboxing
+`Content-Security-Policy`. Only images (not SVG), audio, video, plain text and PDF show in the
+browser; everything else downloads. Turning file sharing off refuses new uploads at once, slots
+already handed out included, while files already shared stay reachable until `files.keepDays`.
+A full disk is answered with 507 and the partial file removed.
 
 ### Photo metadata
 

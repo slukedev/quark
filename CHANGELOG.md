@@ -56,6 +56,22 @@
   the client timed out. Behind a TCP proxy (`listen.proxy_protocol`, Fly.io) links stay on 443.
 - Without a TLS listener of its own or `http.public_url`, Quark says at startup that links
   assume a TLS proxy on port 443.
+- Uploads through a reverse proxy failed whenever the proxy forwarded the file chunked, as
+  proxies do for HTTP/2 and HTTP/3 clients when they don't know the length up front: every such
+  PUT was refused with 411 Length Required. Chunked uploads are taken now, with the slot's size
+  enforced as they stream to disk.
+- A PUT whose `Content-Type` differs from the one in the slot request is no longer refused. The
+  file is served with the slot's type either way, so refusing only broke apps that label the
+  upload differently (an encrypted file as `application/octet-stream`, `image/jpg`).
+- Turning file sharing off now refuses uploads to slots handed out before; links to files already
+  shared keep working.
+- A full disk answers an upload with 507 instead of 500, and an uploads folder removed while the
+  server runs is made again instead of failing every upload until a restart.
+- The upload preflight allows whatever request headers a browser asks for, so web clients that
+  add one of their own can upload.
+- `http.public_url` is checked at startup (an `http://` or `https://` base address, no query) and
+  can be set with `QUARK_PUBLIC_URL`, for containers that publish the HTTPS listener under
+  another port. When links name a port other than 443, Quark says so at startup.
 - A stanza made of tens of thousands of tiny elements took some forty times its size in
   memory, so a few connections could exhaust a small server before signing in. Stanzas may
   now hold one element, attribute or text per 16 bytes of the stanza limit, on every transport
