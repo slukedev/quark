@@ -12,6 +12,7 @@ import { Button } from "../ui/Button";
 import { Field, PasswordInput } from "../ui/Field";
 import { toast } from "../ui/toast";
 import { InviteResult } from "./invite";
+import { EncryptionKeys } from "./keys";
 import s from "./Account.module.css";
 
 function Devices() {
@@ -219,6 +220,8 @@ export default function Account() {
         </h2>
         <Devices />
       </section>
+
+      <EncryptionKeys jid={user.jid} className={s.section} />
 
       {me.data?.canInvite !== false && (
         <section className={s.section} aria-labelledby="invite-h">

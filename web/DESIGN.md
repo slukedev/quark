@@ -29,7 +29,9 @@ what floats), with its own identity.
 - No border on one side of anything; separation is spacing and tonal steps.
 - Motion: `--ease-out` 150 to 250 ms for UI, `--ease-drawer` for sheets, `--motion` is 0 under
   reduced motion (fades stay, travel goes). Pages reached by a click settle in; keyboard and
-  first loads appear at once. Skeletons wait 120 ms.
+  first loads appear at once. Skeletons wait 120 ms. A row removed optimistically fades out in
+  place, then the rows below, the edge of their surface and the sections after it glide up together
+  (WAAPI, `src/routes/keys.tsx`); a rolled-back row fades back in.
 - Copy follows Gluon's `docs/COPY.md`: verb-first buttons, errors say what happened and what to do,
   no em dashes, no exclamation marks.
 - Phone: the rail becomes a top bar and a swipeable drawer; dialogs become bottom sheets; every
