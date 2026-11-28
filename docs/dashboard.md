@@ -38,7 +38,7 @@ All of it applies on `reload`.
 - Requests that change something must send `X-Quark-Dashboard: 1`, which a page on another site
   can't add without a CORS preflight. Quark answers no preflight and sends no CORS headers on the
   dashboard API.
-- `origins` in `[dashboard]` (from 0.3.0) is still read so old configs load, logs a warning once,
+- `origins` in `[dashboard]` (from development builds before 0.3.0) is still read so old configs load, logs a warning once,
   and does nothing.
 - Each account keeps its 10 newest sessions. Changing the password ends the others (all of them
   when an admin resets it); turning the account off, changing its role or deleting it ends all.

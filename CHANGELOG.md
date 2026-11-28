@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-11-28
 
 ### Host it on Fly.io
 
@@ -21,16 +21,6 @@
   `QUARK_ACME`, `QUARK_ACME_EMAIL`, `QUARK_TURN_UDP_BIND`.
 - With several certificates for a name, the one that lasts longest is used.
 
-### Dashboard
-
-- The dashboard is same-origin only. The Vercel deploy and the hosted build of the UI are gone,
-  and so are `[dashboard] origins`, CORS on `/dashboard/api` and bearer tokens for dashboard
-  sessions: the session cookie is the only way in, and sign-in no longer returns the token. An
-  `origins` line left in `quark.toml` is ignored with a warning. The admin token on
-  `/admin/api` is unchanged.
-
-## 0.3.0 - 2026-11-28
-
 ### Dashboard and updates
 
 - A web dashboard at `/dashboard`, signed in with the chat account (docs/dashboard.md). Admins
@@ -38,6 +28,9 @@
 - Update checks against GitHub releases (`[update]`), and self-updates for binary installs:
   SHA256SUMS check, a test run of the new binary, an atomic swap keeping `quark.old`, re-exec in
   place and rollback when the new binary doesn't start. Containers only report.
+- The dashboard is same-origin only: the session cookie is the only way in, sign-in doesn't
+  return it to page scripts, and `/dashboard/api` sends no CORS headers. The admin token on
+  `/admin/api` is unchanged.
 - New admin commands `update.check` and `update.install`.
 
 ### Hardening
