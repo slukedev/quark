@@ -856,7 +856,7 @@ impl ScramClient {
 /// PEM is in `s2s.trusted_certs`.
 pub struct TestCa {
     cert: rcgen::Certificate,
-    key: rcgen::KeyPair,
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
 }
 
 impl TestCa {
@@ -866,7 +866,7 @@ impl TestCa {
         p.distinguished_name.push(rcgen::DnType::CommonName, "Quark Test CA");
         let key = rcgen::KeyPair::generate()?;
         let cert = p.self_signed(&key)?;
-        Ok(TestCa { cert, key })
+        Ok(TestCa { cert, issuer: rcgen::Issuer::new(p, key) })
     }
 
     /// The CA certificate, PEM.
@@ -879,7 +879,7 @@ impl TestCa {
     pub fn issue(&self, domain: &str) -> anyhow::Result<(String, String, String)> {
         let p = rcgen::CertificateParams::new(vec![domain.to_string(), format!("*.{domain}")])?;
         let key = rcgen::KeyPair::generate()?;
-        let cert = p.signed_by(&key, &self.cert, &self.key)?;
+        let cert = p.signed_by(&key, &self.issuer)?;
         Ok((domain.to_string(), cert.pem(), key.serialize_pem()))
     }
 }

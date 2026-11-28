@@ -180,7 +180,7 @@ impl CertStore {
         let names = vec![domain.to_string(), format!("*.{domain}")];
         let ck = rcgen::generate_simple_self_signed(names).map_err(|e| TlsError::Generate(e.to_string()))?;
         std::fs::create_dir_all(&self.self_signed_dir).map_err(|e| TlsError::File(self.self_signed_dir.clone(), e.to_string()))?;
-        write_private(&key, ck.key_pair.serialize_pem().as_bytes())?;
+        write_private(&key, ck.signing_key.serialize_pem().as_bytes())?;
         std::fs::write(&crt, ck.cert.pem()).map_err(|e| TlsError::File(crt.clone(), e.to_string()))?;
         tracing::info!(domain, "made a self-signed certificate; put a real one in the cert folder");
         load_entry(&crt, &key, true)
@@ -348,7 +348,7 @@ mod tests {
         // Drop a "real" certificate in: it is noticed and preferred.
         let ck = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
         std::fs::write(certs.path().join("a.test.crt"), ck.cert.pem()).unwrap();
-        std::fs::write(certs.path().join("a.test.key"), ck.key_pair.serialize_pem()).unwrap();
+        std::fs::write(certs.path().join("a.test.key"), ck.signing_key.serialize_pem()).unwrap();
         assert!(s.changed());
         assert_eq!(s.reload().unwrap(), 1);
         assert!(!s.info("a.test").unwrap().self_signed);
