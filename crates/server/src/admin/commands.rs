@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use super::ApiError;
 use crate::accounts::{AccountError, Role};
 use crate::config::Config;
-use crate::modules::{invites, muc, register};
+use crate::modules::{invites, muc, pep, register};
 use crate::server::{Host, Server};
 use crate::settings::{Settings, SignUp};
 
@@ -21,14 +21,23 @@ type R = Result<Value, ApiError>;
 pub fn mutates(cmd: &str) -> bool {
     !matches!(
         cmd,
-        "status" | "snapshot" | "invite.peek" | "settings.get" | "config.get" | "config.check" | "account.export" | "update.check"
+        "status"
+            | "snapshot"
+            | "invite.peek"
+            | "settings.get"
+            | "config.get"
+            | "config.check"
+            | "account.export"
+            | "account.omemo"
+            | "update.check"
     )
 }
 
 /// The arguments worth logging: names and addresses, never passwords, secrets or file text.
 pub fn summary(args: &Value) -> String {
-    const SAFE: [&str; 14] =
-        ["host", "user", "username", "role", "enabled", "signOut", "days", "reusable", "service", "room", "jid", "from", "to", "port"];
+    const SAFE: [&str; 15] = [
+        "host", "user", "username", "role", "enabled", "signOut", "days", "reusable", "service", "room", "jid", "id", "from", "to", "port",
+    ];
     let mut parts = Vec::new();
     if let Some(o) = args.as_object() {
         for k in SAFE {
@@ -84,6 +93,8 @@ pub async fn run(srv: &Arc<Server>, cmd: &str, a: Value) -> R {
         "account.delete" => account_delete(srv, args(a)?).await,
         "account.export" => super::pie::export(srv, args(a)?).await,
         "account.import" => super::pie::import(srv, args(a)?).await,
+        "account.omemo" => account_omemo(srv, args(a)?).await,
+        "account.omemo.remove" => account_omemo_remove(srv, args(a)?).await,
         "invite.create" => invite_create(srv, args(a)?).await,
         "invite.revoke" => invite_revoke(srv, args(a)?).await,
         "invite.peek" => invite_peek(srv, args(a)?).await,
@@ -228,6 +239,66 @@ async fn account_delete(srv: &Arc<Server>, a: AccountRef) -> R {
     let h = host(srv, &a.host)?;
     register::delete_account(srv, &h, &username(&a.user), "This account was deleted.").await?;
     Ok(json!(true))
+}
+
+// ------------------------------------------------------------------------------ OMEMO keys
+
+/// An account named by its bare JID: (domain, user), checked to exist.
+async fn account_jid(srv: &Server, jid: &str) -> Result<(Arc<Host>, String), ApiError> {
+    let shown: String = jid.chars().take(64).collect();
+    let j = Jid::parse(jid.trim()).map_err(|_| ApiError::invalid(format!("\"{shown}\" isn't a chat address.")))?;
+    if j.resource().is_some() {
+        return Err(ApiError::invalid("Give the account's address without a resource."));
+    }
+    let Some(user) = j.node() else { return Err(ApiError::invalid("Give an account's address, not a domain.")) };
+    let h = host(srv, j.domain())?;
+    if !srv.accounts.exists(&h.domain, user).await? {
+        return Err(ApiError::not_found(format!("{} doesn't exist.", j)));
+    }
+    Ok((h, user.to_string()))
+}
+
+#[derive(Deserialize)]
+struct JidArg {
+    jid: String,
+}
+
+async fn account_omemo(srv: &Arc<Server>, a: JidArg) -> R {
+    let (h, user) = account_jid(srv, &a.jid).await?;
+    let devices: Vec<Value> = pep::omemo_devices(srv, &h.domain, &user)
+        .await?
+        .into_iter()
+        .map(|d| {
+            let versions: Vec<&str> = [(d.legacy, "legacy"), (d.v2, "v2")].into_iter().filter(|(on, _)| *on).map(|(_, v)| v).collect();
+            json!({
+                "id": d.id,
+                "label": d.label,
+                "versions": versions,
+                "fingerprint": d.fingerprint,
+                "updated": d.updated.map(quark_core::time::xep82),
+            })
+        })
+        .collect();
+    Ok(json!({ "devices": devices }))
+}
+
+#[derive(Deserialize)]
+struct OmemoRemove {
+    jid: String,
+    id: Value,
+}
+
+async fn account_omemo_remove(srv: &Arc<Server>, a: OmemoRemove) -> R {
+    let id =
+        a.id.as_u64()
+            .and_then(|i| u32::try_from(i).ok())
+            .filter(|&i| i > 0)
+            .ok_or_else(|| ApiError::invalid("id is a device number from 1 to 4294967295."))?;
+    let (h, user) = account_jid(srv, &a.jid).await?;
+    if !pep::remove_omemo_device(srv, &h.domain, &user, id).await? {
+        return Err(ApiError::not_found(format!("{user}@{} has no OMEMO device {id}.", h.domain)));
+    }
+    Ok(json!({ "removed": true }))
 }
 
 // ------------------------------------------------------------------------------ invites

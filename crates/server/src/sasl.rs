@@ -4,7 +4,7 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 use subtle::ConstantTimeEq;
 
 use crate::accounts::{Accounts, ScramCredentials, ScramHash, ITERATIONS};
@@ -395,7 +395,7 @@ async fn scram_first(ctx: &Context<'_>, hash: ScramHash, plus: bool, initial: &[
         Err(_) => return Err(Failure::TemporaryAuthFailure),
     };
     let mut sn = [0u8; 18];
-    rand::thread_rng().fill_bytes(&mut sn);
+    rand::rng().fill_bytes(&mut sn);
     let nonce = format!("{cnonce}{}", B64.encode(sn));
     let server_first = format!("r={nonce},s={},i={}", B64.encode(&cred.salt), cred.iterations);
     let out = server_first.clone().into_bytes();
@@ -408,7 +408,7 @@ fn decoy(hash: ScramHash, host: &str, user: &str) -> ScramCredentials {
     let seed = decoy_key();
     let salt = ScramHash::Sha256.hmac(seed, format!("{host}\0{user}").as_bytes())[..16].to_vec();
     let mut stored = vec![0u8; hash.hash(b"").len()];
-    rand::thread_rng().fill_bytes(&mut stored);
+    rand::rng().fill_bytes(&mut stored);
     ScramCredentials { salt, iterations: ITERATIONS, stored_key: stored.clone(), server_key: stored }
 }
 
@@ -416,7 +416,7 @@ fn decoy_key() -> &'static [u8] {
     static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     KEY.get_or_init(|| {
         let mut k = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut k);
+        rand::rng().fill_bytes(&mut k);
         k
     })
 }

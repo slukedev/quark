@@ -175,7 +175,7 @@ pub async fn scram_attempt(c: &mut Client, mech: &str, user: &str, pw: &str, cb:
 // --- A hand-rolled SCRAM-SHA-256 so tests can send GS2 headers the kit's client never sends. ---
 
 fn hmac256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     let mut m = <hmac::Hmac<sha2::Sha256>>::new_from_slice(key).expect("any key length");
     m.update(data);
     m.finalize().into_bytes().to_vec()

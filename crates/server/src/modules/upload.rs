@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use quark_core::stanza::{error_reply, iq_result, IqType};
 use quark_core::{ns, Condition, Element, ErrorType, Jid, StanzaError};
-use rand::RngCore;
+use rand::Rng;
 use sha2::Sha256;
 
 use super::{Component, Module};
@@ -86,7 +86,7 @@ pub(crate) async fn secret(srv: &Server) -> Result<Vec<u8>, DbError> {
         return Ok(s);
     }
     let mut fresh = vec![0u8; 32];
-    rand::thread_rng().fill_bytes(&mut fresh);
+    rand::rng().fill_bytes(&mut fresh);
     // Whoever writes first wins, so concurrent first uploads agree on one key.
     srv.db
         .write(move |t| {
@@ -591,7 +591,7 @@ impl UploadService {
         let ctype = given.unwrap_or_else(|| guess_type(&name).to_string());
 
         let mut raw = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut raw);
+        rand::rng().fill_bytes(&mut raw);
         let token = hex::encode(raw);
         let now = quark_core::time::now_ms();
         let expires = now + SLOT_MS;

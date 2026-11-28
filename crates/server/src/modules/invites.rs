@@ -15,7 +15,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use quark_core::{ns, Element, Jid};
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 
 use super::{Event, Flow, Module, StanzaCtx};
@@ -230,7 +230,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stored> {
 /// 144 random bits, URL-safe: fine in `xmpp:` URIs and paths alike.
 fn new_token() -> String {
     let mut raw = [0u8; 18];
-    rand::thread_rng().fill_bytes(&mut raw);
+    rand::rng().fill_bytes(&mut raw);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
 }
 

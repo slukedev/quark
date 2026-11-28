@@ -675,8 +675,8 @@ pub fn spawn(srv: &Arc<Server>) {
 }
 
 fn jitter(span: Duration) -> Duration {
-    use rand::Rng;
-    Duration::from_secs(rand::thread_rng().gen_range(0..=span.as_secs().max(1)))
+    use rand::RngExt;
+    Duration::from_secs(rand::rng().random_range(0..=span.as_secs().max(1)))
 }
 
 #[cfg(test)]

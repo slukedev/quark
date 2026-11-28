@@ -11,7 +11,8 @@ Quark is managed through one JSON protocol, reachable two ways:
   token lives in `<data_dir>/admin.token` (created on first start). Off unless `admin_api = true` in `[http]`.
 - **The dashboard** `POST /dashboard/api/call` with a signed-in admin's session cookie, from the
   dashboard page Quark serves itself ([dashboard.md](dashboard.md)). Same commands and answers;
-  members get only `status` and the `me.*` commands below. The admin token above is a separate
+  members get only `status`, the `me.*` commands below, and `account.omemo` and
+  `account.omemo.remove` for their own account (`forbidden` for any other `jid`). The admin token above is a separate
   thing and is never accepted there.
 
 ## Envelope
@@ -126,6 +127,34 @@ Cheap; use it as a liveness check.
   closes its sessions.
 - `account.delete` `{ host, user }` → `true` (also when it didn't exist). Removes roster, archive,
   PEP data and closes sessions.
+
+### OMEMO keys (XEP-0384)
+Both OMEMO versions: legacy 0.3 (`eu.siacs.conversations.axolotl`) and OMEMO 2 (`urn:xmpp:omemo:2`).
+`jid` is the account's bare JID; `invalid` with a resource or without a local part, `not_found` for
+an account that doesn't exist.
+
+- `account.omemo` `{ jid }` →
+
+  ```ts
+  { devices: [{
+      id: number,                        // the device id (1 to 4294967295)
+      label: string | null,              // from the OMEMO 2 device list, 128 characters at most,
+                                         // without control or invisible characters
+      versions: ("legacy" | "v2")[],     // the device lists that have it
+      fingerprint: string | null,        // the identity key: 64 lowercase hex characters (32 bytes,
+                                         // without legacy's 0x05 type byte), OMEMO 2's when both
+                                         // bundles have one; null without a readable bundle
+      updated: string | null,            // RFC 3339, when its bundle (or else the list) was published
+  }] }
+  ```
+
+  Newest first, then by id. Devices are the ones in a device list; bundles of devices in neither
+  aren't listed. `updated` is a string here, unlike the milliseconds elsewhere in this API.
+- `account.omemo.remove` `{ jid, id }` → `{ removed: true }`. Takes the device out of both device
+  lists and deletes its legacy bundle node and its OMEMO 2 bundle item, notifying contacts and the
+  account's own apps as if one of them had done it. `id` is a JSON number; `not_found` when the
+  account has nothing of that device (so a second call says so). An app still signed in with that
+  device adds it back the next time it starts; sign it out first.
 
 ### Moving accounts (XEP-0227)
 Accounts move between servers in the Portable Import/Export Format, which Prosody

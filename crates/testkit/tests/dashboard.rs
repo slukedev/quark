@@ -420,3 +420,33 @@ async fn update_install_refuses_when_there_is_nothing_newer() -> anyhow::Result<
     assert_eq!(r["code"], "invalid", "{r}");
     Ok(())
 }
+
+/// On a server with several domains, an admin of one names addresses in it only, however the
+/// address is written: in `a@x/b@y` the account is on x.
+#[tokio::test]
+async fn domain_admins_cannot_reach_another_domain_through_a_resource() -> anyhow::Result<()> {
+    let s = TestServer::start_with(Options { extra_config: "[[host]]\ndomain = \"other.test\"\n".into(), ..Default::default() }).await?;
+    s.add_user("sam", "correct horse").await?;
+    s.srv.accounts.create("other.test", "dee", "battery staple", Role::Admin).await?;
+    if let Some(h) = s.srv.host("other.test") {
+        h.set_role_cache("dee", Role::Admin);
+    }
+    let dee = session(&s, "dee@other.test", "battery staple").await;
+    let mut phone = s.login("sam", "correct horse").await?;
+    for (cmd, args) in [
+        ("message.send", json!({ "from": "sam@quark.test/x@other.test", "to": "sam@quark.test", "body": "not from sam" })),
+        ("message.send", json!({ "from": "dee@other.test", "to": "sam@quark.test", "body": "hi", "jid": "sam@quark.test/@other.test" })),
+        ("room.destroy", json!({ "jid": "room@groups.quark.test/x@other.test" })),
+        ("account.omemo", json!({ "jid": "sam@quark.test/@other.test" })),
+    ] {
+        let r = call(&s, &dee, cmd, args.clone()).await;
+        assert_eq!((r.status, body(&r)["code"].clone()), (403, json!("forbidden")), "{cmd} {args}");
+    }
+    assert!(phone
+        .recv_within(std::time::Duration::from_millis(300))
+        .await?
+        .is_none_or(|m| m.child_text("body", quark_testkit::quark_core::ns::CLIENT).is_none()));
+    let r = call(&s, &dee, "account.omemo", json!({ "jid": "dee@other.test" })).await;
+    assert_eq!(body(&r)["value"], json!({ "devices": [] }));
+    Ok(())
+}

@@ -2,8 +2,30 @@
 
 ## Unreleased
 
+### OMEMO
+
+- `account.omemo` lists an account's OMEMO devices, legacy and OMEMO 2, with labels and identity
+  key fingerprints; `account.omemo.remove` takes one out of both device lists and deletes its
+  bundles, with the notifications a client would cause (docs/admin-api.md). Admins use them for
+  any account, members in the dashboard for their own.
+- Asking a single-item node for item `current` finds its item whatever id the publisher gave it,
+  so OMEMO 2 clients read device lists that other clients published without that id.
+- Legacy OMEMO keeps one node per device, so an account whose apps were reinstalled over the
+  years could reach the limit of 512 nodes and then fail to save bookmarks or an avatar. Now,
+  only at that limit, the bundle node of a device no longer in the device list that was updated
+  longest ago is deleted to make room, with the usual delete notification. The OMEMO 2 bundles
+  node does the same when full: the oldest bundle of an unlisted device goes, instead of
+  the new one being refused. Bundles of listed devices are never removed.
+
 ### Fixes
 
+- In group chats, OMEMO 2 messages without a fallback body count as messages: they are no longer
+  dropped quietly over the rate limit like chat states, and visitors without a voice hear why.
+- A stanza dropped for bad addresses is logged by name only, never with its content.
+- On a server with several domains, a domain's admin could name an address on another domain
+  in the dashboard by writing it as `user@other/x@theirs` (to send a message as that user, or to
+  destroy a group chat there). Addresses are now read the way the commands read them.
+- A node's delete notification goes to the subscribers it had at the moment it was deleted.
 - Upload slots and invite links name the port of Quark's own HTTPS listener (`listen.https`, or
   `http.tls`) when clients reach it directly, as the plain-HTTP redirect already did. They used
   to say `https://<domain>` on port 443, so with nothing listening there every upload hung until
