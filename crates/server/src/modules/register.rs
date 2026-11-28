@@ -229,8 +229,23 @@ pub async fn change_password_by(
     close: Option<&str>,
     by: SetBy,
 ) -> Result<usize, AccountError> {
+    change_password_keeping(srv, host, user, password, close, by, None).await
+}
+
+/// [`change_password_by`], ending every dashboard session of the account but `keep` (the one
+/// the change was made from).
+pub async fn change_password_keeping(
+    srv: &Arc<Server>,
+    host: &Arc<Host>,
+    user: &str,
+    password: &str,
+    close: Option<&str>,
+    by: SetBy,
+    keep: Option<&str>,
+) -> Result<usize, AccountError> {
     srv.accounts.set_password_by(&host.domain, user, password, by).await?;
     srv.fast_tokens.revoke_all(&host.domain, user).await?;
+    crate::dashboard::revoke_sessions(srv, &host.domain, user, keep).await;
     Ok(match close {
         Some(why) => close_sessions(srv, &Jid::bare_unchecked(user, &host.domain), "reset", why),
         None => 0,
@@ -245,13 +260,19 @@ pub async fn set_enabled(srv: &Arc<Server>, host: &Arc<Host>, user: &str, enable
         return Ok(0);
     }
     srv.fast_tokens.revoke_all(&host.domain, user).await?;
+    crate::dashboard::revoke_sessions(srv, &host.domain, user, None).await;
     Ok(close_sessions(srv, &Jid::bare_unchecked(user, &host.domain), "not-authorized", "This account was turned off."))
 }
 
-/// Changes an account's role, keeping the admin cache in step.
+/// Changes an account's role, keeping the admin cache in step. A real change ends the
+/// account's dashboard sessions, so nobody keeps rights they no longer have.
 pub async fn set_role(srv: &Server, host: &Host, user: &str, role: Role) -> Result<(), AccountError> {
+    let before = srv.accounts.info(&host.domain, user).await?.map(|i| i.role);
     srv.accounts.set_role(&host.domain, user, role).await?;
     host.set_role_cache(user, role);
+    if before != Some(role) {
+        crate::dashboard::revoke_sessions(srv, &host.domain, user, None).await;
+    }
     Ok(())
 }
 

@@ -19,7 +19,10 @@ type R = Result<Value, ApiError>;
 
 /// Commands that change something, for the audit log.
 pub fn mutates(cmd: &str) -> bool {
-    !matches!(cmd, "status" | "snapshot" | "invite.peek" | "settings.get" | "config.get" | "config.check" | "account.export")
+    !matches!(
+        cmd,
+        "status" | "snapshot" | "invite.peek" | "settings.get" | "config.get" | "config.check" | "account.export" | "update.check"
+    )
 }
 
 /// The arguments worth logging: names and addresses, never passwords, secrets or file text.
@@ -54,6 +57,13 @@ fn args<T: DeserializeOwned>(v: Value) -> Result<T, ApiError> {
 
 fn host(srv: &Server, domain: &str) -> Result<Arc<Host>, ApiError> {
     srv.host(&domain.trim().to_ascii_lowercase()).ok_or_else(|| ApiError::not_found(format!("{domain} isn't a domain on this server.")))
+}
+
+fn update_error(e: crate::update::UpdateError) -> ApiError {
+    match e {
+        crate::update::UpdateError::Network(m) => ApiError::new("unavailable", m),
+        e => ApiError::invalid(e.to_string()),
+    }
 }
 
 fn account_error(e: AccountError) -> ApiError {
@@ -93,6 +103,10 @@ pub async fn run(srv: &Arc<Server>, cmd: &str, a: Value) -> R {
         "reload" => reload(srv).await,
         "turn.set" => turn_set(srv, args(a)?).await,
         "message.send" => message_send(srv, args(a)?).await,
+        "update.check" => {
+            crate::update::check(srv, false).await.map_err(update_error).and_then(|s| serde_json::to_value(s).map_err(ApiError::internal))
+        }
+        "update.install" => crate::update::start_install(srv).await.map_err(update_error).map(|()| json!({ "started": true })),
         _ => Err(ApiError::invalid(format!("There's no command called \"{}\".", cmd.chars().take(64).collect::<String>()))),
     }
 }

@@ -103,16 +103,43 @@ pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Listening> {
     Ok(out)
 }
 
-/// Runs until SIGINT/SIGTERM, then closes every session cleanly.
+/// Runs until SIGINT/SIGTERM, then closes every session cleanly. An installed update ends it
+/// the same way and then re-executes the new binary in this process (same PID, same arguments),
+/// so systemd, a shell script or a container runtime see one long-running server. If this
+/// binary fails to start right after an update, the previous one is put back and run instead.
 pub async fn run(config: PathBuf) -> anyhow::Result<()> {
-    let cfg = load_config(&config)?;
+    let srv = match boot(&config).await {
+        Ok(s) => s,
+        Err(e) => {
+            crate::update::roll_back_failed_start();
+            return Err(e);
+        }
+    };
+    crate::update::started();
+    let restart = tokio::select! {
+        _ = wait_for_signal() => None,
+        exe = crate::update::restart_requested(&srv) => Some(exe),
+    };
+    tracing::info!(restart = restart.is_some(), "shutting down");
+    shut_down(&srv).await;
+    if let Some(exe) = restart.or_else(|| crate::update::pending_restart(&srv)) {
+        crate::update::reexec(&exe);
+        anyhow::bail!("couldn't start the updated binary {}", exe.display());
+    }
+    Ok(())
+}
+
+async fn boot(config: &Path) -> anyhow::Result<Arc<Server>> {
+    let cfg = load_config(config)?;
     init_logging(&cfg.server.log);
     let domains: Vec<String> = cfg.hosts.iter().map(|h| h.domain.clone()).collect();
     let srv = build(cfg)?;
     start(&srv).await?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), domains = ?domains, "Quark is running");
-    wait_for_signal().await;
-    tracing::info!("shutting down");
+    Ok(srv)
+}
+
+async fn shut_down(srv: &Arc<Server>) {
     srv.shut_down();
     for h in srv.hosts() {
         for s in srv.sessions.on_host(&h.domain) {
@@ -120,8 +147,7 @@ pub async fn run(config: PathBuf) -> anyhow::Result<()> {
         }
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    crate::modules::mam::settle(&srv).await;
-    Ok(())
+    crate::modules::mam::settle(srv).await;
 }
 
 pub fn init_logging(filter: &str) {

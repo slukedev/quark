@@ -4,7 +4,7 @@
 //! `<data_dir>/admin.sock` with mode 0600, so only the server's own user (and root) can use it;
 //! that is the whole authentication, as with Prosody's and Postfix's control sockets.
 
-mod commands;
+pub(crate) mod commands;
 mod pie;
 mod snapshot;
 
@@ -120,6 +120,12 @@ impl ApiError {
     pub fn exists(m: impl Into<String>) -> Self {
         Self::new("exists", m)
     }
+    pub fn unauthorized(m: impl Into<String>) -> Self {
+        Self::new("unauthorized", m)
+    }
+    pub fn forbidden(m: impl Into<String>) -> Self {
+        Self::new("forbidden", m)
+    }
     pub fn internal(e: impl std::fmt::Display) -> Self {
         tracing::warn!(error = %e, "admin request failed");
         Self::new("internal", "Something went wrong on the server. Its log has the details.")
@@ -135,35 +141,52 @@ impl From<crate::db::DbError> for ApiError {
 /// Answers one request (the JSON text), returning the response line without the newline.
 /// `via` names the transport for the audit log.
 pub async fn handle(srv: &Arc<Server>, text: &str, via: &'static str) -> String {
-    let req: Value = match serde_json::from_str(text.trim()) {
-        Ok(v) => v,
-        Err(_) => return respond(Err(ApiError::invalid("The request isn't valid JSON."))),
-    };
+    respond(match parse_request(text) {
+        Ok((cmd, args)) => execute(srv, &cmd, args, via, None).await,
+        Err(e) => Err(e),
+    })
+}
+
+/// The command name and arguments of a request.
+pub(crate) fn parse_request(text: &str) -> Result<(String, Value), ApiError> {
+    let req: Value = serde_json::from_str(text.trim()).map_err(|_| ApiError::invalid("The request isn't valid JSON."))?;
     let Some(cmd) = req.get("cmd").and_then(Value::as_str).map(str::to_string) else {
-        return respond(Err(ApiError::invalid("The request needs a \"cmd\".")));
+        return Err(ApiError::invalid("The request needs a \"cmd\"."));
     };
     let args = match req.get("args") {
         None | Some(Value::Null) => json!({}),
         Some(a) => a.clone(),
     };
-    let audit = commands::mutates(&cmd).then(|| commands::summary(&args));
+    Ok((cmd, args))
+}
+
+/// Runs one admin command, writing changes to the audit log with who asked (`actor`, the
+/// signed-in JID for the dashboard).
+pub(crate) async fn execute(srv: &Arc<Server>, cmd: &str, args: Value, via: &'static str, actor: Option<&str>) -> Result<Value, ApiError> {
+    let summary = commands::mutates(cmd).then(|| commands::summary(&args));
     // Run it in its own task: a bug in one command answers `internal` instead of hanging up.
     let s = srv.clone();
-    let c = cmd.clone();
+    let c = cmd.to_string();
     let r = match tokio::spawn(async move { commands::run(&s, &c, args).await }).await {
         Ok(r) => r,
         Err(e) => Err(ApiError::internal(e)),
     };
-    if let Some(summary) = audit {
-        match &r {
-            Ok(_) => tracing::info!(target: "quark::audit", via, cmd = %cmd, %summary, "admin change"),
-            Err(e) => tracing::info!(target: "quark::audit", via, cmd = %cmd, %summary, code = e.code, "admin change refused"),
-        }
+    if let Some(summary) = summary {
+        audit(via, actor, cmd, &summary, r.as_ref().err());
     }
-    respond(r)
+    r
 }
 
-fn respond(r: Result<Value, ApiError>) -> String {
+/// One line in the audit log (the `quark::audit` log target).
+pub(crate) fn audit(via: &'static str, actor: Option<&str>, cmd: &str, summary: &str, refused: Option<&ApiError>) {
+    let actor = actor.unwrap_or("-");
+    match refused {
+        None => tracing::info!(target: "quark::audit", via, actor, cmd = %cmd, %summary, "admin change"),
+        Some(e) => tracing::info!(target: "quark::audit", via, actor, cmd = %cmd, %summary, code = e.code, "admin change refused"),
+    }
+}
+
+pub(crate) fn respond(r: Result<Value, ApiError>) -> String {
     let v = match r {
         Ok(value) => json!({ "ok": true, "value": value }),
         Err(e) => json!({ "ok": false, "code": e.code, "error": e.message }),

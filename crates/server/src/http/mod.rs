@@ -280,6 +280,7 @@ fn router(srv: &Arc<Server>, state: Arc<WebState>) -> Router {
         .with_state(state);
     web.merge(crate::modules::invites::router(srv))
         .merge(crate::admin::http_router(srv))
+        .merge(crate::dashboard::router(srv))
         .fallback(|| async { (StatusCode::NOT_FOUND, "Nothing here.\n") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }

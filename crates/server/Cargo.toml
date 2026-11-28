@@ -11,6 +11,8 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+build = "build.rs"
+
 [[bin]]
 name = "quark"
 path = "src/main.rs"
@@ -74,6 +76,15 @@ webpki-roots = "1"
 qrcode = { version = "0.14", default-features = false }
 httpdate = "1"
 percent-encoding = "2"
+# Release checks and self-updates: rustls with the ring provider the rest of the server uses.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+semver = "1"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+
+[build-dependencies]
+crc32fast = "1"
+miniz_oxide = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
