@@ -202,6 +202,7 @@ function host(name: string, accounts: Account[], invites: Invite[], rooms: Room[
     filesHost: s.files.on ? s.files.host : null,
     pushHost: null,
     pushDevices: null,
+    pushGateway: false,
     modules: MODULES,
     requireEncryption: true,
     tls,

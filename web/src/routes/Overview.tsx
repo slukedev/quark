@@ -114,6 +114,7 @@ function Certificate({ host, now }: { host: HostSnapshot; now: number }) {
 function PushServerState({ host }: { host: HostSnapshot }) {
   const n = host.pushDevices;
   if (!host.pushHost) return <StateLine state="off" label="Off" />;
+  if (host.pushGateway === false) return <StateLine state="attention" label="No push gateway set" />;
   if (typeof n !== "number") return <StateLine state="ok" label="On" />;
   return <StateLine state="ok" className="num" label={pushDevices(n)} />;
 }

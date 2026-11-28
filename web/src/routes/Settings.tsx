@@ -195,7 +195,9 @@ function PushServerRow({ host, push, apply }: { host: HostSnapshot; push: PushSe
       {push.on && (
         <div className={s.more}>
           <div className={s.status}>
-            {typeof devices === "number" ? (
+            {host.pushGateway === false ? (
+              <StateLine state="attention" label="No push gateway set in the config file." />
+            ) : typeof devices === "number" ? (
               <StateLine state="ok" className="num" label={pushDevices(devices)} />
             ) : (
               <Skeleton w={150} h={14} />

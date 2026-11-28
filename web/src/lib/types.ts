@@ -84,6 +84,7 @@ export interface HostSnapshot {
   filesHost: string | null;
   pushHost?: string | null;
   pushDevices?: number | null;
+  pushGateway?: boolean;
   modules: string[];
   requireEncryption: boolean;
   tls: Tls | null;

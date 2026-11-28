@@ -128,9 +128,9 @@ await test("the push server turns on at once, names its gateway gap, and rolls b
   await on.click();
   assert.equal(await on.getAttribute("aria-checked"), "true", "flips at once");
   assert.equal(await section.getByLabel("Address").inputValue(), "push.chat.example.com");
+  await section.getByText("No push gateway set in the config file.").waitFor({ timeout: 400 });
   await control(EMBED, "latency", { ms: 0 });
   await page.getByText(/set \[push_gateway\] in the config file/).first().waitFor();
-  await section.getByText("No devices yet").waitFor();
 
   const any = section.getByRole("radio", { name: "Any server" });
   const saved = page.waitForResponse((r) => r.url().endsWith("/api/call") && r.request().postData()?.includes("settings.set"));
@@ -153,7 +153,13 @@ await test("the push server turns on at once, names its gateway gap, and rolls b
 
   await page.getByRole("link", { name: "Overview" }).first().click();
   const fact = page.locator("dt", { hasText: "Push server" }).locator("xpath=following-sibling::dd");
-  assert.equal(await fact.innerText(), "No devices yet");
+  assert.equal(await fact.innerText(), "No push gateway set");
+  await page.evaluate(async () => {
+    const call = (cmd, args) => fetch("/dashboard/api/call", { method: "POST", headers: { "content-type": "application/json", "x-quark-dashboard": "1" }, body: JSON.stringify({ cmd, args }) }).then((r) => r.json());
+    const { value } = await call("config.get", {});
+    await call("config.set", { text: value.text + '\n[push_gateway]\nurl = "https://gw.example.net/xmpp"\nkey_id = "chat"\n' });
+  });
+  await page.waitForFunction(() => [...document.querySelectorAll("dt")].find((d) => d.textContent === "Push server")?.nextElementSibling?.textContent === "No devices yet", null, { timeout: 12_000 });
 });
 
 await test("push devices read the same in settings and on the overview, for each domain", async (page) => {

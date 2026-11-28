@@ -93,7 +93,8 @@ export function createMock(scenario: Scenario = "default"): Mock {
       startedAt: w.startedAt,
       configFile: "/etc/quark/quark.toml",
       certDir: "/etc/quark/certs",
-      hosts: w.hosts.map((h) => {
+      hosts: w.hosts.map((x) => {
+        const h = { ...x, pushGateway: /^\[push_gateway\]/m.test(w.config) };
         const push = h.settings.pushServer;
         if (!push?.on) return { ...h, pushHost: null, pushDevices: null };
         return { ...h, pushHost: push.host, pushDevices: w.pushNodes.get(h.host) ?? 0, modules: [...h.modules, "push_appserver"] };
