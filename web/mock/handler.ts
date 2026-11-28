@@ -93,7 +93,11 @@ export function createMock(scenario: Scenario = "default"): Mock {
       startedAt: w.startedAt,
       configFile: "/etc/quark/quark.toml",
       certDir: "/etc/quark/certs",
-      hosts: w.hosts,
+      hosts: w.hosts.map((h) => {
+        const push = h.settings.pushServer;
+        if (!push?.on) return { ...h, pushHost: null, pushDevices: null };
+        return { ...h, pushHost: push.host, pushDevices: w.pushNodes.get(h.host) ?? 0, modules: [...h.modules, "push_appserver"] };
+      }),
       turn: w.turn,
       stats: stats(),
     };
@@ -149,6 +153,14 @@ export function createMock(scenario: Scenario = "default"): Mock {
     const notes: string[] = [];
     if (next.files.maxMb < 1 || next.files.maxMb > 2048) throw new Refusal(400, "invalid", "The largest file must be between 1 and 2048 MB.");
     if (next.signUp === "open" && h.settings.signUp !== "open") notes.push("New accounts are limited to 5 an hour from one address.");
+    const was = h.settings.pushServer ?? { on: false, host: `push.${h.host}`, federated: false };
+    const push = next.pushServer ? { ...next.pushServer, host: next.pushServer.host.toLowerCase() } : was;
+    if (push.host === h.host) throw new Refusal(400, "invalid", `The push server address must differ from ${h.host}, e.g. push.${h.host}.`);
+    if (push.on && ((next.groups.on && next.groups.host === push.host) || (next.files.on && next.files.host === push.host))) throw new Refusal(400, "invalid", `The push server and the ${next.groups.host === push.host ? "group chats" : "files"} need different addresses.`);
+    if (push.on && (!was.on || was.host !== push.host)) notes.push(`The push server uses ${push.host}. Make sure that name points at this server (DNS) so other servers reach it.`);
+    else if (was.on && !push.on) notes.push("The push server is off: devices registered with it stop getting wake-ups.");
+    if (push.on && !/^\[push_gateway\]/m.test(w.config)) notes.push("The push server needs a gateway before it takes registrations: set [push_gateway] in the config file.");
+    next = { ...next, pushServer: push };
     h.settings = next;
     h.groupsHost = next.groups.on ? next.groups.host : null;
     h.filesHost = next.files.on ? next.files.host : null;

@@ -11,8 +11,16 @@ export interface Settings {
   federation: boolean;
   web: boolean;
   calls: { on: boolean; host: string };
+  /** Quark's own, not Gluon's: left out, `settings.set` keeps it as it was. */
+  pushServer?: PushServer;
   welcome: string | null;
   contact: string | null;
+}
+
+export interface PushServer {
+  on: boolean;
+  host: string;
+  federated: boolean;
 }
 
 export interface Invite {
@@ -74,6 +82,8 @@ export interface HostSnapshot {
   rooms: Room[];
   groupsHost: string | null;
   filesHost: string | null;
+  pushHost?: string | null;
+  pushDevices?: number | null;
   modules: string[];
   requireEncryption: boolean;
   tls: Tls | null;
