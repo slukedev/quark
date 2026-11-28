@@ -145,7 +145,7 @@ pub fn parse_releases(json: &[u8]) -> Result<Vec<Release>, UpdateError> {
                 version,
                 tag: r.tag_name,
                 notes: r.body.map(|b| b.chars().take(NOTES_MAX).collect()),
-                url: r.html_url,
+                url: r.html_url.filter(|u| u.starts_with("https://")),
                 published: r.published_at.as_deref().and_then(parse_rfc3339),
                 assets: r.assets.into_iter().map(|a| Asset { name: a.name, url: a.browser_download_url, size: a.size }).collect(),
             })
@@ -726,12 +726,14 @@ mod tests {
              "assets":[{"name":"SHA256SUMS","browser_download_url":"https://x.test/s","size":10}]},
             {"tag_name":"v0.4.0","draft":true,"prerelease":false},
             {"tag_name":"nightly","draft":false,"prerelease":true},
-            {"tag_name":"0.3.1-beta.2","draft":false,"prerelease":false}
+            {"tag_name":"0.3.1-beta.2","draft":false,"prerelease":false,"html_url":"javascript:alert(1)"}
         ]"#;
         let rs = parse_releases(json).unwrap();
         assert_eq!(rs.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["v0.3.0", "0.3.1-beta.2"]);
         assert_eq!(rs[0].published, Some(1_772_368_200_000));
         assert!(rs[1].prerelease, "a pre-release version counts as one even if GitHub doesn't say so");
+        assert_eq!(rs[0].url.as_deref(), Some("https://github.com/slukedev/quark/releases/tag/v0.3.0"));
+        assert_eq!(rs[1].url, None, "the dashboard links to it, so only https");
         assert!(parse_releases(b"{\"message\":\"API rate limit exceeded\"}").is_err());
     }
 
