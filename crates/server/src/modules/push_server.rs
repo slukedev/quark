@@ -21,7 +21,7 @@ use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use quark_core::stanza::{error_reply, iq_result, IqType};
 use quark_core::{ns, Condition, Element, ErrorType, Jid, StanzaError};
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -198,7 +198,7 @@ fn secret_matches(stored: &[u8], given: &str) -> bool {
 
 fn random(bytes: usize) -> Vec<u8> {
     let mut b = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut b);
+    rand::rng().fill_bytes(&mut b);
     b
 }
 
