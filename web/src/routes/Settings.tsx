@@ -1,21 +1,19 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "react-router";
 import { ApiError, call } from "../lib/api";
-import { readPrefs, setAuto, setChannel, type Edit } from "../lib/config-edit";
 import { refreshSnapshot, saveSettings, useCmd, useHost } from "../lib/data";
-import { count, pushDevices, relative } from "../lib/format";
-import { useNow } from "../lib/hooks";
+import { count, pushDevices } from "../lib/format";
 import { transport } from "../lib/session";
-import type { ConfigCheck, HistoryKeep, HostSnapshot, Lockout, MinPassword, PushServer, Settings as S, Snapshot, UpdateAuto, UpdateChannel } from "../lib/types";
+import { buildLabel, hasUpdate, updateLabel } from "../lib/updater";
+import type { ConfigCheck, HistoryKeep, HostSnapshot, Lockout, MinPassword, PushServer, Settings as S, Snapshot } from "../lib/types";
 import { PageHeader, useUpdateInfo } from "../shell/Shell";
 import { Notice, Skeleton, StateLine } from "../ui/bits";
 import { Disclosure } from "../ui/Disclosure";
-import { Button } from "../ui/Button";
+import { Button, ButtonLink } from "../ui/Button";
 import { Segmented, Select, Switch } from "../ui/Controls";
 import { Field, Input, PasswordInput, TextArea } from "../ui/Field";
 import { Icon } from "../ui/Icon";
 import { toast } from "../ui/toast";
-import { UpdateDialog } from "./Update";
 import s from "./Settings.module.css";
 
 const HOST_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -464,134 +462,25 @@ function ExternalRelay() {
   );
 }
 
-/** Writes one edit to quark.toml: on the file as it is now, checked first, so a change made elsewhere isn't lost. */
-async function editConfig(edit: Edit): Promise<string> {
-  const t = transport();
-  const current = await call(t, "config.get", {});
-  const next = edit(current.text);
-  if (next === null) throw new ApiError(0, "config", "This part of the config file is written in a way this screen can't change. Edit it in the config file below.");
-  if (next === current.text) return next;
-  const check = await call(t, "config.check", { text: next });
-  if (!check.ok) throw new ApiError(0, "config", check.line ? `Line ${check.line}: ${check.message}` : check.message);
-  await call(t, "config.set", { text: next });
-  return next;
-}
-
 function ConfigSettings() {
   const config = useCmd("config.get", {}, { revalidateOnFocus: false });
   const update = useUpdateInfo(true);
-  const now = useNow(60_000);
-  const [pending, setPending] = useState<{ auto?: UpdateAuto; channel?: UpdateChannel }>({});
-  const [checking, setChecking] = useState(false);
-  const [updateOpen, setUpdateOpen] = useState(false);
-  const prefs = config.data ? readPrefs(config.data.text) : null;
-  const auto = pending.auto ?? prefs?.auto ?? "notify";
-  const channel = pending.channel ?? prefs?.channel ?? "stable";
-
-  async function change(next: typeof pending, edit: Edit, what: string): Promise<boolean> {
-    setPending((p) => ({ ...p, ...next }));
-    try {
-      const text = await editConfig(edit);
-      await config.mutate({ file: config.data?.file ?? "", text }, { revalidate: false });
-      return true;
-    } catch (e) {
-      toast.error(`Couldn't change ${what}`, e instanceof ApiError ? e.message : undefined);
-      return false;
-    } finally {
-      setPending((p) => {
-        const copy = { ...p };
-        for (const k of Object.keys(next) as (keyof typeof next)[]) delete copy[k];
-        return copy;
-      });
-    }
-  }
-
-  async function checkNow() {
-    setChecking(true);
-    try {
-      const info = await call(transport(), "update.check", {});
-      await update.mutate(info, { revalidate: false });
-      if (!info.latest || info.latest === info.current) toast.success("You're on the newest version");
-    } catch (e) {
-      toast.error("Couldn't check for updates", e instanceof ApiError ? e.message : undefined);
-    } finally {
-      setChecking(false);
-    }
-  }
-
   const info = update.data;
   // On servers with several domains, server-wide settings belong to the first domain's admins.
   if (config.error?.status === 403) return null;
-
+  const available = hasUpdate(info);
   return (
-    <>
-      <Section id="updates" title="Updates">
-        <Row
-          title="Version"
-          description={
-            info ? (
-              info.latest && info.latest !== info.current ? (
-                <>
-                  {info.current} now, {info.latest} is out.
-                </>
-              ) : (
-                <>
-                  {info.current} is the newest. Checked {relative(info.checkedAt, now)}.
-                </>
-              )
-            ) : update.error ? (
-              update.error.code === "unavailable" ? update.error.message : "Couldn't check for updates."
-            ) : (
-              <Skeleton w={180} h={14} />
-            )
-          }
-          control={
-            info?.latest && info.latest !== info.current ? (
-              <Button variant="primary" onClick={() => setUpdateOpen(true)}>
-                {info.canInstall && info.mode === "binary" ? `Install ${info.latest}` : `See ${info.latest}`}
-              </Button>
-            ) : (
-              <Button onClick={() => void checkNow()} loading={checking} icon="refresh">
-                Check now
-              </Button>
-            )
-          }
-        />
-        <Row title="Automatic updates" description={info?.mode === "container" ? "Containers update when you pull a new image." : auto === "install" ? "New releases install and restart overnight." : auto === "notify" ? "You see new releases here and choose when." : "Quark doesn't look for new releases."}>
-          <Segmented
-            aria-label="Automatic updates"
-            value={auto}
-            disabled={!prefs || prefs.locked.updates}
-            onChange={(x) => void change({ auto: x }, setAuto(x), "automatic updates")}
-            options={[
-              { value: "off", label: "Off" },
-              { value: "notify", label: "Tell me" },
-              { value: "install", label: "Install" },
-            ]}
-          />
-        </Row>
-        <Row
-          title="Releases"
-          description={channel === "edge" ? "Includes test releases before they're final." : "Final releases only."}
-          control={
-            <Segmented
-              aria-label="Releases"
-              size="sm"
-              value={channel}
-              disabled={!prefs || prefs.locked.updates}
-              onChange={(x) => void change({ channel: x }, setChannel(x), "the release channel")}
-              options={[
-                { value: "stable", label: "Stable" },
-                { value: "edge", label: "Edge" },
-              ]}
-            />
-          }
-        />
-        {prefs?.locked.updates && <p className={s.locked}>Set in the config file in a form this screen doesn't edit.</p>}
-      </Section>
-
-      {info?.latest && <UpdateDialog info={info} open={updateOpen} onOpenChange={setUpdateOpen} onDone={() => void (refreshSnapshot(), update.mutate())} />}
-    </>
+    <Section id="updates" title="Updates">
+      <Row
+        title="Version"
+        description={info ? (available ? `${info.current} now, ${updateLabel(info)} is out.` : `${buildLabel(info.build) || info.current}, the newest${info.channel === "edge" ? " on edge" : ""}.`) : update.error ? "Couldn't check for updates." : <Skeleton w={180} h={14} />}
+        control={
+          <ButtonLink to="/settings/update" variant={available ? "primary" : "secondary"}>
+            {available ? "See update" : "Manage"}
+          </ButtonLink>
+        }
+      />
+    </Section>
   );
 }
 

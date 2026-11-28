@@ -10,6 +10,7 @@ export const pages = {
   people: page(() => import("./routes/People")),
   groups: page(() => import("./routes/Groups")),
   settings: page(() => import("./routes/Settings")),
+  update: page(() => import("./routes/Update")),
   account: page(() => import("./routes/Account")),
   signIn: page(() => import("./routes/SignIn")),
 };

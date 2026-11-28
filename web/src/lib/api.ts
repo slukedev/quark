@@ -1,4 +1,4 @@
-import type { ConfigCheck, DashSession, Invite, Me, Meta, OmemoDevice, Role, SessionUser, Settings, Snapshot, UpdateInfo } from "./types";
+import type { ConfigCheck, DashSession, Invite, Me, Meta, OmemoDevice, Role, SessionUser, Settings, Snapshot, UpdateInfo, UpdateStatus } from "./types";
 
 export type ErrorCode =
   | "unauthorized"
@@ -55,6 +55,7 @@ export interface Commands {
   "turn.set": [{ secret: string | null; host: string | null; port: number | null }, true];
   "update.check": [Record<string, never>, UpdateInfo];
   "update.install": [Record<string, never>, { started: true }];
+  "update.status": [Record<string, never>, UpdateStatus];
   "me.get": [Record<string, never>, Me];
   "me.password": [{ current: string; next: string }, Record<string, never>];
   "me.signout": [{ resource: string }, Record<string, never>];

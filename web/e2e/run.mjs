@@ -27,6 +27,8 @@ function watch(page) {
     if (/status of 401/.test(t)) return;
     if (/status of 429/.test(t)) return;
     if (/status of 403/.test(t) && page.__allow403) return;
+    // A restarting server answers 503 (or nothing) by design.
+    if (/status of 503/.test(t) && page.__allow503) return;
     errors.push(t);
   });
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
@@ -415,6 +417,61 @@ await test("an expired session goes to sign-in and comes back", async (page) => 
   await page.getByLabel("Password", { exact: true }).fill("correct horse");
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.waitForURL(/\/groups$/);
+});
+
+await test("an edge update installs, rides out the restart and lands without a reload", async (page) => {
+  page.__allow503 = true;
+  await control(EMBED, "update", { scenario: "edge" });
+  await signIn(page, "luke", "correct horse");
+  await page.getByRole("heading", { level: 1 }).first().waitFor();
+  await page.getByRole("link", { name: "Install update" }).click();
+  await page.getByRole("heading", { level: 1, name: /^Edge [0-9a-f]{7} is ready\.$/ }).waitFor();
+  await page.getByRole("button", { name: "6 commits" }).click();
+  await page.getByText("Group chats: joins answer before history loads").waitFor();
+  await page.evaluate(() => (window.__noReload = true));
+  await page.getByRole("button", { name: "Update now" }).click();
+  await page.getByText(/^Downloading, \d+%$/).waitFor();
+  await page.getByText(/^Restarting/).waitFor({ timeout: 8000 });
+  assert.equal(await page.getByRole("alert").count(), 0, "no error while it restarts");
+  await page.getByText(/^Back online on edge [0-9a-f]{7}\.$/).waitFor({ timeout: 15_000 });
+  await page.getByRole("heading", { level: 1, name: /^Quark edge [0-9a-f]{7} is running\.$/ }).waitFor();
+  assert.equal(await page.evaluate(() => window.__noReload), true, "the page wasn't reloaded");
+});
+
+await test("a failed update says why and offers a retry; a container can't install", async (page) => {
+  await control(EMBED, "update", { scenario: "failing" });
+  await signIn(page, "luke", "correct horse");
+  await page.getByRole("heading", { level: 1 }).first().waitFor();
+  await page.goto(`${APP}/settings/update`);
+  await page.getByRole("button", { name: "Update now" }).click();
+  await page.getByRole("alert").getByText("The download doesn't match its checksum; nothing was changed.").waitFor({ timeout: 8000 });
+  await page.getByRole("button", { name: "Retry" }).waitFor();
+  await control(EMBED, "update", { scenario: "container" });
+  await page.reload();
+  await page.getByText("This container is updated with its image.").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Update now" }).count(), 0);
+  assert.equal(await page.getByRole("radio", { name: "Install" }).isDisabled(), true);
+});
+
+await test("switching tracks applies live and rolls back when refused", async (page) => {
+  await signIn(page, "luke", "correct horse");
+  await page.getByRole("heading", { level: 1 }).first().waitFor();
+  await page.goto(`${APP}/settings/update`);
+  const edge = page.getByRole("radio", { name: /^Edge/ });
+  await edge.click();
+  assert.equal(await edge.getAttribute("aria-checked"), "true", "flips at once");
+  await page.getByRole("heading", { level: 1, name: /^Edge [0-9a-f]{7} is ready\.$/ }).waitFor();
+  await control(EMBED, "fail", { cmd: "config.set", code: "internal" });
+  await page.getByRole("radio", { name: "Stable" }).click();
+  await page.getByText("Couldn't change the track").first().waitFor();
+  await page.waitForFunction(() => document.querySelector('[role="radio"][aria-checked="true"]')?.textContent?.startsWith("Edge"));
+});
+
+await test("members can't open the updater", async (page) => {
+  await signIn(page, "sam", "sam password");
+  await page.getByRole("heading", { level: 1 }).waitFor();
+  await page.goto(`${APP}/settings/update`);
+  await page.waitForURL(/\/account$/);
 });
 
 await test("signing out in one tab signs out the other", async (page, ctx) => {

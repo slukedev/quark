@@ -54,10 +54,9 @@ for (const width of [390, 1440]) {
     await page.getByText("per second").waitFor({ timeout: 15_000 });
     await page.waitForTimeout(12_000);
     await shot("03-overview");
-    await page.getByRole("button", { name: "Install update" }).click();
-    await page.getByRole("dialog").waitFor();
-    await shot("04-update-dialog", false);
-    await page.keyboard.press("Escape");
+    await page.getByRole("link", { name: "Install update" }).click();
+    await page.getByRole("heading", { level: 1, name: "Quark 0.3.0 is ready." }).waitFor();
+    await shot("04-update");
 
     await go("/people");
     await shot("05-people");

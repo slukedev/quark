@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { Link } from "react-router";
 import { Mark } from "../brand/Mark";
 import { devicesOnline, findings, type Finding } from "../lib/attention";
@@ -8,22 +7,21 @@ import { useNow } from "../lib/hooks";
 import type { HostSnapshot, Snapshot, UpdateInfo } from "../lib/types";
 import { useUpdateInfo, PageHeader } from "../shell/Shell";
 import { CopyButton, Notice, Skeleton, StateLine } from "../ui/bits";
-import { Button } from "../ui/Button";
+import { Button, ButtonLink } from "../ui/Button";
 import { Flow, paceFor } from "../ui/Flow";
 import { TrafficChart } from "../ui/TrafficChart";
-import { UpdateDialog } from "./Update";
 import s from "./Overview.module.css";
 
-function FindingRow({ f, snap, update, onUpdate }: { f: Finding; snap: Snapshot; update: UpdateInfo | undefined; onUpdate: () => void }) {
+function FindingRow({ f, snap, update }: { f: Finding; snap: Snapshot; update: UpdateInfo | undefined }) {
   let text: string;
   let action: React.ReactNode = null;
   switch (f.kind) {
     case "update":
-      text = `Quark ${f.latest} is out.`;
+      text = f.latest.startsWith("edge ") ? `Edge build ${f.latest.slice(5)} is out.` : `Quark ${f.latest} is out.`;
       action = (
-        <Button size="sm" onClick={onUpdate}>
-          {update?.canInstall && update.mode === "binary" ? "Install update" : "See update"}
-        </Button>
+        <ButtonLink size="sm" to="/settings/update">
+          {update?.canInstall ? "Install update" : "See update"}
+        </ButtonLink>
       );
       break;
     case "cert-expiring":
@@ -143,7 +141,6 @@ export default function Overview() {
   const { data: snap, error, host, isLoading } = useHost();
   const update = useUpdateInfo(true);
   const now = useNow(30_000);
-  const [updateOpen, setUpdateOpen] = useState(false);
   useTraffic();
 
   if (!snap || !host) {
@@ -186,7 +183,7 @@ export default function Overview() {
         <section aria-label="Needs you" className={s.section}>
           <ul className={s.findings}>
             {list.map((f) => (
-              <FindingRow key={f.id} f={f} snap={snap} update={update.data} onUpdate={() => setUpdateOpen(true)} />
+              <FindingRow key={f.id} f={f} snap={snap} update={update.data} />
             ))}
           </ul>
         </section>
@@ -301,7 +298,6 @@ export default function Overview() {
         </p>
       </section>
 
-      {update.data && update.data.latest && <UpdateDialog info={update.data} open={updateOpen} onOpenChange={setUpdateOpen} onDone={() => void (refreshSnapshot(), update.mutate())} />}
     </div>
   );
 }

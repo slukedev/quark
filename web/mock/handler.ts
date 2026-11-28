@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import type { Account, Invite, Role, Settings } from "../src/lib/types.ts";
 import { createWorld, invite, type Scenario, type World, type DashSessionRec } from "./state.ts";
+import * as updater from "./update.ts";
 
 const DAY = 86_400_000;
 const ADMIN_ONLY_FOR_MEMBERS = new Set(["status", "me.get", "me.password", "me.signout", "me.sessions", "me.sessions.revoke", "me.invite"]);
@@ -319,26 +320,12 @@ export function createMock(scenario: Scenario = "default"): Mock {
       case "turn.set":
         return true;
       case "update.check":
-        return {
-          current: w.version,
-          latest: w.latest,
-          notes: w.latest ? "Faster group chat joins.\nFixes push for Siskin after a restart.\nThe dashboard shows certificate dates." : null,
-          url: w.latest ? `https://github.com/slukedev/quark/releases/tag/v${w.latest}` : null,
-          published: w.latest ? now - 2 * DAY : null,
-          mode: "binary",
-          canInstall: true,
-          auto: w.update.auto,
-          checkedAt: now,
-        };
+        return updater.check(w.updater, w.update.channel, w.update.auto, now);
+      case "update.status":
+        return updater.status(w.updater, now);
       case "update.install": {
-        if (!w.latest) throw new Refusal(400, "invalid", "You're on the newest version.");
-        w.update.installingUntil = now + 2500;
-        w.update.restartUntil = now + 4500;
-        setTimeout(() => {
-          w.version = w.latest ?? w.version;
-          w.latest = null;
-          w.startedAt = Date.now();
-        }, 4500);
+        const refused = updater.start(w.updater, w.update.channel, now);
+        if (refused) throw new Refusal(400, "invalid", refused);
         return { started: true };
       }
       case "me.get": {
@@ -389,6 +376,13 @@ export function createMock(scenario: Scenario = "default"): Mock {
       latency = Number(body.ms) || 0;
     } else if (path === "/__mock/fail") {
       failNext.set(String(body.cmd), String(body.code ?? "internal"));
+    } else if (path === "/__mock/update") {
+      const sc = (body.scenario as updater.UpdateScenario) ?? "stable";
+      w.updater = updater.createUpdate(sc, Date.now(), w.startedAt);
+      w.version = w.updater.build.version;
+      const channel = sc === "edge" ? "edge" : "stable";
+      w.update.channel = channel;
+      w.config = w.config.replace(/^channel = "\w+"$/m, `channel = "${channel}"`);
     } else if (path === "/__mock/cert") {
       for (const h of w.hosts) if (h.tls) h.tls.notAfter = Date.now() + Number(body.days) * DAY;
     }
@@ -413,7 +407,10 @@ export function createMock(scenario: Scenario = "default"): Mock {
       if (latency) await new Promise((r) => setTimeout(r, latency));
       const route = path.slice("/dashboard/api".length);
       try {
-        if (Date.now() < w.update.restartUntil && Date.now() > w.update.installingUntil) throw new Refusal(503, "internal", "Quark is restarting.");
+        const down = updater.advance(w.updater, Date.now());
+        w.version = w.updater.build.version;
+        w.startedAt = w.updater.startedAt;
+        if (down) throw new Refusal(503, "internal", "Quark is restarting.");
         if (route === "/meta" && req.method === "GET") {
           return send(res, 200, { ok: true, value: { server: "quark", version: w.version, hosts: w.hosts.map((x) => x.host), dashboard: true } }), true;
         }

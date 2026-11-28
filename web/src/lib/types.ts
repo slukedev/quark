@@ -178,16 +178,52 @@ export interface DashSession {
 export type UpdateAuto = "off" | "notify" | "install";
 export type UpdateChannel = "stable" | "edge";
 
+export interface BuildView {
+  version: string;
+  /** 40 lowercase hex characters, or null for a local build. */
+  commit: string | null;
+  /** The commit's time. */
+  time: number | null;
+  channel: "stable" | "edge" | "dev";
+}
+
+export interface UpdateCommit {
+  sha: string;
+  title: string;
+  url: string | null;
+}
+
 export interface UpdateInfo {
   current: string;
   latest: string | null;
   notes: string | null;
   url: string | null;
   published: number | null;
-  mode: "binary" | "container";
+  mode: "binary" | "container" | "volume";
   canInstall: boolean;
   auto: UpdateAuto;
   checkedAt: number;
+  build?: BuildView;
+  channel?: UpdateChannel;
+  latestBuild?: BuildView | null;
+  commits?: UpdateCommit[] | null;
+  totalCommits?: number | null;
+  compareUrl?: string | null;
+  repoUrl?: string | null;
+  /** Why this install can't update itself, as one sentence. */
+  installBlocked?: string | null;
+}
+
+export type UpdatePhase = "idle" | "checking" | "downloading" | "verifying" | "installing" | "restarting" | "failed";
+
+export interface UpdateStatus {
+  phase: UpdatePhase;
+  received: number;
+  total: number | null;
+  target: BuildView | null;
+  error: string | null;
+  startedAt: number;
+  build: BuildView;
 }
 
 export interface ConfigCheck {

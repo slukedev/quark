@@ -1,4 +1,5 @@
 import type { Account, Device, HostSnapshot, Invite, OmemoDevice, Role, Room, Settings, Snapshot } from "../src/lib/types.ts";
+import { createUpdate, type UpdateWorld } from "./update.ts";
 
 export type Scenario = "default" | "first-run" | "many" | "multi";
 
@@ -37,7 +38,8 @@ export interface World {
   failures: Map<string, { count: number; until: number }>;
   turn: Snapshot["turn"];
   config: string;
-  update: { auto: "off" | "notify" | "install"; channel: "stable" | "edge"; installingUntil: number; restartUntil: number };
+  update: { auto: "off" | "notify" | "install"; channel: "stable" | "edge" };
+  updater: UpdateWorld;
   stats: { base: number; t0: number };
   membersInvite: boolean;
   /** OMEMO devices by bare JID, newest first. */
@@ -297,19 +299,21 @@ export function createWorld(scenario: Scenario = "default", now = Date.now()): W
   for (const h of hosts) for (const a of h.accounts) if (!passwords.has(`${a.user}@${h.host}`)) passwords.set(`${a.user}@${h.host}`, "password");
 
   const omemo = seedOmemo(rand(7), now, hosts);
+  const startedAt = now - (scenario === "first-run" ? 4 * 60_000 : 12 * DAY - 5 * 3600_000);
 
   return {
     scenario,
     version: "0.2.4",
     latest,
-    startedAt: now - (scenario === "first-run" ? 4 * 60_000 : 12 * DAY - 5 * 3600_000),
+    startedAt,
     hosts,
     passwords,
     sessions: new Map(),
     failures: new Map(),
     turn: { builtIn: true, port: 3478, relayMin: 49160, relayMax: 49200, running: scenario !== "multi" },
     config: CONFIG(hosts.map((h) => h.host)) + (scenario === "many" || scenario === "multi" ? GATEWAY : ""),
-    update: { auto: "notify", channel: "stable", installingUntil: 0, restartUntil: 0 },
+    update: { auto: "notify", channel: "stable" },
+    updater: createUpdate(latest ? "stable" : "current", now, startedAt),
     stats: { base: scenario === "first-run" ? 40 : 2_400_000, t0: now },
     membersInvite: true,
     omemo,
