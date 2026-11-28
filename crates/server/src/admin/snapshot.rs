@@ -68,6 +68,8 @@ async fn host(srv: &Arc<Server>, h: &Arc<Host>) -> Value {
             })
         })
         .collect();
+    let push_devices =
+        if settings.push_server.on { Some(crate::modules::push_server::count(srv, &settings.push_server.host).await) } else { None };
     let rooms = if settings.groups.on { muc::list_rooms(srv, &settings.groups.host).await } else { Vec::new() };
     json!({
         "host": h.domain,
@@ -78,6 +80,8 @@ async fn host(srv: &Arc<Server>, h: &Arc<Host>) -> Value {
         "rooms": rooms,
         "groupsHost": settings.groups.on.then(|| settings.groups.host.clone()),
         "filesHost": settings.files.on.then(|| settings.files.host.clone()),
+        "pushHost": settings.push_server.on.then(|| settings.push_server.host.clone()),
+        "pushDevices": push_devices,
         "modules": modules(srv, h),
         "requireEncryption": srv.config().tls.require_c2s,
         "tls": srv.certs.info(&h.domain),

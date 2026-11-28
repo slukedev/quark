@@ -49,6 +49,7 @@ mod mam;
 mod muc;
 mod pep;
 mod push;
+mod push_server;
 mod register;
 mod s2s;
 mod smoke;

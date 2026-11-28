@@ -385,8 +385,15 @@ struct SettingsSet {
 
 async fn settings_set(srv: &Arc<Server>, a: SettingsSet) -> R {
     let h = host(srv, &a.host)?;
-    let new: Settings = serde_json::from_value(a.settings).map_err(|e| ApiError::invalid(format!("Those settings aren't right: {e}.")))?;
     let old = h.settings();
+    let mut given = a.settings;
+    // Gluon's ChatSettings has no pushServer: settings saved from there leave it as it was.
+    if let Some(o) = given.as_object_mut() {
+        if !o.contains_key("pushServer") {
+            o.insert("pushServer".into(), serde_json::to_value(&old.push_server).map_err(ApiError::internal)?);
+        }
+    }
+    let new: Settings = serde_json::from_value(given).map_err(|e| ApiError::invalid(format!("Those settings aren't right: {e}.")))?;
     srv.set_settings(&h.domain, new.clone()).await.map_err(ApiError::invalid)?;
     Ok(json!({ "applied": true, "notes": notes(srv, &h.domain, &old, &new) }))
 }
@@ -430,6 +437,15 @@ pub fn notes(srv: &Server, domain: &str, old: &Settings, new: &Settings) -> Vec<
         } else if *o.0 && !*w.0 {
             n.push(format!("{what} are off."));
         }
+    }
+    let (op, np) = (&old.push_server, &new.push_server);
+    if np.on && (!op.on || op.host != np.host) {
+        n.push(format!("The push server uses {}. Make sure that name points at this server (DNS) so other servers reach it.", np.host));
+    } else if op.on && !np.on {
+        n.push("The push server is off: devices registered with it stop getting wake-ups.".into());
+    }
+    if np.on && srv.config().push_gateway.target().is_none() {
+        n.push("The push server needs a gateway before it takes registrations: set [push_gateway] in the config file.".into());
     }
     if old.calls.on && !new.calls.on {
         n.push("Calls are off: apps no longer get relay details.".into());

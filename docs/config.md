@@ -3,8 +3,8 @@
 Quark reads `quark.toml` (default `/etc/quark/quark.toml`, or `--config` / `QUARK_CONFIG`). Every
 key is optional. On first start without a file, Quark writes a starter one from the environment.
 
-Day-to-day chat settings (who can sign up, history, group chats, files, push, federation, web,
-calls, welcome message, admin contact) are **not** in this file: they live in the database, apply
+Day-to-day chat settings (who can sign up, history, group chats, files, push, the push server,
+federation, web, calls, welcome message, admin contact) are **not** in this file: they live in the database, apply
 live, and are changed with `quark ctl` (`settings.set`) or Gluon. A `[host.settings]` table only
 seeds them for a domain Quark hasn't seen before.
 
@@ -26,6 +26,7 @@ seeds them for a domain Quark hasn't seen before.
 | `QUARK_LOG` | Overrides `server.log` (a `tracing` filter, e.g. `quark=debug`). |
 | `QUARK_INSTALL` | `container` or `binary`: how Quark was installed, which decides whether it may update itself. The image sets `container`. |
 | `QUARK_WEB_DIST` | At build time: the dashboard UI to embed, instead of `web/dist`. |
+| `QUARK_PUSH_GATEWAY_SECRET` | Overrides `push_gateway.secret`, so it can come from a secret store. |
 | `QUARK_TURN_EXTERNAL_IP` | Overrides `turn.external_ip`: the public IP the call relay advertises. Needed in Docker and behind NAT. |
 
 ## Reference
@@ -99,6 +100,14 @@ allow_networks = []           # private networks other servers may be found at t
 
 [s2s.routes]                  # fixed addresses instead of DNS (always followed, private ones too)
 "chat.internal" = "10.0.0.5:5269"   # or "tls://10.0.0.5:5270" for direct TLS
+
+[push_gateway]                # where the push server sends wake-ups (see below)
+url = "https://push.example.com/api/xmpp"
+key_id = "chat.example.com"   # names this server to the gateway
+secret = "…"                  # at least 32 characters, shared with the gateway (or QUARK_PUSH_GATEWAY_SECRET)
+keep_days = 30                # devices neither registered nor pushed to for this long are forgotten
+max_devices = 10              # per account; the least recently used goes first
+pushes_per_minute = 20        # per device, in bursts of as many
 
 [turn]
 enabled = true
@@ -212,5 +221,91 @@ then differs from what was sent: clients that share a file's hash and size with 
 reject it as corrupt. Most phone apps (Conversations, Monal, Siskin) strip location data before
 uploading anyway. Turn it on when you'd rather protect people whose apps don't, and accept that
 those hash checks fail for JPEGs.
+
+### Push app server
+
+Quark always sends push notifications for its own accounts to whatever app server their apps
+register (XEP-0357; the `push` setting). It can also be an app server itself, on its own
+subdomain, so a phone app that holds its own APNs or FCM key behind an HTTPS gateway can get
+pushes from any XMPP server. Turn it on with the `pushServer` setting
+(`{ "on": true, "host": "push.chat.example.com", "federated": false }`, off by default) and set
+`[push_gateway]`; until both are there it takes no registrations. Its name needs DNS (and gets a
+certificate) like the other components. With `federated`, accounts on other servers may
+register; publishes from other servers come in only while federation is on.
+
+**Registering a device.** The app sends an ad-hoc command (XEP-0050) to the push server, in the
+format Conversations' p2 app server uses. Executing it without a form returns the form.
+
+```xml
+<iq type='set' to='push.chat.example.com' id='r1'>
+  <command xmlns='http://jabber.org/protocol/commands' node='register-push-apns' action='complete'>
+    <x xmlns='jabber:x:data' type='submit'>
+      <field var='token'><value>5f0c…c9e</value></field>             <!-- APNs token, hex -->
+      <field var='device-id'><value>6F1D2B…</value></field>          <!-- stable per install -->
+      <field var='topic'><value>dev.xenia.matrix</value></field>     <!-- optional: bundle id -->
+      <field var='environment'><value>sandbox</value></field>        <!-- production (default) | sandbox -->
+      <field var='account'><value>acct-7</value></field>             <!-- optional: the app's label -->
+    </x>
+  </command>
+</iq>
+```
+
+```xml
+<iq type='result' from='push.chat.example.com' id='r1'>
+  <command xmlns='http://jabber.org/protocol/commands' node='register-push-apns' sessionid='…' status='completed'>
+    <x xmlns='jabber:x:data' type='result'>
+      <field var='jid' type='jid-single'><value>push.chat.example.com</value></field>
+      <field var='node' type='text-single'><value>9c1e…</value></field>
+      <field var='secret' type='text-private'><value>Qm3x…</value></field>
+    </x>
+  </command>
+</iq>
+```
+
+`register-push-fcm` takes `token` and `android-id` (or `device-id`), and no topic or environment.
+The device is the registering account's bare JID plus its platform and device id: registering
+again keeps the node, updates the token and the rest, and issues a new secret (only its hash is
+kept), so the app then sends `<enable/>` again. A token registered under a new device id
+replaces the old entry. `unregister-push-apns` and `unregister-push-fcm` take the device id and
+answer `item-not-found` when there was nothing to remove. Values are checked: hex APNs tokens,
+ids, topics and labels without spaces or line breaks, at most 128 characters for ids and labels.
+
+The app then enables push on its own server with that node and secret (XEP-0357 §5):
+
+```xml
+<enable xmlns='urn:xmpp:push:0' jid='push.chat.example.com' node='9c1e…'>
+  <x xmlns='jabber:x:data' type='submit'>
+    <field var='FORM_TYPE'><value>http://jabber.org/protocol/pubsub#publish-options</value></field>
+    <field var='secret'><value>Qm3x…</value></field>
+  </x>
+</enable>
+```
+
+**Publishes.** A publish to the node counts when it comes from the registering account's bare JID
+or its domain, carries the secret in its publish options (compared through hashes, in constant
+time), and the device's push allowance isn't used up. Only `message-count` from the summary form
+and the `tigase:push:priority:0` priority are read; without a priority the push goes out as
+`high`. Senders and bodies some servers include are dropped. Answers: a result once the gateway
+took it; `item-not-found` (cancel) for an unknown node, another domain's publish, or a token the
+gateway called dead, so the user's server drops its registration; `forbidden` for a wrong or
+missing secret; `resource-constraint` or `internal-server-error` with type `wait` when the
+device is over its rate, the gateway is busy or can't be reached, so the registration is kept.
+
+**The gateway request.** One `POST` to `push_gateway.url` per publish, JSON:
+
+```json
+{ "v": 1, "key": "chat.example.com", "id": "32 hex characters", "ts": 1764331200000,
+  "platform": "apns", "token": "5f0c…c9e", "topic": "dev.xenia.matrix", "environment": "sandbox",
+  "priority": "high", "account": "acct-7", "count": 1 }
+```
+
+`topic`, `environment` and `account` are null when not registered. `X-Quark-Signature:
+v1=<hex>` is HMAC-SHA256 with the secret over these lines joined by `\n`: `quark-push-v1`, then
+`key`, `id`, `ts`, `platform`, `token`, `topic`, `environment`, `priority`, `account` and
+`count`, with null as an empty line. No value can hold a line break, so the gateway can check the
+signature however its framework parses the body. It should refuse a `ts` outside a few minutes
+and an `id` it has seen. Any 2xx means delivered, 410 means the token is dead (the node is
+removed), 429 means slow down; anything else counts as a failure to retry later. Redirects
+aren't followed, and the request times out after 10 seconds.
 
 Check a file without starting: `quark check-config /path/to/quark.toml` (errors carry the line).

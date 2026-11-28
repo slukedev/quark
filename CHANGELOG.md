@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Push app server
+
+- An optional XEP-0357 app server on `push.<domain>` (the `pushServer` setting, off by default).
+  Devices register with the ad-hoc commands `register-push-apns` and `register-push-fcm`
+  (Conversations' p2 wire format) and get a node and a secret; this server or any other then
+  publishes to it. Each publish with the right secret from the registering account's domain
+  becomes an HMAC-SHA256 signed request to the HTTPS gateway in `[push_gateway]` carrying only
+  the device token, topic, environment, priority, the app's account label and the message
+  count.
+- Per-device rate limits, a cap on devices per account and per other server, expiry of devices
+  unused for `keep_days`, and removal when the gateway answers 410. Only hashes of the secrets
+  are stored, and tokens and secrets never reach the logs.
+- `pushServer.federated` lets accounts on other servers register too.
+- The admin snapshot adds `pushHost` and `pushDevices`. `settings.set` keeps `pushServer` as it
+  was when the settings sent leave it out (Gluon's `ChatSettings` has no such field).
+- New environment override: `QUARK_PUSH_GATEWAY_SECRET`.
+
 ## 0.3.0 - 2026-11-28
 
 ### Host it on Fly.io

@@ -79,6 +79,18 @@ pub struct Calls {
     pub host: String,
 }
 
+/// The push app server (XEP-0357) on its own subdomain: phones register with it, and servers
+/// publish to it to wake them through the gateway in the config file (`[push_gateway]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PushServer {
+    pub on: bool,
+    /// Empty until filled in with `push.<domain>` ([`Settings::validate`]).
+    pub host: String,
+    /// Accounts on other servers may register their devices too, not only this domain's.
+    pub federated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
@@ -93,6 +105,9 @@ pub struct Settings {
     /// WebSocket (RFC 7395) and BOSH (XEP-0206).
     pub web: bool,
     pub calls: Calls,
+    /// Off unless turned on; settings saved before it existed read as off.
+    #[serde(default)]
+    pub push_server: PushServer,
     /// A message every new account gets.
     pub welcome: Option<String>,
     /// The admin contact (XEP-0157), a bare JID.
@@ -110,6 +125,7 @@ impl Settings {
             federation: true,
             web: true,
             calls: Calls { on: true, host: domain.to_string() },
+            push_server: PushServer { on: false, host: format!("push.{domain}"), federated: false },
             welcome: None,
             contact: None,
         }
@@ -119,14 +135,18 @@ impl Settings {
     /// the component hosts in their normalized form, since that's the form stanzas are routed by
     /// (`Rooms.Example.com` would otherwise never match a `to`).
     pub fn validate(&mut self, domain: &str) -> Result<(), String> {
+        self.fill_in(domain);
         self.normalize_hosts()?;
-        for (what, h) in [("group chats", &self.groups.host), ("files", &self.files.host)] {
+        for (what, h) in [("group chats", &self.groups.host), ("files", &self.files.host), ("push server", &self.push_server.host)] {
             if h == domain {
                 return Err(format!("The {what} address must differ from {domain}, e.g. rooms.{domain}."));
             }
         }
-        if self.groups.on && self.files.on && self.groups.host == self.files.host {
-            return Err("Group chats and files need different addresses.".into());
+        let on = self.component_hosts();
+        for (i, (what, h)) in on.iter().enumerate() {
+            if let Some((other, _)) = on[i + 1..].iter().find(|(_, o)| o == h) {
+                return Err(format!("The {what} and the {other} need different addresses."));
+            }
         }
         if self.files.max_mb == 0 || self.files.max_mb > 10_240 {
             return Err("The file size limit must be between 1 MB and 10 GB.".into());
@@ -149,9 +169,31 @@ impl Settings {
         Ok(())
     }
 
+    /// Fills in what settings saved by an older version leave out.
+    pub fn fill_in(&mut self, domain: &str) {
+        if self.push_server.host.is_empty() {
+            self.push_server.host = format!("push.{domain}");
+        }
+    }
+
+    /// The subdomains of the components that are on, with what each is for.
+    pub fn component_hosts(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("group chats", self.groups.on, &self.groups.host),
+            ("files", self.files.on, &self.files.host),
+            ("push server", self.push_server.on, &self.push_server.host),
+        ]
+        .into_iter()
+        .filter(|(_, on, _)| *on)
+        .map(|(what, _, h)| (what, h.as_str()))
+        .collect()
+    }
+
     /// Puts the component hosts in normalized form (RFC 7622 §3.2: lowercase, prepared).
     pub fn normalize_hosts(&mut self) -> Result<(), String> {
-        for (what, h) in [("group chats", &mut self.groups.host), ("files", &mut self.files.host)] {
+        for (what, h) in
+            [("group chats", &mut self.groups.host), ("files", &mut self.files.host), ("push server", &mut self.push_server.host)]
+        {
             let j = quark_core::Jid::domain_jid(h).map_err(|_| format!("The {what} address \"{h}\" isn't a valid domain."))?;
             *h = j.domain().to_string();
         }
@@ -184,6 +226,9 @@ impl Settings {
         if let Some(v) = &p.calls {
             self.calls = v.clone();
         }
+        if let Some(v) = &p.push_server {
+            self.push_server = v.clone();
+        }
         if let Some(v) = &p.welcome {
             self.welcome = Some(v.clone()).filter(|s| !s.is_empty());
         }
@@ -214,6 +259,8 @@ pub struct PartialSettings {
     pub web: Option<bool>,
     #[serde(default)]
     pub calls: Option<Calls>,
+    #[serde(default, alias = "pushServer")]
+    pub push_server: Option<PushServer>,
     #[serde(default)]
     pub welcome: Option<String>,
     #[serde(default)]
@@ -256,6 +303,24 @@ mod tests {
         assert_eq!(s.files.host, "upload.a.test");
         s.files.host = "Rooms.a.test".into();
         assert!(s.validate("a.test").is_err(), "the same host in other letters");
+    }
+
+    #[test]
+    fn the_push_server_is_off_and_filled_in_for_settings_saved_without_it() {
+        let json = r#"{"signUp":"invite","history":"3m","groups":{"on":true,"host":"rooms.a.test","whoCreates":"everyone"},
+            "files":{"on":true,"host":"upload.a.test","maxMb":100,"keepDays":30},"push":true,"federation":true,"web":false,
+            "calls":{"on":false,"host":"a.test"},"welcome":null,"contact":null}"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        assert!(!s.push_server.on);
+        s.validate("a.test").unwrap();
+        assert_eq!(s.push_server.host, "push.a.test");
+        assert_eq!(Settings::defaults("a.test").push_server.host, "push.a.test");
+
+        s.push_server = PushServer { on: true, host: "Upload.A.test".into(), federated: false };
+        assert!(s.validate("a.test").is_err(), "the push server can't share the files address");
+        s.files.on = false;
+        s.validate("a.test").unwrap();
+        assert_eq!(s.push_server.host, "upload.a.test");
     }
 
     #[test]

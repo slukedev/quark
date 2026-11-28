@@ -54,12 +54,16 @@ domain parts).
   federation: boolean,
   web: boolean,
   calls: { on: boolean, host: string },
+  // Quark's own: the push app server (docs/config.md#push-app-server). Off by default.
+  pushServer: { on: boolean, host: string /* push.<domain> */, federated: boolean },
   welcome: string | null,
   contact: string | null,
 }
 ```
 
-Quark applies every setting live. Nothing needs a restart.
+Quark applies every setting live. Nothing needs a restart. `pushServer` isn't part of Gluon's
+`ChatSettings`: when `settings.set` gets settings without it, it stays as it was. With
+`federated`, accounts on other servers may register devices with the push server too.
 
 `Invite`:
 
@@ -104,11 +108,14 @@ Cheap; use it as a liveness check.
               membersOnly: boolean, persistent: boolean, occupants: number }],
     groupsHost: string | null,  // null when groups are off
     filesHost: string | null,   // null when files are off
+    pushHost: string | null,    // null when the push server is off
+    pushDevices: number | null, // devices registered with it, null when it is off
     // Prosody-compatible module names for what is on, so Gluon's capability list works unchanged:
     // tls saslauth carbons pep bookmarks smacks csi_simple mam muc muc_mam http_file_share
     // cloud_notify s2s bosh websocket invites invites_register server_contact_info
     // turn_external external_services blocklist vcard4 vcard_legacy register ping time version
     // uptime lastactivity offline roster disco private account_activity welcome
+    // push_appserver (the push server, which Prosody has as a community module)
     modules: string[],
     requireEncryption: boolean,
     tls: { selfSigned: boolean, notAfter: number | null, issuer: string | null } | null,

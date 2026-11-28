@@ -91,7 +91,9 @@ management, FAST tokens (XEP-0484) for one-round-trip reconnects, in-band regist
 
 **Mobile:** stream management with resumption (XEP-0198), client state indication (XEP-0352)
 with server-side batching, push (XEP-0357) with priority hints Monal and Siskin use, message
-carbons (XEP-0280), offline messages (XEP-0160).
+carbons (XEP-0280), offline messages (XEP-0160). Optionally a push app server of its own on
+`push.<domain>` (registration like Conversations' p2), which hands signed, content-free wake-ups
+to an APNs or FCM gateway.
 
 **History:** message archive management (XEP-0313, incl. extended and full-text search), stable
 stanza ids (XEP-0359), retention that follows the history setting.

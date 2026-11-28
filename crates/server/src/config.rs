@@ -38,6 +38,8 @@ pub struct Config {
     pub update: UpdateSection,
     #[serde(default)]
     pub acme: AcmeSection,
+    #[serde(default)]
+    pub push_gateway: PushGatewaySection,
     /// Where this config was read from (not part of the file).
     #[serde(skip)]
     pub path: PathBuf,
@@ -511,6 +513,114 @@ impl Default for AcmeSection {
     }
 }
 
+/// Where the push app server (the `pushServer` setting) sends its wake-ups: an HTTPS gateway that
+/// holds the app's APNs or FCM key (docs/config.md#push-app-server).
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushGatewaySection {
+    /// `https://…`; the app server takes no registrations without it.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Names this server to the gateway, which may trust several servers with a secret each.
+    #[serde(default)]
+    pub key_id: Option<String>,
+    /// The HMAC-SHA256 key shared with the gateway, at least 32 characters.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// Devices neither registered nor pushed to for this many days are forgotten.
+    #[serde(default = "default_push_keep_days")]
+    pub keep_days: u32,
+    /// Devices one account may register; the least recently used goes first.
+    #[serde(default = "default_push_devices")]
+    pub max_devices: u32,
+    /// Wake-ups one device gets per minute at most (in bursts of as many).
+    #[serde(default = "default_push_per_minute")]
+    pub pushes_per_minute: u32,
+}
+
+impl PushGatewaySection {
+    /// The URL, key id and secret, when all three are set.
+    pub fn target(&self) -> Option<(&str, &str, &str)> {
+        Some((self.url.as_deref()?, self.key_id.as_deref()?, self.secret.as_deref()?))
+    }
+
+    fn normalize(&mut self) -> Result<(), ConfigError> {
+        let bad = |m: &str| Err(ConfigError::Invalid(format!("push_gateway.{m}")));
+        for v in [&mut self.url, &mut self.key_id, &mut self.secret] {
+            *v = v.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        let given = [self.url.is_some(), self.key_id.is_some(), self.secret.is_some()];
+        if given.contains(&true) && given.contains(&false) {
+            return bad("url, key_id and secret go together: set all three or none.");
+        }
+        if let Some(u) = &self.url {
+            let host = u.strip_prefix("https://").or_else(|| local_test_url(u).then(|| u.trim_start_matches("http://")));
+            let Some(host) = host else { return bad("url must be an https:// address.") };
+            let authority = host.split(['/', '?', '#']).next().unwrap_or_default();
+            if authority.is_empty() || authority.contains('@') || u.len() > 2048 || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return bad("url must be an https:// address with a host and no user name.");
+            }
+        }
+        if let Some(k) = &self.key_id {
+            if k.len() > 64 || !k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+                return bad("key_id may only hold letters, digits, dots, dashes and underscores (64 at most).");
+            }
+        }
+        if let Some(sec) = &self.secret {
+            if sec.len() < 32 || sec.len() > 512 {
+                return bad("secret must be 32 to 512 characters long.");
+            }
+        }
+        if !(1..=3650).contains(&self.keep_days) {
+            return bad("keep_days must be between 1 and 3650.");
+        }
+        if !(1..=100).contains(&self.max_devices) {
+            return bad("max_devices must be between 1 and 100.");
+        }
+        if !(1..=600).contains(&self.pushes_per_minute) {
+            return bad("pushes_per_minute must be between 1 and 600.");
+        }
+        Ok(())
+    }
+}
+
+/// Keeps the secret out of logs and `{:?}` dumps of the config.
+impl std::fmt::Debug for PushGatewaySection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushGatewaySection")
+            .field("url", &self.url)
+            .field("key_id", &self.key_id)
+            .field("secret", &self.secret.as_ref().map(|_| "…"))
+            .field("keep_days", &self.keep_days)
+            .field("max_devices", &self.max_devices)
+            .field("pushes_per_minute", &self.pushes_per_minute)
+            .finish()
+    }
+}
+
+impl Default for PushGatewaySection {
+    fn default() -> Self {
+        PushGatewaySection {
+            url: None,
+            key_id: None,
+            secret: None,
+            keep_days: default_push_keep_days(),
+            max_devices: default_push_devices(),
+            pushes_per_minute: default_push_per_minute(),
+        }
+    }
+}
+
+fn default_push_keep_days() -> u32 {
+    30
+}
+fn default_push_devices() -> u32 {
+    10
+}
+fn default_push_per_minute() -> u32 {
+    20
+}
+
 pub const LETSENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub const LETSENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 
@@ -762,6 +872,7 @@ impl Config {
         if !(1..=60).contains(&self.acme.renew_days) {
             return Err(ConfigError::Invalid("acme.renew_days must be between 1 and 60.".into()));
         }
+        self.push_gateway.normalize()?;
         if let Some(h) = &self.turn.udp_bind {
             let name = !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
             if !name && h.parse::<std::net::IpAddr>().is_err() {
@@ -781,6 +892,7 @@ impl Config {
     /// host's public address, only its bridge network's), and `QUARK_TURN_PORT`,
     /// `QUARK_TURN_RELAY_MIN` and `QUARK_TURN_RELAY_MAX` move the relay, which must use the same
     /// port numbers inside and outside a container because it tells clients where to send.
+    /// `QUARK_PUSH_GATEWAY_SECRET` sets `push_gateway.secret`, so it can live in a secret store.
     pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
         let env = |k: &str| env(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         if let Some(dir) = env("QUARK_DATA_DIR") {
@@ -818,6 +930,9 @@ impl Config {
         }
         if let Some(email) = env("QUARK_ACME_EMAIL") {
             self.acme.email = Some(email);
+        }
+        if let Some(secret) = env("QUARK_PUSH_GATEWAY_SECRET") {
+            self.push_gateway.secret = Some(secret);
         }
         if let Some(ip) = env("QUARK_TURN_EXTERNAL_IP") {
             let ip = ip.parse().map_err(|_| ConfigError::Invalid(format!("QUARK_TURN_EXTERNAL_IP: \"{ip}\" isn't an IP address.")))?;
@@ -907,6 +1022,33 @@ mod tests {
             Config::parse("[[host]]\ndomain = \"Chat.Example.COM\"\nadmins = [\"Admin@Chat.Example.com/x\"]\n", Path::new("x")).unwrap();
         assert_eq!(c.hosts[0].domain, "chat.example.com");
         assert_eq!(c.hosts[0].admins[0], "admin@chat.example.com");
+    }
+
+    #[test]
+    fn the_push_gateway_needs_https_and_a_long_secret_and_never_shows_it() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let ok = format!("[push_gateway]\nurl = \"https://push.example/api/xmpp\"\nkey_id = \"chat.example\"\nsecret = \"{secret}\"\n");
+        let c = Config::parse(&ok, Path::new("x")).unwrap();
+        assert_eq!(c.push_gateway.target(), Some(("https://push.example/api/xmpp", "chat.example", secret)));
+        assert!(!format!("{c:?}").contains(secret));
+        assert!(Config::parse("", Path::new("x")).unwrap().push_gateway.target().is_none());
+        for bad in [
+            ok.replace("https://", "http://"),
+            ok.replace("https://push.example", "https://me@push.example"),
+            ok.replace(secret, "short"),
+            ok.replace("chat.example", "chat example"),
+            "[push_gateway]\nurl = \"https://push.example\"\n".to_string(),
+            format!("{ok}max_devices = 0\n"),
+        ] {
+            assert!(Config::parse(&bad, Path::new("x")).is_err(), "{bad}");
+        }
+        let local = ok.replace("https://push.example", "http://127.0.0.1:9");
+        assert!(Config::parse(&local, Path::new("x")).is_ok(), "tests use a gateway on this machine");
+        let mut c = Config::parse("", Path::new("x")).unwrap();
+        c.push_gateway.url = Some("https://push.example".into());
+        c.push_gateway.key_id = Some("k".into());
+        c.apply_env(|k| (k == "QUARK_PUSH_GATEWAY_SECRET").then(|| secret.to_string())).unwrap();
+        assert_eq!(c.push_gateway.secret.as_deref(), Some(secret));
     }
 
     #[test]
