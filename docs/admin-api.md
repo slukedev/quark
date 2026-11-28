@@ -239,13 +239,29 @@ Accounts move between servers in the Portable Import/Export Format, which Prosod
   signing in as a client.
 
 ### Updates
+`Build` is `{ version: string, commit: string | null /* 40 hex */, time: number | null /* the commit's */,
+channel: "stable" | "edge" | "dev" }`.
+
 - `update.check` `{}` → `{ current: string, latest: string | null, notes: string | null, url: string | null,
-  published: number | null, mode: "binary" | "container", canInstall: boolean, auto: "off" | "notify" | "install",
-  checkedAt: number }`. Asks GitHub unless it did in the last five minutes. `latest` is the newest release
-  above `current` on `[update] channel`, or null.
-- `update.install` `{}` → `{ started: true }`. Binary installs only (`invalid` in a container, when
-  nothing is newer, or when the binary's folder isn't writable). Downloads, checks and swaps in the
-  release in the background, then restarts (see [dashboard.md](dashboard.md#updates)).
+  published: number | null, mode: "binary" | "volume" | "container", canInstall: boolean,
+  auto: "off" | "notify" | "install", checkedAt: number, build: Build, channel: "stable" | "edge",
+  latestBuild: Build | null, commits: { sha, title, url }[] | null, totalCommits: number | null,
+  compareUrl: string | null, repoUrl: string | null, installBlocked: string | null }`. Asks GitHub
+  unless it did in the last five minutes. `latest` is the version of the newest build on
+  `[update] channel` that is newer than this one, or null; on edge it can equal `current`, with
+  `latestBuild.commit` telling them apart. `commits` lists up to 20, newest first, between this
+  build and the edge build. `installBlocked` says in one sentence why this install can't update
+  itself (a container updated with its image, a read-only volume, a folder Quark can't write,
+  a build with nothing for this CPU), or is null.
+- `update.install` `{}` → `{ started: true }`. Checks again, then downloads, checks and swaps in
+  the build in the background and restarts (see [dashboard.md](dashboard.md#updates)). `invalid`
+  when `installBlocked` is set, when nothing is newer, while shutting down, or while another
+  install runs.
+- `update.status` `{}` → `{ phase: "idle" | "checking" | "downloading" | "verifying" | "installing" |
+  "restarting" | "failed", received: number, total: number | null, target: Build | null,
+  error: string | null, startedAt: number, build: Build }`. How an install is going, without
+  asking GitHub. After the restart a new process answers: a new `startedAt`, and `build` says
+  whether it is the target or the build before (a rollback).
 
 ### Your own account (dashboard only)
 Always about the signed-in account; arguments can't name another one.

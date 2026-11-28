@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Updates
+
+- The edge track (`[update] channel = "edge"`) now means every commit on main: CI builds each one
+  and publishes it to a rolling `edge` pre-release on GitHub, with a manifest naming the commit.
+  It used to mean tagged pre-releases, which neither track installs now; configs that say
+  `edge` keep working and follow main. Edge is the recommended track for now.
+- Binaries know their commit, its time and their track (`quark build-info`), and compare edge
+  builds by commit, never going back to an older build, whatever the clocks say.
+- The official image updates itself: updates go onto the data volume (`QUARK_INSTALL=volume`,
+  the image's new default) when it is a writable volume, and the entrypoint runs one only while
+  the container uses the image it was installed over, the update isn't older and it passes its
+  check; any other image deployed wins. `QUARK_INSTALL=container` keeps the old report-only
+  behaviour, and is what any other container image counts as.
+- Installs keep only the current and the previous build, check for free space, clear leftovers of
+  cut downloads, fsync before the rename, run one at a time, don't start or finish during a
+  shutdown, follow redirects only to GitHub's download hosts, send ETags and wait as long as
+  GitHub's rate limit says. A stop signal no longer re-executes a freshly installed binary.
+- New admin command `update.status`; `update.check` adds the running and newer builds, commits
+  between them on edge, the track and why an install can't update itself (docs/admin-api.md).
+  Existing fields are unchanged; `mode` can be `"volume"`.
+- The dashboard's Update page (Settings > Updates): the track, automatic updates, the newer
+  build's commits or release notes, and Update now with download progress, the restart and
+  the result, without a page reload.
+- Images and release binaries are stamped with their commit; release archives are built by one
+  shared workflow.
+
 ### Passwords and sign-in
 
 - New passwords have no minimum length unless the new `minPassword` setting asks for one (off by

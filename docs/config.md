@@ -26,7 +26,8 @@ seeds them for a domain Quark hasn't seen before.
 | `QUARK_TURN_UDP_BIND` | Overrides `turn.udp_bind`. |
 | `QUARK_TURN_PORT`, `QUARK_TURN_RELAY_MIN`, `QUARK_TURN_RELAY_MAX` | Move the call relay (`turn.listen` port and relay range). In a container, publish them with the same numbers outside and inside. |
 | `QUARK_LOG` | Overrides `server.log` (a `tracing` filter, e.g. `quark=debug`). |
-| `QUARK_INSTALL` | `container` or `binary`: how Quark was installed, which decides whether it may update itself. The image sets `container`. |
+| `QUARK_INSTALL` | How Quark was installed, which decides where updates go ([dashboard.md](dashboard.md#updates)): `binary` replaces itself, `volume` (what the image sets) installs onto the data volume, `container` only reports. Without it, a container counts as `container`. |
+| `QUARK_UPDATE_DIR` | With `volume`: where updates are kept (`/var/lib/quark/bin`). |
 | `QUARK_WEB_DIST` | At build time: the dashboard UI to embed, instead of `web/dist`. |
 | `QUARK_PUSH_GATEWAY_SECRET` | Overrides `push_gateway.secret`, so it can come from a secret store. |
 | `QUARK_TURN_EXTERNAL_IP` | Overrides `turn.external_ip`: the public IP the call relay advertises. Needed in Docker and behind NAT. |
@@ -84,9 +85,9 @@ strip_photo_metadata = false              # strip EXIF/GPS from JPEG uploads (br
 enabled = true
 session_hours = 12            # idle lifetime of a sign-in; at most 168 (a week, also the absolute cap)
 
-[update]
-auto = "notify"               # off | notify | install (binary installs only)
-channel = "stable"            # stable | edge (pre-releases too)
+[update]                      # docs/dashboard.md#updates
+auto = "notify"               # off | notify | install
+channel = "stable"            # stable (tagged releases) | edge (every commit on main)
 
 [acme]                        # certificates from Let's Encrypt (see below)
 enabled = false

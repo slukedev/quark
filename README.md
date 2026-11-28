@@ -37,6 +37,13 @@ cargo build --release
 ./target/release/quark --config quark.toml
 ```
 
+Or skip the build: `ghcr.io/slukedev/quark:edge` is the newest commit on main, `:0.3` the latest
+release.
+
+Quark updates itself, in the image too (it keeps updates on the `quark-data` volume): in the
+dashboard, **Settings > Updates**, pick a track (Edge, every commit on main, is recommended for
+now) and turn on automatic updates. Pulling a newer image still wins.
+
 On first start without a config, Quark writes a starter one from `QUARK_DOMAIN`/`QUARK_ADMINS`.
 Put a real certificate in `/etc/quark/certs/<domain>.crt` + `.key` (Gluon copies Caddy's for
 you), or let Quark get one from Let's Encrypt with `[acme]` ([docs/config.md](docs/config.md));
@@ -56,7 +63,7 @@ fly launch --from https://github.com/slukedev/quark --into quark --copy-config -
 ```
 
 Then follow [docs/fly.md](docs/fly.md): a dedicated IPv4 for calls, the domain, DNS records and
-the first admin account.
+the first admin account. It updates itself from the dashboard (Edge recommended for now).
 
 ## With Gluon
 
@@ -173,7 +180,8 @@ Quark does.
   (`quark mcp`) so AI assistants can manage the server with the same tools.
 - A web dashboard at `/dashboard`: sign in with your chat account; admins manage everything,
   members their own devices and password ([docs/dashboard.md](docs/dashboard.md)).
-- Update checks, and self-updates for binary installs with checksum checks and rollback.
+- Self-updates from the dashboard for binaries and the Docker image, from tagged releases or every
+  commit on main, with checksum checks, a test run and rollback.
 - Built-in call relay, so calls work across networks without a separate coturn.
 - No passwords stored, only SCRAM keys; usernames can't be probed through SCRAM.
 - Write batching per connection, CSI batching on phones, backpressure on slow clients and fast
