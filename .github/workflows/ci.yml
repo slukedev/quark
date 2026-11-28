@@ -30,9 +30,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the dashboard UI
+        working-directory: web
+        run: npm ci --no-audit --no-fund && npm run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+        env:
+          QUARK_WEB_DIST: ${{ github.workspace }}/web/dist
 
   msrv:
     runs-on: ubuntu-latest

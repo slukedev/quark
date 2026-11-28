@@ -3,3 +3,5 @@ target
 data
 *.db*
 .claude
+web/node_modules
+web/dist
