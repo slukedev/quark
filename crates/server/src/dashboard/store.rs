@@ -3,7 +3,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -71,7 +71,7 @@ pub fn plausible(token: &str) -> bool {
 
 fn random(bytes: usize) -> String {
     let mut raw = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut raw);
+    rand::rng().fill_bytes(&mut raw);
     URL_SAFE_NO_PAD.encode(raw)
 }
 

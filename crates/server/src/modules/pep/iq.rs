@@ -10,11 +10,15 @@ use quark_core::stanza::{iq_result, IqType};
 use quark_core::{ns, Condition, Element, Jid, StanzaError};
 
 use super::config::{defaults_for, NodeConfig, MAX_ITEMS, PUBLISH_OPTIONS};
+use super::omemo;
 use super::store::{self, Affiliation, Item, Owner};
 use super::{db_err, Origin, State, MAX_ACCOUNT_BYTES, MAX_ITEM_BYTES, MAX_NAME, MAX_NODES, MAX_PER_NODE};
 use crate::modules::roster;
 use crate::modules::{ok, ok_empty, IqCtx, IqReply, IqResult};
 use crate::server::Server;
+
+/// The item id of a node that keeps one item (XEP-0060 singleton nodes).
+const SINGLETON_ID: &str = "current";
 
 /// Room left in an items reply for the stanza around the payloads.
 const REPLY_SLACK: u64 = 4096;
@@ -51,6 +55,10 @@ fn node_attr(op: &Element) -> Result<&str, StanzaError> {
 /// The data form inside `parent`, if any.
 fn form(parent: Option<&Element>) -> Option<&Element> {
     parent?.get_child("x", ns::DATA_FORMS)
+}
+
+fn too_many_nodes() -> StanzaError {
+    perr(Condition::NotAllowed, "max-nodes-exceeded").with_text("This account has too many nodes.")
 }
 
 fn not_found() -> StanzaError {
@@ -121,6 +129,8 @@ pub(super) struct Published {
     pub item: Item,
     /// Older items the node's limit pushed out.
     pub trimmed: Vec<String>,
+    /// A node deleted to make room for this one at the account's node limit.
+    pub evicted: Option<store::Deleted>,
 }
 
 /// The requester's standing towards an account's nodes.
@@ -258,6 +268,7 @@ impl State {
                     return Ok(Err(StanzaError::new(Condition::ResourceConstraint)
                         .with_text("This account is storing too much already; remove something first.")));
                 }
+                let mut evicted = None;
                 let cfg = match store::node(t, &o, &node)? {
                     Some(cfg) => {
                         if let Opts::Form(f) = &opts {
@@ -268,11 +279,6 @@ impl State {
                         cfg
                     }
                     None => {
-                        if store::node_count(t, &o)? >= MAX_NODES {
-                            return Ok(
-                                Err(perr(Condition::NotAllowed, "max-nodes-exceeded").with_text("This account has too many nodes.")),
-                            );
-                        }
                         let cfg = match opts {
                             Opts::Create(c) => c,
                             Opts::None => defaults_for(&node),
@@ -284,21 +290,36 @@ impl State {
                                 c
                             }
                         };
+                        if store::node_count(t, &o)? >= MAX_NODES {
+                            evicted = omemo::evict_legacy_bundle(t, &o)?;
+                            if evicted.is_none() {
+                                return Ok(Err(too_many_nodes()));
+                            }
+                        }
                         store::create(t, &o, &node, &cfg)?;
                         cfg
                     }
                 };
+                let mut made_room = Vec::new();
                 // A limit at the most this server keeps means "as many as possible": the client
-                // never asked to lose its oldest bookmark, so a full node refuses instead.
-                if cfg.persist && cfg.max_items >= MAX_ITEMS {
+                // never asked to lose its oldest bookmark, so a full node refuses instead. The
+                // OMEMO 2 bundles node lets go of bundles of devices no longer listed first.
+                let bundles = node == omemo::V2_BUNDLES;
+                if cfg.persist && (cfg.max_items >= MAX_ITEMS || bundles) {
                     let (count, replaces) = store::fill(t, &o, &node, &item.id)?;
-                    if !replaces && count >= MAX_ITEMS {
-                        return Ok(Err(StanzaError::new(Condition::ResourceConstraint)
-                            .with_text(format!("This node is full ({MAX_ITEMS} items); remove one first."))));
+                    if !replaces && count >= cfg.keep() {
+                        if bundles {
+                            made_room.extend(omemo::evict_v2_bundle(t, &o)?);
+                        }
+                        if made_room.is_empty() && cfg.max_items >= MAX_ITEMS {
+                            return Ok(Err(StanzaError::new(Condition::ResourceConstraint)
+                                .with_text(format!("This node is full ({MAX_ITEMS} items); remove one first."))));
+                        }
                     }
                 }
-                let trimmed = store::put_item(t, &o, &node, &item, cfg.keep())?;
-                Ok(Ok(Published { node, cfg, item, trimmed }))
+                let mut trimmed = store::put_item(t, &o, &node, &item, cfg.keep())?;
+                trimmed.extend(made_room);
+                Ok(Ok(Published { node, cfg, item, trimmed, evicted }))
             })
             .await
             .map_err(db_err)?
@@ -306,6 +327,9 @@ impl State {
 
     /// Notifications and conversions after a publish.
     pub(super) async fn after_publish(self: &Arc<Self>, srv: &Arc<Server>, o: &Owner, p: &Published, origin: Origin) {
+        if let Some(d) = &p.evicted {
+            self.node_deleted(srv, o, d.clone()).await;
+        }
         if p.cfg.deliver_notifications {
             let ev = super::deliver::item_event(&p.node, &p.cfg, &p.item);
             self.notify(srv, o, &p.node, &p.cfg, ev).await;
@@ -442,7 +466,13 @@ impl State {
                 let (items, total) = if ids.is_empty() {
                     store::items_within(c, &oo, &n, max, budget)?
                 } else {
-                    let items = store::items_by_id(c, &oo, &n, &ids, budget)?;
+                    let mut items = store::items_by_id(c, &oo, &n, &ids, budget)?;
+                    // A node with one item calls it "current" (XEP-0060 singleton nodes). Clients
+                    // ask for that id (OMEMO 2 device lists) also when another client published
+                    // the item under an id of its own.
+                    if items.is_empty() && cfg.keep() == 1 && ids.iter().any(|i| i == SINGLETON_ID) {
+                        items.extend(store::last_item(c, &oo, &n)?);
+                    }
                     let n = items.len() as u32;
                     (items, n)
                 };
@@ -495,19 +525,27 @@ impl State {
             }
         }
         let (oo, n) = (o.clone(), node.clone());
-        srv.db
+        let evicted = srv
+            .db
             .write(move |t| {
                 if store::node(t, &oo, &n)?.is_some() {
                     return Ok(Err(StanzaError::new(Condition::Conflict).with_text("That node already exists.")));
                 }
+                let mut evicted = None;
                 if store::node_count(t, &oo)? >= MAX_NODES {
-                    return Ok(Err(perr(Condition::NotAllowed, "max-nodes-exceeded").with_text("This account has too many nodes.")));
+                    evicted = omemo::evict_legacy_bundle(t, &oo)?;
+                    if evicted.is_none() {
+                        return Ok(Err(too_many_nodes()));
+                    }
                 }
                 store::create(t, &oo, &n, &cfg)?;
-                Ok(Ok(()))
+                Ok(Ok(evicted))
             })
             .await
             .map_err(db_err)??;
+        if let Some(d) = evicted {
+            self.node_deleted(srv, o, d).await;
+        }
         if instant {
             return ok(Element::new("pubsub", ns::PUBSUB).child(Element::new("create", ns::PUBSUB).attr_set("node", node)));
         }
@@ -673,16 +711,12 @@ impl State {
 
     async fn delete_node(self: &Arc<Self>, cx: &IqCtx<'_>, o: &Owner, op: &Element) -> IqResult {
         let node = node_attr(op)?.to_string();
-        let cfg = self.load_config(cx.srv, o, &node).await?;
-        // Who to tell is worked out before the subscriptions go with the node.
-        let to = if cfg.notify_delete && cfg.deliver_notifications { self.recipients(cx.srv, o, &node, &cfg).await } else { Vec::new() };
         let (oo, n) = (o.clone(), node.clone());
-        if !cx.srv.db.write(move |t| store::delete(t, &oo, &n)).await.map_err(db_err)? {
+        let Some(deleted) = cx.srv.db.write(move |t| store::delete_noting(t, &oo, &n)).await.map_err(db_err)? else {
             return Err(not_found());
-        }
+        };
         crate::router::reply(cx.srv, cx.session, iq_result(cx.iq)).await;
-        let ev = Element::new("event", ns::PUBSUB_EVENT).child(Element::new("delete", ns::PUBSUB_EVENT).attr_set("node", node.clone()));
-        self.send_event(cx.srv, o, &cfg, &ev, to).await;
+        self.node_deleted(cx.srv, o, deleted).await;
         self.node_changed(cx.srv, o, &node).await;
         Ok(IqReply::Handled)
     }

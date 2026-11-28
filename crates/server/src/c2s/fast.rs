@@ -2,7 +2,7 @@
 //! and no password hashing. Tokens are per device, expire, and rotate.
 
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 
 use crate::db::{params, Db, Migration};
 
@@ -47,7 +47,7 @@ impl FastTokens {
     /// Returns (token, expiry).
     pub async fn issue(&self, host: &str, user: &str, agent: &str, mechanism: &str) -> Result<(String, i64), crate::db::DbError> {
         let mut raw = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut raw);
+        rand::rng().fill_bytes(&mut raw);
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
         let now = quark_core::time::now_ms();
         let expires = now + LIFETIME_MS;

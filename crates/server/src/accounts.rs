@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use parking_lot::Mutex;
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
@@ -94,7 +94,7 @@ impl ScramHash {
     pub fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
         macro_rules! mac {
             ($h:ty) => {{
-                let mut m = <Hmac<$h> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length");
+                let mut m = <Hmac<$h> as KeyInit>::new_from_slice(key).expect("HMAC takes keys of any length");
                 m.update(data);
                 m.finalize().into_bytes().to_vec()
             }};
@@ -198,7 +198,7 @@ pub fn keys_for(password: &str) -> StoredKeys {
 
 fn derive(password: &str) -> Derived {
     let mut salt = vec![0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut salt);
     let pw = saslprep(password);
     let keys = HASHES.map(|h| h.keys(&h.salted_password(pw.as_bytes(), &salt, ITERATIONS)));
     Derived { salt, keys }

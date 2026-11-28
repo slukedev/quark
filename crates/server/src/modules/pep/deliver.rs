@@ -59,6 +59,25 @@ impl State {
     /// Everyone who should hear about a change to `node` right now (full JIDs, or the JIDs
     /// explicit subscribers gave).
     pub(super) async fn recipients(&self, srv: &Arc<Server>, o: &Owner, node: &str, cfg: &NodeConfig) -> Vec<Jid> {
+        let (oo, n) = (o.clone(), node.to_string());
+        let (affs, subs) =
+            srv.db.read(move |c| Ok((store::affiliations(c, &oo, &n)?, store::subscribers(c, &oo, &n)?))).await.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "pep: subscribers for notifications");
+                (Vec::new(), Vec::new())
+            });
+        self.recipients_among(srv, o, node, cfg, affs, subs).await
+    }
+
+    /// [`Self::recipients`] with the node's affiliations and explicit subscribers given.
+    async fn recipients_among(
+        &self,
+        srv: &Arc<Server>,
+        o: &Owner,
+        node: &str,
+        cfg: &NodeConfig,
+        affs: Vec<(String, Affiliation)>,
+        subs: Vec<String>,
+    ) -> Vec<Jid> {
         let owner = o.jid();
         let mut out: Vec<Jid> = Vec::new();
         for s in srv.sessions.available_of(&owner) {
@@ -73,12 +92,6 @@ impl State {
                 Vec::new()
             }
         };
-        let (oo, n) = (o.clone(), node.to_string());
-        let (affs, subs) =
-            srv.db.read(move |c| Ok((store::affiliations(c, &oo, &n)?, store::subscribers(c, &oo, &n)?))).await.unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "pep: subscribers for notifications");
-                (Vec::new(), Vec::new())
-            });
         let affs: HashMap<String, Affiliation> = affs.into_iter().collect();
         let contacts: HashMap<&Jid, &roster::Item> =
             roster.iter().filter(|i| i.subscription.sends_to_contact()).map(|i| (&i.contact, i)).collect();
@@ -121,6 +134,16 @@ impl State {
     pub(super) async fn notify(&self, srv: &Arc<Server>, o: &Owner, node: &str, cfg: &NodeConfig, event: Element) {
         let to = self.recipients(srv, o, node, cfg).await;
         self.send_event(srv, o, cfg, &event, to).await;
+    }
+
+    /// The delete notification for a node already gone (XEP-0060 §8.4).
+    pub(super) async fn node_deleted(&self, srv: &Arc<Server>, o: &Owner, d: store::Deleted) {
+        if !d.cfg.notify_delete || !d.cfg.deliver_notifications {
+            return;
+        }
+        let to = self.recipients_among(srv, o, &d.node, &d.cfg, d.affs, d.subs).await;
+        let ev = Element::new("event", ns::PUBSUB_EVENT).child(Element::new("delete", ns::PUBSUB_EVENT).attr_set("node", d.node));
+        self.send_event(srv, o, &d.cfg, &ev, to).await;
     }
 
     pub(super) async fn send_event(&self, srv: &Arc<Server>, o: &Owner, cfg: &NodeConfig, event: &Element, to: Vec<Jid>) {
