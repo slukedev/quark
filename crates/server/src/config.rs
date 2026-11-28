@@ -544,6 +544,12 @@ impl PushGatewaySection {
         Some((self.url.as_deref()?, self.key_id.as_deref()?, self.secret.as_deref()?))
     }
 
+    /// Whether the gateway is reached over plain HTTP, which [`Self::normalize`] allows only to
+    /// a loopback address.
+    pub fn plain_http(&self) -> bool {
+        self.url.as_deref().is_some_and(|u| u.starts_with("http://"))
+    }
+
     fn normalize(&mut self) -> Result<(), ConfigError> {
         let bad = |m: &str| Err(ConfigError::Invalid(format!("push_gateway.{m}")));
         for v in [&mut self.url, &mut self.key_id, &mut self.secret] {
@@ -554,11 +560,19 @@ impl PushGatewaySection {
             return bad("url, key_id and secret go together: set all three or none.");
         }
         if let Some(u) = &self.url {
-            let host = u.strip_prefix("https://").or_else(|| local_test_url(u).then(|| u.trim_start_matches("http://")));
-            let Some(host) = host else { return bad("url must be an https:// address.") };
-            let authority = host.split(['/', '?', '#']).next().unwrap_or_default();
-            if authority.is_empty() || authority.contains('@') || u.len() > 2048 || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return bad("url must be an https:// address with a host and no user name.");
+            // The URL parser quietly repairs some mistakes (dropping line breaks, `https:///x` as
+            // `https://x/`), so the text is checked as written first.
+            let authority = u.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default());
+            let written = authority.is_some_and(|a| !a.is_empty())
+                && u.len() <= 2048
+                && !u.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\');
+            let parsed = written.then(|| reqwest::Url::parse(u).ok()).flatten();
+            let Some(p) = parsed else { return bad("url isn't a valid address.") };
+            if !(p.scheme() == "https" || (p.scheme() == "http" && is_loopback(&p))) {
+                return bad("url must be an https:// address (plain http:// only to this machine).");
+            }
+            if p.host_str().is_none_or(str::is_empty) || !p.username().is_empty() || p.password().is_some() || p.fragment().is_some() {
+                return bad("url must name a host, with no user name, password or #fragment.");
             }
         }
         if let Some(k) = &self.key_id {
@@ -609,6 +623,11 @@ impl Default for PushGatewaySection {
             pushes_per_minute: default_push_per_minute(),
         }
     }
+}
+
+fn is_loopback(u: &reqwest::Url) -> bool {
+    let h = u.host_str().unwrap_or_default();
+    h == "localhost" || h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn default_push_keep_days() -> u32 {
@@ -1035,6 +1054,14 @@ mod tests {
         for bad in [
             ok.replace("https://", "http://"),
             ok.replace("https://push.example", "https://me@push.example"),
+            ok.replace("https://push.example", "https://me:pw@push.example"),
+            ok.replace("https://push.example", "http://127.0.0.1.push.example"),
+            ok.replace("https://push.example", "http://localhost.push.example"),
+            ok.replace("https://push.example", "http://10.0.0.5"),
+            ok.replace("https://push.example", "https://push.exa\\tmple"),
+            ok.replace("https://push.example/api/xmpp", "https://push.example/api#xmpp"),
+            ok.replace("https://push.example", "https://"),
+            ok.replace("https://push.example", "ftp://push.example"),
             ok.replace(secret, "short"),
             ok.replace("chat.example", "chat example"),
             "[push_gateway]\nurl = \"https://push.example\"\n".to_string(),
@@ -1042,8 +1069,11 @@ mod tests {
         ] {
             assert!(Config::parse(&bad, Path::new("x")).is_err(), "{bad}");
         }
-        let local = ok.replace("https://push.example", "http://127.0.0.1:9");
-        assert!(Config::parse(&local, Path::new("x")).is_ok(), "tests use a gateway on this machine");
+        for local in ["http://127.0.0.1:9", "http://[::1]:9", "http://localhost:9"] {
+            let c = Config::parse(&ok.replace("https://push.example", local), Path::new("x")).expect("a gateway on this machine");
+            assert!(c.push_gateway.plain_http());
+        }
+        assert!(!c.push_gateway.plain_http());
         let mut c = Config::parse("", Path::new("x")).unwrap();
         c.push_gateway.url = Some("https://push.example".into());
         c.push_gateway.key_id = Some("k".into());
