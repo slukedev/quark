@@ -6,7 +6,7 @@ import { refreshSnapshot, saveSettings, useCmd, useHost } from "../lib/data";
 import { count, pushDevices, relative } from "../lib/format";
 import { useNow } from "../lib/hooks";
 import { transport } from "../lib/session";
-import type { ConfigCheck, HistoryKeep, HostSnapshot, PushServer, Settings as S, Snapshot, UpdateAuto, UpdateChannel } from "../lib/types";
+import type { ConfigCheck, HistoryKeep, HostSnapshot, Lockout, MinPassword, PushServer, Settings as S, Snapshot, UpdateAuto, UpdateChannel } from "../lib/types";
 import { PageHeader, useUpdateInfo } from "../shell/Shell";
 import { Notice, Skeleton, StateLine } from "../ui/bits";
 import { Disclosure } from "../ui/Disclosure";
@@ -22,6 +22,7 @@ const HOST_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[
 
 const SECTIONS = [
   { id: "sign-up", label: "Sign-up" },
+  { id: "sign-in", label: "Sign-in" },
   { id: "history", label: "History" },
   { id: "groups", label: "Group chats" },
   { id: "files", label: "Photos and files" },
@@ -234,6 +235,41 @@ function PushServerRow({ host, push, apply }: { host: HostSnapshot; push: PushSe
   );
 }
 
+/** A whole number from `min` to `max`, as typed, or the sentence that says what's allowed. */
+function wholeIn(min: number, max: number, unit: string) {
+  return (x: string) => (/^\d+$/.test(x) && Number(x) >= min && Number(x) <= max ? null : `Between ${min} and ${max} ${unit}.`);
+}
+
+function SignInRows({ min, lockout, apply }: { min?: MinPassword; lockout?: Lockout; apply: Apply }) {
+  const setMin = (what: string, change: Partial<MinPassword>) => apply(what, (c) => (c.minPassword ? { ...c, minPassword: { ...c.minPassword, ...change } } : c));
+  const setLockout = (what: string, change: Partial<Lockout>) => apply(what, (c) => (c.lockout ? { ...c, lockout: { ...c.lockout, ...change } } : c));
+  return (
+    <>
+      {min && (
+        <Row toggle title="Minimum length" description="New passwords need at least this many characters." control={<Switch aria-label="Minimum password length" checked={min.on} onChange={(on) => void setMin("the minimum password length", { on })} />}>
+          {min.on && (
+            <div className={s.more}>
+              <CommitInput label="Characters" inputMode="numeric" value={String(min.length)} validate={wholeIn(1, 128, "characters")} onCommit={(x) => setMin("the minimum password length", { length: Number(x) })} />
+            </div>
+          )}
+        </Row>
+      )}
+      {lockout && (
+        <Row toggle title="Account lockout" description="Wrong passwords make that account wait to sign in to the dashboard." control={<Switch aria-label="Account lockout" checked={lockout.on} onChange={(on) => void setLockout("the account lockout", { on })} />}>
+          {lockout.on && (
+            <div className={s.more}>
+              <div className={`${s.pair} ${s.even}`}>
+                <CommitInput label="Tries allowed" inputMode="numeric" value={String(lockout.tries)} validate={wholeIn(1, 100, "tries")} onCommit={(x) => setLockout("the tries allowed", { tries: Number(x) })} />
+                <CommitInput label="Longest wait" inputMode="numeric" after="min" value={String(lockout.minutes)} validate={wholeIn(1, 1440, "minutes")} onCommit={(x) => setLockout("the longest wait", { minutes: Number(x) })} />
+              </div>
+            </div>
+          )}
+        </Row>
+      )}
+    </>
+  );
+}
+
 function ChatSettings({ host, snap }: { host: HostSnapshot; snap: Snapshot }) {
   const apply = useApply(host.host);
   const v = host.settings;
@@ -254,6 +290,12 @@ function ChatSettings({ host, snap }: { host: HostSnapshot; snap: Snapshot }) {
           />
         </Row>
       </Section>
+
+      {(v.minPassword || v.lockout) && (
+        <Section id="sign-in" title="Passwords and sign-in">
+          <SignInRows min={v.minPassword} lockout={v.lockout} apply={apply} />
+        </Section>
+      )}
 
       <Section id="history" title="Message history">
         <Row

@@ -5,6 +5,7 @@ import { ApiError, call } from "../lib/api";
 import { refreshSnapshot, useHost } from "../lib/data";
 import { count, plural, relative } from "../lib/format";
 import { useNow } from "../lib/hooks";
+import { passwordProblem } from "../lib/password";
 import { useSession, transport } from "../lib/session";
 import type { Account, HostSnapshot, Invite, Role } from "../lib/types";
 import { PageHeader } from "../shell/Shell";
@@ -45,7 +46,7 @@ async function act(run: () => Promise<unknown>, ok: string) {
   }
 }
 
-function AddAccountDialog({ host, open, onOpenChange }: { host: string; open: boolean; onOpenChange: (o: boolean) => void }) {
+function AddAccountDialog({ host, minPassword, open, onOpenChange }: { host: string; minPassword: number | null; open: boolean; onOpenChange: (o: boolean) => void }) {
   const [user, setUser] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<Role>("member");
@@ -58,7 +59,8 @@ function AddAccountDialog({ host, open, onOpenChange }: { host: string; open: bo
     const name = user.trim().toLowerCase();
     const next: typeof errors = {};
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) next.user = name ? "Use lowercase letters, digits, dots, dashes or underscores." : "Enter a name.";
-    if (password.length < 8) next.password = "Use at least 8 characters.";
+    const problem = passwordProblem(password, minPassword);
+    if (problem) next.password = problem;
     setErrors(next);
     if (next.user || next.password) return;
     setBusy(true);
@@ -104,7 +106,7 @@ function AddAccountDialog({ host, open, onOpenChange }: { host: string; open: bo
             </div>
           )}
         </Field>
-        {password && password.length >= 8 && <CopyButton text={password} label="Copy password" size="sm" />}
+        {password ? <CopyButton text={password} label="Copy password" size="sm" /> : null}
         <Field label="Role">{() => <Segmented aria-label="Role" value={role} onChange={setRole} options={[{ value: "member", label: "Member" }, { value: "admin", label: "Admin" }]} />}</Field>
         {errors.form && <Notice tone="fault">{errors.form}</Notice>}
         <button type="submit" hidden />
@@ -406,7 +408,7 @@ export default function People() {
         </NavLink>
       </nav>
       {tab === "accounts" ? <Accounts host={host} onAdd={() => setAdding(true)} /> : <Invites host={host} onNew={() => setInviting(true)} />}
-      <AddAccountDialog host={host.host} open={adding} onOpenChange={setAdding} />
+      <AddAccountDialog host={host.host} minPassword={host.settings.minPassword?.on ? host.settings.minPassword.length : null} open={adding} onOpenChange={setAdding} />
       <NewInviteDialog host={host.host} open={inviting} onOpenChange={setInviting} now={now} />
     </div>
   );

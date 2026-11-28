@@ -134,20 +134,36 @@ export function createMock(scenario: Scenario = "default"): Mock {
       if (w.hosts.length !== 1) throw new Refusal(400, "invalid", "Use your full address, like you@" + w.hosts[0]!.host + ".");
       jid = `${jid}@${w.hosts[0]!.host}`;
     }
-    const f = w.failures.get(jid);
+    // Failures per address always, and per account when that domain's lockout is on.
+    const byIp = `ip:${req.socket.remoteAddress ?? "?"}`;
+    const byAccount = `account:${jid}`;
+    const lockout = w.hosts.find((x) => x.host === jid.split("@")[1])?.settings.lockout;
     const now = Date.now();
-    if (f && f.until > now) throw new Refusal(429, "rate_limited", "Too many tries.", Math.ceil((f.until - now) / 1000));
+    const until = Math.max(w.failures.get(byIp)?.until ?? 0, lockout?.on ? (w.failures.get(byAccount)?.until ?? 0) : 0);
+    if (until > now) throw new Refusal(429, "rate_limited", "Too many tries.", Math.ceil((until - now) / 1000));
     const found = findAccount(jid);
     if (!found || w.passwords.get(jid) !== password || !found.a.enabled) {
-      const count = (f?.count ?? 0) + 1;
-      w.failures.set(jid, { count, until: count >= 5 ? now + 30_000 * 2 ** (count - 5) : 0 });
+      const ip = (w.failures.get(byIp)?.count ?? 0) + 1;
+      w.failures.set(byIp, { count: ip, until: ip >= 5 ? now + 30_000 * 2 ** (ip - 5) : 0 });
+      if (lockout?.on) {
+        const n = (w.failures.get(byAccount)?.count ?? 0) + 1;
+        const over = n - lockout.tries;
+        w.failures.set(byAccount, { count: n, until: over > 0 ? now + Math.min(2_000 * 2 ** (over - 1), lockout.minutes * 60_000) : 0 });
+      }
       throw new Refusal(401, "unauthorized", "That name and password don't match.");
     }
-    w.failures.delete(jid);
+    w.failures.delete(byAccount);
     const token = randomBytes(32).toString("base64url");
     const rec: DashSessionRec = { token, id: randomBytes(6).toString("hex"), jid, role: roleOf(found.h, found.a), created: now, lastSeen: now, expires: now + 12 * 3600_000, ua: req.headers["user-agent"] ?? null };
     w.sessions.set(token, rec);
     return rec;
+  }
+
+  /** As the server: never empty, and the domain's minimum length when that's on. */
+  function checkPassword(h: World["hosts"][number], password: string) {
+    if (!password) throw new Refusal(400, "invalid", "The password can't be empty.");
+    const min = h.settings.minPassword;
+    if (min?.on && [...password].length < min.length) throw new Refusal(400, "invalid", `Passwords here are at least ${min.length} characters.`);
   }
 
   function applySettings(h: World["hosts"][number], next: Settings): string[] {
@@ -161,7 +177,20 @@ export function createMock(scenario: Scenario = "default"): Mock {
     if (push.on && (!was.on || was.host !== push.host)) notes.push(`The push server uses ${push.host}. Make sure that name points at this server (DNS) so other servers reach it.`);
     else if (was.on && !push.on) notes.push("The push server is off: devices registered with it stop getting wake-ups.");
     if (push.on && !/^\[push_gateway\]/m.test(w.config)) notes.push("The push server needs a gateway before it takes registrations: set [push_gateway] in the config file.");
-    next = { ...next, pushServer: push };
+    // Quark's own settings, left out (as Gluon does), stay as they were.
+    const minPassword = { ...(h.settings.minPassword ?? { on: false, length: 8 }), ...next.minPassword };
+    const lockout = { ...(h.settings.lockout ?? { on: false, tries: 10, minutes: 5 }), ...next.lockout };
+    const whole = (n: number, lo: number, hi: number) => Number.isInteger(n) && n >= lo && n <= hi;
+    if (!whole(minPassword.length, 1, 128)) throw new Refusal(400, "invalid", "The minimum password length must be between 1 and 128 characters.");
+    if (!whole(lockout.tries, 1, 100)) throw new Refusal(400, "invalid", "The lockout starts after between 1 and 100 wrong passwords.");
+    if (!whole(lockout.minutes, 1, 1440)) throw new Refusal(400, "invalid", "The longest lockout wait must be between 1 minute and a day.");
+    const wasMin = h.settings.minPassword?.on ? h.settings.minPassword.length : null;
+    const nowMin = minPassword.on ? minPassword.length : null;
+    if (wasMin !== nowMin) notes.push(nowMin ? `New passwords need at least ${nowMin} characters. Passwords already set keep working.` : "New passwords have no minimum length.");
+    const wasLock = h.settings.lockout;
+    if (JSON.stringify(wasLock) !== JSON.stringify(lockout) && (wasLock?.on || lockout.on))
+      notes.push(lockout.on ? `After ${lockout.tries} wrong passwords for one account, dashboard sign-ins to it wait, up to ${lockout.minutes} minutes.` : "Wrong passwords no longer make one account wait; the limits per address still apply.");
+    next = { ...next, pushServer: push, minPassword, lockout };
     h.settings = next;
     h.groupsHost = next.groups.on ? next.groups.host : null;
     h.filesHost = next.files.on ? next.files.host : null;
@@ -196,7 +225,7 @@ export function createMock(scenario: Scenario = "default"): Mock {
         if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(user)) throw new Refusal(400, "invalid", "Use lowercase letters, digits, dots, dashes or underscores.");
         if (h.accounts.some((a) => a.user === user)) throw new Refusal(409, "exists", `There's already an account called ${user}@${h.host}.`);
         const password = str(args.password, "Password");
-        if (password.length < 8) throw new Refusal(400, "invalid", "Use a password of at least 8 characters.");
+        checkPassword(h, password);
         h.accounts.push({ user, role: args.role === "admin" ? "admin" : "member", enabled: true, created: now, passwordChanged: null, lastActive: null, devices: [] });
         w.passwords.set(`${user}@${h.host}`, password);
         return true;
@@ -314,12 +343,12 @@ export function createMock(scenario: Scenario = "default"): Mock {
       }
       case "me.get": {
         if (!me) throw new Refusal(404, "not_found", "Your account is gone.");
-        return { jid: s.jid, role: s.role, created: me.a.created, passwordChanged: me.a.passwordChanged, lastActive: me.a.lastActive, devices: me.a.devices.map((d) => ({ resource: d.resource, client: d.client, ip: d.ip, since: d.since, current: false })), storageMb: 214.5, canInvite: s.role === "admin" || (me.h.settings.signUp !== "closed" && w.membersInvite) };
+        return { jid: s.jid, role: s.role, created: me.a.created, passwordChanged: me.a.passwordChanged, lastActive: me.a.lastActive, devices: me.a.devices.map((d) => ({ resource: d.resource, client: d.client, ip: d.ip, since: d.since, current: false })), storageMb: 214.5, canInvite: s.role === "admin" || (me.h.settings.signUp !== "closed" && w.membersInvite), minPassword: me.h.settings.minPassword?.on ? me.h.settings.minPassword.length : null };
       }
       case "me.password": {
         if (w.passwords.get(s.jid) !== args.current) throw new Refusal(400, "invalid", "Your current password isn't right.");
         const next = str(args.next, "New password");
-        if (next.length < 8) throw new Refusal(400, "invalid", "Use a password of at least 8 characters.");
+        if (me) checkPassword(me.h, next);
         w.passwords.set(s.jid, next);
         for (const [t, x] of w.sessions) if (x.jid === s.jid && x.token !== s.token) w.sessions.delete(t);
         return {};

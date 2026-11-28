@@ -216,6 +216,11 @@
   gap: 12px;
 }
 
+/* Two numbers side by side, as wide as each other. */
+.pair.even {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .buttons {
   display: flex;
   flex-wrap: wrap;

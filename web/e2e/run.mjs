@@ -184,6 +184,76 @@ await test("push devices read the same in settings and on the overview, for each
   await section.getByText("Other servers are off, so only devices here can register.").waitFor();
 });
 
+await test("passwords have no minimum length until one is set, and the dashboard checks it", async (page) => {
+  await signIn(page, "luke", "correct horse");
+  await page.goto(`${APP}/people`);
+  const addAccount = async (name, password) => {
+    await page.getByRole("button", { name: "Add account" }).first().click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Name").fill(name);
+    await dialog.getByLabel("Password", { exact: true }).fill(password);
+    assert.equal(await dialog.getByRole("button", { name: "Copy password" }).count(), 1, "a password can be copied whatever its length");
+    await dialog.getByRole("button", { name: "Add account" }).click();
+    return dialog;
+  };
+  await addAccount("kit", "k");
+  await page.getByText("Added kit@chat.example.com").waitFor();
+
+  await page.goto(`${APP}/settings#sign-in`);
+  const section = page.locator("#sign-in");
+  const min = section.getByRole("switch", { name: "Minimum password length" });
+  assert.equal(await min.getAttribute("aria-checked"), "false", "off by default");
+  assert.equal(await section.getByLabel("Characters").count(), 0, "no options while it is off");
+  await min.click();
+  assert.equal(await section.getByLabel("Characters").inputValue(), "8", "8 when turned on");
+  await page.getByText("New passwords need at least 8 characters. Passwords already set keep working.").first().waitFor();
+  await section.getByLabel("Characters").fill("200");
+  await section.getByLabel("Characters").press("Enter");
+  await section.getByText("Between 1 and 128 characters.").waitFor();
+  await section.getByLabel("Characters").fill("10");
+  await section.getByLabel("Characters").press("Enter");
+  await section.getByText("Saved", { exact: true }).waitFor();
+
+  await page.goto(`${APP}/people`);
+  const dialog = await addAccount("max", "too short");
+  await dialog.getByText("Use at least 10 characters.").waitFor();
+  await dialog.getByLabel("Password", { exact: true }).fill("long enough");
+  await dialog.getByRole("button", { name: "Add account" }).click();
+  await page.getByText("Added max@chat.example.com").waitFor();
+});
+
+await test("the account lockout is off until turned on, then makes one account wait", async (page) => {
+  /** Signs in outside the browser, so the admin's own session stays. */
+  const attempt = (jid, password) =>
+    fetch(`${EMBED}/dashboard/api/session`, { method: "POST", headers: { "content-type": "application/json", "x-quark-dashboard": "1" }, body: JSON.stringify({ jid, password }) }).then((r) => r.status);
+  await signIn(page, "luke", "correct horse");
+  await page.goto(`${APP}/settings#sign-in`);
+  const section = page.locator("#sign-in");
+  const lockout = section.getByRole("switch", { name: "Account lockout" });
+  assert.equal(await lockout.getAttribute("aria-checked"), "false", "off by default");
+  assert.equal(await section.getByLabel("Tries allowed").count(), 0, "no options while it is off");
+  for (let i = 0; i < 2; i++) assert.equal(await attempt("sam", "wrong"), 401);
+  assert.equal(await attempt("sam", "sam password"), 200, "no wait for the account while it is off");
+
+  await lockout.click();
+  assert.equal(await section.getByLabel("Tries allowed").inputValue(), "10");
+  assert.equal(await section.getByLabel("Longest wait").inputValue(), "5");
+  await section.getByLabel("Tries allowed").fill("0");
+  await section.getByLabel("Tries allowed").press("Enter");
+  await section.getByText("Between 1 and 100 tries.").waitFor();
+  const saved = page.waitForResponse((r) => r.url().endsWith("/api/call") && r.request().postData()?.includes('"tries":1'));
+  await section.getByLabel("Tries allowed").fill("1");
+  await section.getByLabel("Tries allowed").press("Enter");
+  await saved;
+  for (let i = 0; i < 2; i++) assert.equal(await attempt("sam", "wrong"), 401);
+  assert.equal(await attempt("sam", "sam password"), 429, "sam waits, even with the right password");
+  assert.equal(await attempt("luke", "correct horse"), 200, "other accounts and the address don't");
+
+  await lockout.click();
+  await page.getByText("Wrong passwords no longer make one account wait; the limits per address still apply.").first().waitFor();
+  assert.equal(await attempt("sam", "sam password"), 200, "turning it off lifts the wait");
+});
+
 await test("a text setting checks itself before saving", async (page) => {
   await signIn(page, "luke", "correct horse");
   await page.goto(`${APP}/settings#files`);

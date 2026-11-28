@@ -154,6 +154,46 @@ describe("the push server", () => {
   });
 });
 
+describe("passwords and sign-in", () => {
+  it("sends the minimum length and the lockout whole, and rolls a refused change back to off", async () => {
+    cleanup();
+    await act(() => clearCache());
+    const server = makeServer({ ...base, minPassword: { on: false, length: 8 }, lockout: { on: false, tries: 10, minutes: 5 } });
+    vi.stubGlobal("fetch", server.fetch);
+    render(<Probe />);
+    await act(() => refreshSnapshot());
+    const settings = () => seen.current?.hosts[0]?.settings;
+    await waitFor(() => expect(settings()?.minPassword).toEqual({ on: false, length: 8 }));
+
+    let on!: Promise<unknown>;
+    act(() => {
+      on = saveSettings("a", (s) => ({ ...s, minPassword: { ...s.minPassword!, on: true } }));
+    });
+    await waitFor(() => expect(settings()?.minPassword).toEqual({ on: true, length: 8 }));
+    await act(async () => {
+      server.release();
+      await on;
+    });
+    expect(server.sets[0]).toMatchObject({ minPassword: { on: true, length: 8 }, lockout: { on: false, tries: 10, minutes: 5 } });
+
+    let lock!: Promise<unknown>;
+    act(() => {
+      lock = saveSettings("a", (s) => ({ ...s, lockout: { ...s.lockout!, on: true, tries: 3 } }));
+    });
+    await waitFor(() => expect(settings()?.lockout).toEqual({ on: true, tries: 3, minutes: 5 }));
+    server.failOnce();
+    await waitFor(() => expect(server.sets).toHaveLength(2));
+    await act(async () => {
+      server.release();
+      await lock.catch(() => {});
+    });
+    await expect(lock).rejects.toThrow("Nope.");
+    await waitFor(() => expect(settings()?.lockout).toEqual({ on: false, tries: 10, minutes: 5 }));
+    expect(settings()?.minPassword, "the earlier change stays").toEqual({ on: true, length: 8 });
+    cleanup();
+  });
+});
+
 describe("encryption keys", () => {
   const dev = (id: number): OmemoDevice => ({ id, label: null, versions: ["legacy"], fingerprint: "a".repeat(64), updated: "2026-11-01T00:00:00Z" });
 

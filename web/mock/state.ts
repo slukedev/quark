@@ -64,6 +64,8 @@ function settings(host: string, over: Partial<Settings> = {}): Settings {
     web: true,
     calls: { on: true, host: `turn.${host}` },
     pushServer: { on: false, host: `push.${host}`, federated: false },
+    minPassword: { on: false, length: 8 },
+    lockout: { on: false, tries: 10, minutes: 5 },
     welcome: "Welcome to the family chat. Say hi in the lobby.",
     contact: `luke@${host}`,
     ...over,

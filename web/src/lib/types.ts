@@ -13,6 +13,10 @@ export interface Settings {
   calls: { on: boolean; host: string };
   /** Quark's own, not Gluon's: left out, `settings.set` keeps it as it was. */
   pushServer?: PushServer;
+  /** Quark's own, like `pushServer`: a minimum length for new passwords, off by default. */
+  minPassword?: MinPassword;
+  /** Quark's own, like `pushServer`: dashboard sign-ins for one account wait after wrong passwords, off by default. */
+  lockout?: Lockout;
   welcome: string | null;
   contact: string | null;
 }
@@ -21,6 +25,20 @@ export interface PushServer {
   on: boolean;
   host: string;
   federated: boolean;
+}
+
+export interface MinPassword {
+  on: boolean;
+  /** Characters, 1 to 128. */
+  length: number;
+}
+
+export interface Lockout {
+  on: boolean;
+  /** Wrong passwords before waits start, 1 to 100. */
+  tries: number;
+  /** The longest wait, 1 to 1440. */
+  minutes: number;
 }
 
 export interface Invite {
@@ -132,6 +150,8 @@ export interface Me {
   devices: MyDevice[];
   storageMb?: number;
   canInvite?: boolean;
+  /** Characters a new password needs; null or missing: any password that isn't empty. */
+  minPassword?: number | null;
 }
 
 export type OmemoVersion = "legacy" | "v2";
