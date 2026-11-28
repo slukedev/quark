@@ -180,15 +180,17 @@ async fn failed_admin_commands_say_why_and_admins_choose_any_password() -> anyho
     let r = run(&mut kim, &d, &format!("{ADMIN}#delete-user"), &[("accountjids", &["ghost"])]).await?;
     assert!(error_note(&r), "{r}");
 
-    // People choosing their own passwords still need 8 characters.
-    let mut lee_c = s.login("lee", "x").await?;
-    let r = lee_c
-        .iq_set(
-            Some(&d),
-            Element::new("query", ns::REGISTER).text_child("username", ns::REGISTER, "lee").text_child("password", ns::REGISTER, "short"),
-        )
-        .await?;
+    // With a minimum length set, admins here still choose any password, but people choosing
+    // their own are held to it.
+    s.set_settings(|st| st.min_password = quark::settings::MinPassword { on: true, length: 8 }).await?;
+    run(&mut kim, &d, &format!("{ADMIN}#change-user-password"), &[("accountjid", &[&lee]), ("password", &["y"])]).await?;
+    assert!(can_sign_in(&s, "lee", "y").await);
+    let mut lee_c = s.login("lee", "y").await?;
+    let change =
+        |pw: &str| Element::new("query", ns::REGISTER).text_child("username", ns::REGISTER, "lee").text_child("password", ns::REGISTER, pw);
+    let r = lee_c.iq_set(Some(&d), change("short")).await?;
     assert_eq!(r.attr("type"), Some("error"), "{r}");
+    assert_eq!(lee_c.iq_set(Some(&d), change("long enough")).await?.attr("type"), Some("result"));
     Ok(())
 }
 

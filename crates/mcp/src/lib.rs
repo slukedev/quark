@@ -589,7 +589,7 @@ impl QuarkMcp {
     }
 
     #[tool(
-        description = "Shows a domain's chat settings: sign-up (closed, invite, open), message history, group chats, file sharing, push, federation, web clients, calls, welcome message, contact address.",
+        description = "Shows a domain's chat settings: sign-up (closed, invite, open), minimum password length, account lockout, message history, group chats, file sharing, push, federation, web clients, calls, welcome message, contact address.",
         annotations(title = "Get settings", read_only_hint = true, open_world_hint = false)
     )]
     pub async fn get_settings(&self, Parameters(p): Parameters<HostParam>) -> ToolResult {

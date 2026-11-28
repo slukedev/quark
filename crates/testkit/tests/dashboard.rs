@@ -258,6 +258,98 @@ async fn members_sign_out_their_own_devices() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn new_passwords_follow_the_minimum_length_setting() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("sam", "correct horse").await?;
+    let sam = session(&s, "sam", "correct horse").await;
+    let me = body(&call(&s, &sam, "me.get", json!({})).await)["value"].clone();
+    assert_eq!(me["minPassword"], Value::Null, "off by default");
+    let r = body(&call(&s, &sam, "me.password", json!({ "current": "correct horse", "next": "x" })).await);
+    assert_eq!(r["ok"], true, "one character is enough: {r}");
+    assert!(can_sign_in(&s, "sam", "x").await);
+
+    let mut settings = admin_ok(&s, json!({ "cmd": "settings.get", "args": { "host": s.domain() } })).await;
+    assert_eq!(settings["minPassword"], json!({ "on": false, "length": 8 }));
+    settings["minPassword"] = json!({ "on": true, "length": 12 });
+    let r = admin_ok(&s, json!({ "cmd": "settings.set", "args": { "host": s.domain(), "settings": settings } })).await;
+    assert!(r["notes"].to_string().contains("at least 12 characters"), "{r}");
+    let me = body(&call(&s, &sam, "me.get", json!({})).await)["value"].clone();
+    assert_eq!(me["minPassword"], 12);
+    let r = body(&call(&s, &sam, "me.password", json!({ "current": "x", "next": "eleven char" })).await);
+    assert_eq!((r["code"].clone(), r["error"].clone()), (json!("invalid"), json!("Passwords here are at least 12 characters.")));
+    let r = body(&call(&s, &sam, "me.password", json!({ "current": "x", "next": "twelve chars" })).await);
+    assert_eq!(r["ok"], true, "{r}");
+
+    // Gluon's settings have no minPassword: saving them leaves it as it was.
+    let mut gluon = settings.clone();
+    gluon.as_object_mut().unwrap().remove("minPassword");
+    gluon.as_object_mut().unwrap().remove("lockout");
+    gluon["history"] = json!("1m");
+    admin_ok(&s, json!({ "cmd": "settings.set", "args": { "host": s.domain(), "settings": gluon } })).await;
+    let now = admin_ok(&s, json!({ "cmd": "settings.get", "args": { "host": s.domain() } })).await;
+    assert_eq!((now["minPassword"].clone(), now["history"].clone()), (json!({ "on": true, "length": 12 }), json!("1m")));
+    // Out of range is refused.
+    settings["minPassword"]["length"] = json!(129);
+    let r = admin(&s, json!({ "cmd": "settings.set", "args": { "host": s.domain(), "settings": settings } })).await;
+    assert_eq!(r["code"], "invalid", "{r}");
+    Ok(())
+}
+
+/// Through a trusted proxy on loopback that says the client is `ip`.
+async fn sign_in_from(s: &TestServer, ip: &str, jid: &str, password: &str) -> HttpResponse {
+    let h = [CSRF, ("X-Forwarded-For", ip), ("X-Forwarded-Proto", "https")];
+    post(s, "/dashboard/api/session", &h, &json!({ "jid": jid, "password": password })).await
+}
+
+#[tokio::test]
+async fn one_account_is_locked_out_only_when_the_setting_says_so() -> anyhow::Result<()> {
+    let opts = Options { extra_config: "[http]\ntrusted_proxies = [\"127.0.0.0/8\"]\n".into(), ..Default::default() };
+    let s = TestServer::start_with(opts).await?;
+    s.add_user("sam", "correct horse").await?;
+    s.add_user("kim", "battery staple").await?;
+
+    // Off (the default): 30 wrong passwords for sam from 30 addresses, and sam still gets in.
+    for i in 0..30 {
+        assert_eq!(sign_in_from(&s, &format!("192.0.2.{i}"), "sam", "wrong horse").await.status, 401, "try {i}");
+    }
+    assert_eq!(sign_in_from(&s, "198.51.100.1", "sam", "correct horse").await.status, 200);
+    // One address that keeps failing still waits, whichever account it tries next.
+    for _ in 0..6 {
+        assert_eq!(sign_in_from(&s, "203.0.113.9", "sam", "wrong horse").await.status, 401);
+    }
+    assert_eq!(sign_in_from(&s, "203.0.113.9", "kim", "battery staple").await.status, 429);
+
+    // On: after `tries` wrong passwords sam waits, from any address, even with the right one.
+    let mut settings = admin_ok(&s, json!({ "cmd": "settings.get", "args": { "host": s.domain() } })).await;
+    assert_eq!(settings["lockout"], json!({ "on": false, "tries": 10, "minutes": 5 }));
+    settings["lockout"] = json!({ "on": true, "tries": 3, "minutes": 1 });
+    admin_ok(&s, json!({ "cmd": "settings.set", "args": { "host": s.domain(), "settings": settings } })).await;
+    for i in 0..3 {
+        assert_eq!(sign_in_from(&s, &format!("192.0.2.{}", 100 + i), "sam", "wrong horse").await.status, 401);
+    }
+    assert_eq!(sign_in_from(&s, "198.51.100.2", "sam", "correct horse").await.status, 200, "3 are free, and a right one clears them");
+    for i in 0..4 {
+        assert_eq!(sign_in_from(&s, &format!("192.0.2.{}", 110 + i), "sam", "wrong horse").await.status, 401);
+    }
+    let r = sign_in_from(&s, "198.51.100.3", "sam", "correct horse").await;
+    assert_eq!((r.status, body(&r)["code"].clone()), (429, json!("rate_limited")));
+    let secs: u64 = r.header("retry-after").expect("Retry-After").parse()?;
+    assert!((1..=2).contains(&secs), "{secs}");
+    assert_eq!(sign_in_from(&s, "198.51.100.4", "kim", "battery staple").await.status, 200, "other accounts don't wait");
+
+    // Saved without it (as Gluon does), the lockout stays on; turned off, the wait is lifted.
+    let mut gluon = settings.clone();
+    gluon.as_object_mut().unwrap().remove("lockout");
+    admin_ok(&s, json!({ "cmd": "settings.set", "args": { "host": s.domain(), "settings": gluon } })).await;
+    assert_eq!(sign_in_from(&s, "198.51.100.5", "sam", "correct horse").await.status, 429);
+    settings["lockout"]["on"] = json!(false);
+    let r = admin_ok(&s, json!({ "cmd": "settings.set", "args": { "host": s.domain(), "settings": settings } })).await;
+    assert!(r["notes"].to_string().contains("limits per address"), "{r}");
+    assert_eq!(sign_in_from(&s, "198.51.100.6", "sam", "correct horse").await.status, 200);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_new_password_ends_the_other_dashboard_sessions() -> anyhow::Result<()> {
     let s = TestServer::start().await?;
     s.add_user("sam", "correct horse").await?;
@@ -266,8 +358,8 @@ async fn a_new_password_ends_the_other_dashboard_sessions() -> anyhow::Result<()
 
     let r = body(&call(&s, &here, "me.password", json!({ "current": "wrong horse", "next": "battery staple" })).await);
     assert_eq!(r["code"], "invalid");
-    let r = body(&call(&s, &here, "me.password", json!({ "current": "correct horse", "next": "short" })).await);
-    assert_eq!(r["code"], "invalid", "the usual length rule");
+    let r = body(&call(&s, &here, "me.password", json!({ "current": "correct horse", "next": "" })).await);
+    assert_eq!(r["code"], "invalid", "never empty");
     let r = body(&call(&s, &here, "me.password", json!({ "current": "correct horse", "next": "battery staple" })).await);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(whoami(&s, &laptop).await, 401);

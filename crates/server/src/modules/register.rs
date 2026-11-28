@@ -174,6 +174,12 @@ pub fn close_sessions(srv: &Server, bare: &Jid, condition: &'static str, text: &
     list.len()
 }
 
+/// Checks a new password for `host`: never empty, and at least the domain's minimum length
+/// (the `minPassword` setting, off by default) when `by` is held to it.
+pub fn check_new_password(host: &Host, password: &str, by: SetBy) -> Result<(), AccountError> {
+    crate::accounts::check_length(password, by, host.settings().min_password.required())
+}
+
 /// Creates an account and tells the modules (welcome message, invites…).
 pub async fn create_account(srv: &Arc<Server>, host: &Arc<Host>, user: &str, password: &str, role: Role) -> Result<(), AccountError> {
     create_account_by(srv, host, user, password, role, SetBy::Owner).await
@@ -188,7 +194,8 @@ pub async fn create_account_by(
     role: Role,
     by: SetBy,
 ) -> Result<(), AccountError> {
-    srv.accounts.create_by(&host.domain, user, password, role, by).await?;
+    check_new_password(host, password, by)?;
+    srv.accounts.create(&host.domain, user, password, role).await?;
     host.set_role_cache(user, role);
     srv.emit(&Event::AccountCreated { jid: Jid::bare_unchecked(user, &host.domain) }).await;
     Ok(())
@@ -243,7 +250,8 @@ pub async fn change_password_keeping(
     by: SetBy,
     keep: Option<&str>,
 ) -> Result<usize, AccountError> {
-    srv.accounts.set_password_by(&host.domain, user, password, by).await?;
+    check_new_password(host, password, by)?;
+    srv.accounts.set_password(&host.domain, user, password).await?;
     srv.fast_tokens.revoke_all(&host.domain, user).await?;
     crate::dashboard::revoke_sessions(srv, &host.domain, user, keep).await;
     Ok(match close {
@@ -455,7 +463,7 @@ async fn register(srv: &Arc<Server>, host: &Arc<Host>, f: Fields, ip: Option<IpA
         ));
     }
     let password = f.password.unwrap_or_default();
-    if let Err(AccountError::Invalid(t)) = crate::accounts::check_password(&password) {
+    if let Err(AccountError::Invalid(t)) = check_new_password(host, &password, SetBy::Owner) {
         return Err(unacceptable(&t));
     }
 

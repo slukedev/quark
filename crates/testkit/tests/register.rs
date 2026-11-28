@@ -45,10 +45,20 @@ async fn sign_up_follows_the_setting() -> anyhow::Result<()> {
     assert!(can_sign_in(&s, "sam", "password-1").await);
     let r = c.iq_set(None, register_query("sam", "password-2")).await?;
     assert_eq!(condition(&r), "conflict");
-    for (user, pw) in [("admin", "password-1"), ("bad name", "password-1"), ("kim", "short"), ("", "password-1")] {
+    for (user, pw) in [("admin", "password-1"), ("bad name", "password-1"), ("kim", ""), ("kim", "a\tb"), ("", "password-1")] {
         let r = c.iq_set(None, register_query(user, pw)).await?;
         assert_eq!(condition(&r), "not-acceptable", "{user}/{pw}: {r}");
     }
+    assert!(!s.srv.accounts.exists(s.domain(), "kim").await?);
+    // No minimum length unless the setting asks for one.
+    assert_eq!(c.iq_set(None, register_query("kim", "k")).await?.attr("type"), Some("result"));
+    assert!(can_sign_in(&s, "kim", "k").await);
+    s.set_settings(|st| st.min_password = quark::settings::MinPassword { on: true, length: 6 }).await?;
+    let r = c.iq_set(None, register_query("lee", "short")).await?;
+    assert_eq!(condition(&r), "not-acceptable", "{r}");
+    assert!(r.to_xml().contains("at least 6 characters"), "{r}");
+    assert_eq!(c.iq_set(None, register_query("lee", "longer")).await?.attr("type"), Some("result"));
+    assert!(can_sign_in(&s, "kim", "k").await, "passwords already set keep working");
 
     s.set_settings(|st| st.sign_up = SignUp::Closed).await?;
     let r = c.iq_set(None, register_query("kim", "password-1")).await?;
@@ -140,7 +150,12 @@ async fn people_change_their_password_and_delete_their_account() -> anyhow::Resu
     assert!(r.to_xml().contains("<registered/>") || r.to_xml().contains("registered"), "{r}");
     let other = register_query("kim", "password-2");
     assert_eq!(condition(&sam.iq_set(None, other).await?), "not-allowed");
+    assert_eq!(condition(&sam.iq_set(None, register_query("sam", "")).await?), "not-acceptable");
+    assert_eq!(sam.iq_set(None, register_query("sam", "s")).await?.attr("type"), Some("result"), "no minimum length by default");
+    assert!(can_sign_in(&s, "sam", "s").await);
+    s.set_settings(|st| st.min_password = quark::settings::MinPassword { on: true, length: 8 }).await?;
     assert_eq!(condition(&sam.iq_set(None, register_query("sam", "short")).await?), "not-acceptable");
+    assert!(can_sign_in(&s, "sam", "s").await, "a refused change leaves the password as it was");
     assert_eq!(sam.iq_set(None, register_query("sam", "password-2")).await?.attr("type"), Some("result"));
     assert!(can_sign_in(&s, "sam", "password-2").await);
 
@@ -220,7 +235,7 @@ async fn good_tokens_dont_use_up_tries() -> anyhow::Result<()> {
     }
     // Failed registrations carrying the token in the query don't count either.
     for _ in 0..8 {
-        assert_eq!(condition(&c.iq_set(None, register_query("kim", "short").child(preauth(&t))).await?), "not-acceptable");
+        assert_eq!(condition(&c.iq_set(None, register_query("kim", "").child(preauth(&t))).await?), "not-acceptable");
     }
     assert_eq!(c.iq_set(None, register_query("kim", "password-1").child(preauth(&t))).await?.attr("type"), Some("result"));
 

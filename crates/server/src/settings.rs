@@ -91,6 +91,54 @@ pub struct PushServer {
     pub federated: bool,
 }
 
+/// A minimum length for the passwords people choose themselves (signing up, changing their own)
+/// and those set through the admin API. Off: any password that isn't empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct MinPassword {
+    pub on: bool,
+    /// Characters, from 1 to [`MinPassword::MAX`].
+    pub length: u32,
+}
+
+impl Default for MinPassword {
+    fn default() -> Self {
+        MinPassword { on: false, length: 8 }
+    }
+}
+
+impl MinPassword {
+    pub const MAX: u32 = 128;
+
+    /// The length new passwords need, when there is one.
+    pub fn required(&self) -> Option<u32> {
+        self.on.then_some(self.length)
+    }
+}
+
+/// Dashboard sign-ins for one account wait after `tries` wrong passwords, each wait twice the
+/// last, up to `minutes`. Off: only the limits per address apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Lockout {
+    pub on: bool,
+    /// Wrong passwords before waits start, from 1 to [`Lockout::MAX_TRIES`].
+    pub tries: u32,
+    /// The longest wait, from 1 to [`Lockout::MAX_MINUTES`] (a day).
+    pub minutes: u32,
+}
+
+impl Default for Lockout {
+    fn default() -> Self {
+        Lockout { on: false, tries: 10, minutes: 5 }
+    }
+}
+
+impl Lockout {
+    pub const MAX_TRIES: u32 = 100;
+    pub const MAX_MINUTES: u32 = 1440;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
@@ -108,6 +156,12 @@ pub struct Settings {
     /// Off unless turned on; settings saved before it existed read as off.
     #[serde(default)]
     pub push_server: PushServer,
+    /// Off unless turned on, like the push server.
+    #[serde(default)]
+    pub min_password: MinPassword,
+    /// Off unless turned on, like the push server.
+    #[serde(default)]
+    pub lockout: Lockout,
     /// A message every new account gets.
     pub welcome: Option<String>,
     /// The admin contact (XEP-0157), a bare JID.
@@ -126,6 +180,8 @@ impl Settings {
             web: true,
             calls: Calls { on: true, host: domain.to_string() },
             push_server: PushServer { on: false, host: format!("push.{domain}"), federated: false },
+            min_password: MinPassword::default(),
+            lockout: Lockout::default(),
             welcome: None,
             contact: None,
         }
@@ -153,6 +209,15 @@ impl Settings {
         }
         if self.files.keep_days > 36_500 {
             return Err("Files can be kept for at most 100 years.".into());
+        }
+        if !(1..=MinPassword::MAX).contains(&self.min_password.length) {
+            return Err(format!("The minimum password length must be between 1 and {} characters.", MinPassword::MAX));
+        }
+        if !(1..=Lockout::MAX_TRIES).contains(&self.lockout.tries) {
+            return Err(format!("The lockout starts after between 1 and {} wrong passwords.", Lockout::MAX_TRIES));
+        }
+        if !(1..=Lockout::MAX_MINUTES).contains(&self.lockout.minutes) {
+            return Err("The longest lockout wait must be between 1 minute and a day.".into());
         }
         if let Some(c) = &self.contact {
             let j =
@@ -229,6 +294,12 @@ impl Settings {
         if let Some(v) = &p.push_server {
             self.push_server = v.clone();
         }
+        if let Some(v) = &p.min_password {
+            self.min_password = v.clone();
+        }
+        if let Some(v) = &p.lockout {
+            self.lockout = v.clone();
+        }
         if let Some(v) = &p.welcome {
             self.welcome = Some(v.clone()).filter(|s| !s.is_empty());
         }
@@ -261,6 +332,10 @@ pub struct PartialSettings {
     pub calls: Option<Calls>,
     #[serde(default, alias = "pushServer")]
     pub push_server: Option<PushServer>,
+    #[serde(default, alias = "minPassword")]
+    pub min_password: Option<MinPassword>,
+    #[serde(default)]
+    pub lockout: Option<Lockout>,
     #[serde(default)]
     pub welcome: Option<String>,
     #[serde(default)]
@@ -321,6 +396,53 @@ mod tests {
         s.files.on = false;
         s.validate("a.test").unwrap();
         assert_eq!(s.push_server.host, "upload.a.test");
+    }
+
+    #[test]
+    fn the_password_minimum_and_the_lockout_are_off_unless_turned_on() {
+        let json = r#"{"signUp":"invite","history":"3m","groups":{"on":true,"host":"rooms.a.test","whoCreates":"everyone"},
+            "files":{"on":true,"host":"upload.a.test","maxMb":100,"keepDays":30},"push":true,"federation":true,"web":false,
+            "calls":{"on":false,"host":"a.test"},"welcome":null,"contact":null}"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        s.validate("a.test").unwrap();
+        assert_eq!(s.min_password.required(), None);
+        assert!(!s.lockout.on);
+        let d = Settings::defaults("a.test");
+        assert_eq!((d.min_password.required(), d.lockout.on), (None, false));
+
+        // Only `on` given: the rest take their defaults.
+        let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+        v["minPassword"] = serde_json::json!({ "on": true });
+        v["lockout"] = serde_json::json!({ "on": true, "minutes": 60 });
+        let mut s: Settings = serde_json::from_value(v).unwrap();
+        s.validate("a.test").unwrap();
+        assert_eq!(s.min_password.required(), Some(8));
+        assert_eq!(s.lockout, Lockout { on: true, tries: 10, minutes: 60 });
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["minPassword"], serde_json::json!({ "on": true, "length": 8 }));
+        assert_eq!(back["lockout"], serde_json::json!({ "on": true, "tries": 10, "minutes": 60 }));
+
+        for (length, ok) in [(0, false), (1, true), (128, true), (129, false)] {
+            s.min_password.length = length;
+            assert_eq!(s.validate("a.test").is_ok(), ok, "length {length}");
+        }
+        s.min_password.length = 8;
+        for (tries, minutes, ok) in [(0, 5, false), (1, 5, true), (100, 1440, true), (101, 5, false), (10, 0, false), (10, 1441, false)] {
+            s.lockout.tries = tries;
+            s.lockout.minutes = minutes;
+            assert_eq!(s.validate("a.test").is_ok(), ok, "{tries} tries, {minutes} minutes");
+        }
+    }
+
+    #[test]
+    fn the_config_file_can_seed_them() {
+        let p: PartialSettings =
+            toml::from_str("min_password = { on = true, length = 4 }\nlockout = { on = true, minutes = 30 }\n").unwrap();
+        let s = Settings::defaults("a.test").merged(&p);
+        assert_eq!(s.min_password.required(), Some(4));
+        assert_eq!(s.lockout, Lockout { on: true, tries: 10, minutes: 30 });
+        let p: PartialSettings = toml::from_str("minPassword = { on = true }\n").unwrap();
+        assert_eq!(Settings::defaults("a.test").merged(&p).min_password.required(), Some(8));
     }
 
     #[test]

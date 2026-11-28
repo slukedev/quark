@@ -276,7 +276,8 @@ async fn sign_in_inner(srv: &Arc<Server>, cfg: &Config, conn: &Conn, headers: &H
     let limits = srv.ext::<limit::Limits>();
     let account = sign_in_account(srv, &req.jid).unwrap_or_else(|| (String::new(), req.jid.trim().to_lowercase()));
     let now = Instant::now();
-    if let Some(wait) = limits.wait(peer.ip, &account, now) {
+    let lockout = srv.host(&account.0).map(|h| h.settings().lockout.clone());
+    if let Some(wait) = limits.wait(peer.ip, &account, lockout.as_ref(), now) {
         let secs = wait.as_secs().max(1);
         return Err(Refusal {
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -309,7 +310,7 @@ async fn sign_in_inner(srv: &Arc<Server>, cfg: &Config, conn: &Conn, headers: &H
             return Err(Refusal::forbidden("This account is turned off. Ask an admin to turn it back on."));
         }
         _ => {
-            limits.fail(peer.ip, account.clone(), now);
+            limits.fail(peer.ip, account.clone(), lockout.as_ref(), now);
             srv.stats.auth_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(target: "quark::audit", via = "dashboard", actor = %jid.chars().take(200).collect::<String>(), %ip, "dashboard sign-in failed");
             return Err(Refusal::new(StatusCode::UNAUTHORIZED, ApiError::unauthorized(MISMATCH)));
@@ -421,7 +422,7 @@ fn scope(srv: &Server, host: &Host, cmd: &str, args: &mut Value) -> Result<(), R
     Ok(())
 }
 
-async fn call(State(srv): State<Arc<Server>>, headers: HeaderMap, body: Body) -> Response {
+async fn call(State(srv): State<Arc<Server>>, Extension(conn): Extension<Conn>, headers: HeaderMap, body: Body) -> Response {
     let cfg = srv.config();
     if !cfg.dashboard.enabled {
         return off();
@@ -442,7 +443,7 @@ async fn call(State(srv): State<Arc<Server>>, headers: HeaderMap, body: Body) ->
         Err(e) => return answer(StatusCode::OK, Err(e)),
     };
     let r = if cmd.starts_with("me.") {
-        me::run(&srv, &s, &cmd, args).await
+        me::run(&srv, &s, crate::http::peer(&conn, &headers).ip, &cmd, args).await
     } else if cmd == "status" {
         crate::admin::execute(&srv, &cmd, json!({}), "dashboard", Some(&s.jid)).await
     } else if s.role != Role::Admin && OWN_ACCOUNT.contains(&cmd.as_str()) {

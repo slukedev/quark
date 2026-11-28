@@ -82,9 +82,22 @@ async fn accounts_are_made_changed_and_deleted() -> anyhow::Result<()> {
         "invalid"
     );
     assert_eq!(
-        admin_code(&s, json!({ "cmd": "account.create", "args": { "host": host, "user": "kim", "password": "short" } })).await,
+        admin_code(&s, json!({ "cmd": "account.create", "args": { "host": host, "user": "kim", "password": "" } })).await,
         "invalid"
     );
+    // No minimum length unless the minPassword setting asks for one.
+    admin_ok(&s, json!({ "cmd": "account.create", "args": { "host": host, "user": "kim", "password": "k" } })).await;
+    assert!(can_sign_in(&s, "kim", "k").await);
+    s.set_settings(|st| st.min_password = quark::settings::MinPassword { on: true, length: 8 }).await?;
+    assert_eq!(
+        admin_code(&s, json!({ "cmd": "account.create", "args": { "host": host, "user": "lee", "password": "short" } })).await,
+        "invalid"
+    );
+    assert!(!s.srv.accounts.exists(host, "lee").await?);
+    let bad = json!({ "cmd": "account.update", "args": { "host": host, "user": "kim", "password": "short", "role": "admin" } });
+    assert_eq!(admin_code(&s, bad).await, "invalid", "held to the minimum");
+    assert_eq!(s.srv.accounts.info(host, "kim").await?.map(|i| i.role), Some(quark::accounts::Role::Member));
+    s.set_settings(|st| st.min_password.on = false).await?;
     assert_eq!(
         admin_code(&s, json!({ "cmd": "account.create", "args": { "host": "elsewhere.test", "user": "kim", "password": "password-1" } }))
             .await,
@@ -92,7 +105,7 @@ async fn accounts_are_made_changed_and_deleted() -> anyhow::Result<()> {
     );
 
     // A bad password changes nothing, not even the role given with it.
-    let bad = json!({ "cmd": "account.update", "args": { "host": host, "user": "sam", "password": "short", "role": "admin" } });
+    let bad = json!({ "cmd": "account.update", "args": { "host": host, "user": "sam", "password": "", "role": "admin" } });
     assert_eq!(admin_code(&s, bad).await, "invalid");
     assert_eq!(s.srv.accounts.info(host, "sam").await?.map(|i| i.role), Some(quark::accounts::Role::Member));
 

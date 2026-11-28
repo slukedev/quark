@@ -198,7 +198,7 @@ async fn account_update(srv: &Arc<Server>, a: AccountUpdate) -> R {
     };
     // Check everything before changing anything, so a bad password doesn't leave half an update.
     if let Some(p) = &a.password {
-        crate::accounts::check_password(p).map_err(account_error)?;
+        register::check_new_password(&h, p, crate::accounts::SetBy::Owner).map_err(account_error)?;
     }
     if let Some(role) = a.role {
         register::set_role(srv, &h, &user, role).await.map_err(account_error)?;
@@ -458,10 +458,18 @@ async fn settings_set(srv: &Arc<Server>, a: SettingsSet) -> R {
     let h = host(srv, &a.host)?;
     let old = h.settings();
     let mut given = a.settings;
-    // Gluon's ChatSettings has no pushServer: settings saved from there leave it as it was.
+    // Gluon's ChatSettings has none of Quark's own settings: settings saved from there leave them
+    // as they were.
     if let Some(o) = given.as_object_mut() {
-        if !o.contains_key("pushServer") {
-            o.insert("pushServer".into(), serde_json::to_value(&old.push_server).map_err(ApiError::internal)?);
+        let own = [
+            ("pushServer", serde_json::to_value(&old.push_server)),
+            ("minPassword", serde_json::to_value(&old.min_password)),
+            ("lockout", serde_json::to_value(&old.lockout)),
+        ];
+        for (key, was) in own {
+            if !o.contains_key(key) {
+                o.insert(key.into(), was.map_err(ApiError::internal)?);
+            }
         }
     }
     let new: Settings = serde_json::from_value(given).map_err(|e| ApiError::invalid(format!("Those settings aren't right: {e}.")))?;
@@ -517,6 +525,22 @@ pub fn notes(srv: &Server, domain: &str, old: &Settings, new: &Settings) -> Vec<
     }
     if np.on && srv.config().push_gateway.target().is_none() {
         n.push("The push server needs a gateway before it takes registrations: set [push_gateway] in the config file.".into());
+    }
+    if old.min_password.required() != new.min_password.required() {
+        n.push(match new.min_password.required() {
+            Some(len) => format!("New passwords need at least {len} characters. Passwords already set keep working."),
+            None => "New passwords have no minimum length.".into(),
+        });
+    }
+    if old.lockout != new.lockout && (old.lockout.on || new.lockout.on) {
+        n.push(if new.lockout.on {
+            format!(
+                "After {} wrong passwords for one account, dashboard sign-ins to it wait, up to {} minutes.",
+                new.lockout.tries, new.lockout.minutes
+            )
+        } else {
+            "Wrong passwords no longer make one account wait; the limits per address still apply.".into()
+        });
     }
     if old.calls.on && !new.calls.on {
         n.push("Calls are off: apps no longer get relay details.".into());
