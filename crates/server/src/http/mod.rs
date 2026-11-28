@@ -230,6 +230,8 @@ pub(crate) struct WebState {
     pub connections: Arc<Semaphore>,
     /// Open connections per address (`CONNECTIONS_PER_IP`).
     pub per_address: PerAddress,
+    /// The first `listen.https` port bound, where plain requests are sent.
+    https_port: std::sync::OnceLock<u16>,
 }
 
 type AppState = State<Arc<WebState>>;
@@ -237,7 +239,7 @@ type AppState = State<Arc<WebState>>;
 /// Starts the web listeners; returns the addresses bound.
 pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Vec<std::net::SocketAddr>> {
     let cfg = srv.config();
-    if cfg.listen.http.is_empty() {
+    if cfg.listen.http.is_empty() && cfg.listen.https.is_empty() {
         return Ok(Vec::new());
     }
     let dir = crate::modules::upload::dir(srv);
@@ -251,16 +253,22 @@ pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Vec<std::net::SocketAddr
         stats: WebStats::default(),
         connections: limit.clone(),
         per_address: PerAddress::new(CONNECTIONS_PER_IP),
+        https_port: std::sync::OnceLock::new(),
     });
     let app = router(srv, state.clone());
-    let tls = cfg.http.tls.then(|| srv.certs.server_config(&[b"http/1.1"]));
+    let own_tls = srv.certs.server_config(&[b"http/1.1"]);
+    let plain = cfg.http.tls.then(|| own_tls.clone());
+    let listeners = cfg.listen.http.iter().map(|a| (*a, plain.clone())).chain(cfg.listen.https.iter().map(|a| (*a, Some(own_tls.clone()))));
     let mut out = Vec::new();
-    for addr in cfg.listen.http.iter().copied() {
+    for (i, (addr, tls)) in listeners.enumerate() {
         let listener = crate::transport::listen_tcp(addr).await.with_context(|| format!("listening on {addr}"))?;
         let bound = listener.local_addr()?;
         out.push(bound);
+        if i >= cfg.listen.http.len() {
+            let _ = state.https_port.set(bound.port());
+        }
         tracing::info!(addr = %bound, tls = tls.is_some(), "listening for web clients");
-        tokio::spawn(accept_loop(state.clone(), listener, app.clone(), tls.clone(), limit.clone()));
+        tokio::spawn(accept_loop(state.clone(), listener, app.clone(), tls, limit.clone()));
     }
     bosh::spawn_reaper(state);
     Ok(out)
@@ -270,6 +278,7 @@ fn router(srv: &Arc<Server>, state: Arc<WebState>) -> Router {
     let web = Router::new()
         .route("/", get(index))
         .route("/health", get(health))
+        .route("/.well-known/acme-challenge/{token}", get(acme_challenge))
         .route("/metrics", get(metrics))
         .route("/.well-known/host-meta", get(host_meta))
         .route("/.well-known/host-meta.json", get(host_meta_json))
@@ -277,12 +286,59 @@ fn router(srv: &Arc<Server>, state: Arc<WebState>) -> Router {
         .route("/http-bind", post(bosh::handler).get(bosh::info).options(bosh::preflight))
         .route("/http-bind/", post(bosh::handler).get(bosh::info).options(bosh::preflight))
         .route("/upload/{token}/{name}", put(files::put).get(files::get).options(files::preflight).layer(DefaultBodyLimit::disable()))
-        .with_state(state);
+        .with_state(state.clone());
     web.merge(crate::modules::invites::router(srv))
         .merge(crate::admin::http_router(srv))
         .merge(crate::dashboard::router(srv))
         .fallback(|| async { (StatusCode::NOT_FOUND, "Nothing here.\n") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(axum::middleware::from_fn_with_state(state, to_https))
+}
+
+/// With HTTPS listeners of its own, Quark sends plain HTTP requests there. ACME challenges,
+/// `/health` and `/metrics` (local scrapers) stay on plain HTTP, and so does whatever a trusted
+/// proxy says arrived over TLS.
+async fn to_https(State(st): AppState, req: Request<Body>, next: axum::middleware::Next) -> Response {
+    let cfg = st.srv.config();
+    let path = req.uri().path();
+    let exempt = path == "/health" || path == "/metrics" || path.starts_with("/.well-known/acme-challenge/");
+    let secure = req.extensions().get::<Conn>().is_none_or(|c| peer(c, req.headers()).secure);
+    let https_port = match st.https_port.get() {
+        Some(p) if !secure && !exempt => *p,
+        _ => return next.run(req).await,
+    };
+    let Some(host) = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).and_then(redirect_host) else {
+        return (StatusCode::BAD_REQUEST, "Use https.\n").into_response();
+    };
+    let base = cfg.http.public_url.as_deref().filter(|u| u.starts_with("https://")).map(|u| u.trim_end_matches('/').to_string());
+    // Behind a TCP proxy (Fly.io) the public port is 443 whatever the listener's own number.
+    let base = base.unwrap_or_else(|| {
+        if cfg.listen.proxy_protocol.is_empty() && https_port != 443 {
+            format!("https://{host}:{https_port}")
+        } else {
+            format!("https://{host}")
+        }
+    });
+    let target = format!("{base}{}", req.uri().path_and_query().map_or("/", |p| p.as_str()));
+    match HeaderValue::from_str(&target) {
+        Ok(v) => (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, v), (header::CACHE_CONTROL, HeaderValue::from_static("no-store"))])
+            .into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, "Use https.\n").into_response(),
+    }
+}
+
+/// The name in a `Host` header without its port, when it's a plausible DNS name.
+fn redirect_host(h: &str) -> Option<&str> {
+    let name = if h.ends_with(']') { h } else { h.rsplit_once(':').map_or(h, |(n, _)| n) };
+    let ok = !name.is_empty() && name.len() <= 253 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b".-[]:".contains(&b));
+    ok.then_some(name)
+}
+
+async fn acme_challenge(State(st): AppState, axum::extract::Path(token): axum::extract::Path<String>) -> Response {
+    match crate::acme::challenge_answer(&st.srv, &token) {
+        Some(answer) => ([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")], answer).into_response(),
+        None => (StatusCode::NOT_FOUND, "Nothing here.\n").into_response(),
+    }
 }
 
 async fn accept_loop(
@@ -309,38 +365,61 @@ async fn accept_loop(
             tracing::debug!(%addr, "too many web connections; refusing one");
             continue;
         };
-        let proxies: Arc<[Cidr]> = state.srv.config().http.trusted_proxies.as_slice().into();
-        // A proxy carries everyone's connections, so only other addresses are capped.
-        let per_address = if trusted(&proxies, addr.ip()) {
-            None
-        } else {
-            match state.per_address.begin(addr.ip()) {
-                Some(slot) => Some(slot),
-                None => {
-                    tracing::debug!(%addr, "too many web connections from one address; refusing one");
-                    continue;
-                }
+        let cfg = state.srv.config();
+        let proxies: Arc<[Cidr]> = cfg.http.trusted_proxies.as_slice().into();
+        if crate::proxy::from_proxy(&cfg.listen.proxy_protocol, addr) {
+            let Some(waiting) = crate::proxy::pending() else { continue };
+            let (state, app, tls) = (state.clone(), app.clone(), tls.clone());
+            tokio::spawn(async move {
+                let mut tcp = tcp;
+                let Some(client) = crate::proxy::client_addr(&mut tcp, addr).await else { return };
+                drop(waiting);
+                serve_tcp(state, tcp, client, app, tls, total, proxies).await;
+            });
+            continue;
+        }
+        tokio::spawn(serve_tcp(state.clone(), tcp, addr, app.clone(), tls.clone(), total, proxies));
+    }
+}
+
+/// One web connection from `addr` (the client's address, after any PROXY header).
+async fn serve_tcp(
+    state: Arc<WebState>,
+    tcp: TcpStream,
+    addr: SocketAddr,
+    app: Router,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    total: OwnedSemaphorePermit,
+    proxies: Arc<[Cidr]>,
+) {
+    // A proxy carries everyone's connections, so only other addresses are capped.
+    let per_address = if trusted(&proxies, addr.ip()) {
+        None
+    } else {
+        match state.per_address.begin(addr.ip()) {
+            Some(slot) => Some(slot),
+            None => {
+                tracing::debug!(%addr, "too many web connections from one address; refusing one");
+                return;
             }
-        };
-        let (state, app, tls, shutdown) = (state.clone(), app.clone(), tls.clone(), state.srv.shutdown_signal());
-        tokio::spawn(async move {
-            let permit = Some(Arc::new(ConnPermit { _total: total, _per_address: per_address }));
-            let _ = tcp.set_nodelay(true);
-            let peer = SocketAddr::new(addr.ip().to_canonical(), addr.port());
-            let written = Arc::new(AtomicU64::new(0));
-            match tls {
-                None => {
-                    let conn = Conn { peer, tls: None, permit, written: Some(written.clone()), proxies };
-                    serve_conn(TokioIo::new(Counted::new(tcp, written)), conn, app, state, shutdown).await
-                }
-                Some(cfg) => {
-                    let Some(stream) = handshake(tcp, cfg).await else { return };
-                    let (sni, _, cb) = crate::tls::session_facts(&stream, &state.srv.certs);
-                    let conn = Conn { peer, tls: Some(Arc::new(TlsFacts { sni, cb })), permit, written: Some(written.clone()), proxies };
-                    serve_conn(TokioIo::new(Counted::new(stream, written)), conn, app, state, shutdown).await
-                }
-            }
-        });
+        }
+    };
+    let shutdown = state.srv.shutdown_signal();
+    let permit = Some(Arc::new(ConnPermit { _total: total, _per_address: per_address }));
+    let _ = tcp.set_nodelay(true);
+    let peer = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+    let written = Arc::new(AtomicU64::new(0));
+    match tls {
+        None => {
+            let conn = Conn { peer, tls: None, permit, written: Some(written.clone()), proxies };
+            serve_conn(TokioIo::new(Counted::new(tcp, written)), conn, app, state, shutdown).await
+        }
+        Some(cfg) => {
+            let Some(stream) = handshake(tcp, cfg).await else { return };
+            let (sni, _, cb) = crate::tls::session_facts(&stream, &state.srv.certs);
+            let conn = Conn { peer, tls: Some(Arc::new(TlsFacts { sni, cb })), permit, written: Some(written.clone()), proxies };
+            serve_conn(TokioIo::new(Counted::new(stream, written)), conn, app, state, shutdown).await
+        }
     }
 }
 

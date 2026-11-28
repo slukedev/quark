@@ -209,7 +209,9 @@ impl Server {
     pub fn set_config(self: &Arc<Self>, config: Config) -> Result<(), StartError> {
         config.warn_ignored();
         *self.config.write() = Arc::new(config);
-        self.load_hosts()
+        self.load_hosts()?;
+        crate::acme::wake(self);
+        Ok(())
     }
 
     fn load_hosts(self: &Arc<Self>) -> Result<(), StartError> {

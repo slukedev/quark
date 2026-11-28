@@ -33,13 +33,13 @@ const SWEEP: Duration = Duration::from_secs(5);
 /// Sweeps between listings of the machine's addresses (every 30 seconds).
 const OWN_ADDRS_EVERY: u32 = 6;
 
-/// Binds UDP and TCP on the same port. With port 0 the UDP port is picked first and TCP follows
-/// it, retrying a few times if TCP's twin happens to be taken.
-pub fn bind(addr: SocketAddr) -> anyhow::Result<(UdpSocket, TcpListener)> {
+/// Binds UDP and TCP on the same port, UDP on `udp_ip` when given. With port 0 the UDP port is
+/// picked first and TCP follows it, retrying a few times if TCP's twin happens to be taken.
+pub fn bind(addr: SocketAddr, udp_ip: Option<IpAddr>) -> anyhow::Result<(UdpSocket, TcpListener)> {
     let mut last = None;
     for _ in 0..if addr.port() == 0 { 16 } else { 1 } {
         // Dual-stack, like TCP: `[::]` takes IPv4 clients too.
-        let udp = bind_udp(addr, true)?;
+        let udp = bind_udp(SocketAddr::new(udp_ip.unwrap_or(addr.ip()), addr.port()), true)?;
         let port = udp.local_addr()?.port();
         match bind_tcp(SocketAddr::new(addr.ip(), port)) {
             Ok(tcp) => return Ok((udp, tcp)),
@@ -72,7 +72,7 @@ pub fn spawn(srv: &Arc<Server>, relay: Arc<Relay>, tcp: TcpListener) {
             s.turn.set_running(false);
         }
     });
-    tokio::spawn(tcp_accept(relay.clone(), tcp));
+    tokio::spawn(tcp_accept(relay.clone(), tcp, Arc::downgrade(srv)));
     tokio::spawn(sweeper(relay, Arc::downgrade(srv)));
 }
 
@@ -138,20 +138,25 @@ impl Drop for TcpSlot {
     }
 }
 
-async fn tcp_accept(relay: Arc<Relay>, listener: TcpListener) {
+async fn tcp_accept(relay: Arc<Relay>, listener: TcpListener, srv: Weak<Server>) {
     let mut shutdown = relay.shutdown.clone();
     let slots = Arc::new(Mutex::new(TcpSlots::default()));
     loop {
         tokio::select! {
             r = listener.accept() => match r {
                 Ok((stream, peer)) => {
-                    let Some(slot) = TcpSlots::acquire(&slots, peer.ip(), MAX_TCP, MAX_TCP_PER_SOURCE) else { continue };
-                    let _ = stream.set_nodelay(true);
-                    let r = relay.clone();
+                    let proxied = srv.upgrade().is_some_and(|s| crate::proxy::from_proxy(&s.config().listen.proxy_protocol, peer));
+                    if !proxied {
+                        tcp_start(&relay, &slots, stream, peer);
+                        continue;
+                    }
+                    let Some(waiting) = crate::proxy::pending() else { continue };
+                    let (relay, slots) = (relay.clone(), slots.clone());
                     tokio::spawn(async move {
-                        tcp_conn(&r, stream, peer, TCP_IDLE).await;
-                        r.remove_client(&ClientKey { tcp: true, addr: peer });
-                        drop(slot);
+                        let mut stream = stream;
+                        let Some(client) = crate::proxy::client_addr(&mut stream, peer).await else { return };
+                        drop(waiting);
+                        tcp_start(&relay, &slots, stream, client);
                     });
                 }
                 Err(e) => {
@@ -162,6 +167,18 @@ async fn tcp_accept(relay: Arc<Relay>, listener: TcpListener) {
             r = shutdown.changed() => if r.is_err() || *shutdown.borrow() { break },
         }
     }
+}
+
+/// Starts a TCP client from `peer` (its address, after any PROXY header).
+fn tcp_start(relay: &Arc<Relay>, slots: &Arc<Mutex<TcpSlots>>, stream: TcpStream, peer: SocketAddr) {
+    let Some(slot) = TcpSlots::acquire(slots, peer.ip(), MAX_TCP, MAX_TCP_PER_SOURCE) else { return };
+    let _ = stream.set_nodelay(true);
+    let r = relay.clone();
+    tokio::spawn(async move {
+        tcp_conn(&r, stream, peer, TCP_IDLE).await;
+        r.remove_client(&ClientKey { tcp: true, addr: peer });
+        drop(slot);
+    });
 }
 
 /// One TCP client: STUN messages and ChannelData back to back on the stream. Without an
@@ -309,7 +326,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_listener_on_the_ipv6_wildcard_answers_ipv4_clients_too() -> anyhow::Result<()> {
-        let Ok((udp, tcp)) = bind("[::]:0".parse()?) else { return Ok(()) }; // no IPv6 here
+        let Ok((udp, tcp)) = bind("[::]:0".parse()?, None) else { return Ok(()) }; // no IPv6 here
         let port = udp.local_addr()?.port();
         let r = relay(udp);
         let lr = r.clone();

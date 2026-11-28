@@ -3,6 +3,7 @@
 //! before it's routed.
 
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,19 +49,42 @@ pub(super) async fn accept_loop(s2s: Arc<S2s>, srv: Arc<Server>, listener: TcpLi
                 _ => return,
             },
         };
-        let Some(ip_slot) = s2s.ip_slot(addr.ip(), super::per_ip_cap(srv.config().s2s.max_incoming)) else {
-            tracing::warn!(peer = %addr, "too many server connections from one address; refusing one");
-            continue;
-        };
-        let Ok(permit) = s2s.in_slots.clone().try_acquire_owned() else {
-            tracing::warn!("too many server connections; refusing one");
-            continue;
-        };
-        tokio::spawn(serve(s2s.clone(), srv.clone(), tcp, direct_tls, (permit, ip_slot)));
+        if crate::proxy::from_proxy(&srv.config().listen.proxy_protocol, addr) {
+            let Some(waiting) = crate::proxy::pending() else { continue };
+            let (s2s, srv) = (s2s.clone(), srv.clone());
+            tokio::spawn(async move {
+                let mut tcp = tcp;
+                let Some(remote) = crate::proxy::client_addr(&mut tcp, addr).await else { return };
+                drop(waiting);
+                accept_one(&s2s, &srv, tcp, remote, direct_tls);
+            });
+        } else {
+            accept_one(&s2s, &srv, tcp, addr, direct_tls);
+        }
     }
 }
 
-async fn serve(s2s: Arc<S2s>, srv: Arc<Server>, tcp: TcpStream, direct_tls: bool, _slots: (OwnedSemaphorePermit, IpSlot)) {
+/// Starts a server connection from `addr` (the remote's address, after any PROXY header).
+fn accept_one(s2s: &Arc<S2s>, srv: &Arc<Server>, tcp: TcpStream, addr: SocketAddr, direct_tls: bool) {
+    let Some(ip_slot) = s2s.ip_slot(addr.ip(), super::per_ip_cap(srv.config().s2s.max_incoming)) else {
+        tracing::warn!(peer = %addr, "too many server connections from one address; refusing one");
+        return;
+    };
+    let Ok(permit) = s2s.in_slots.clone().try_acquire_owned() else {
+        tracing::warn!("too many server connections; refusing one");
+        return;
+    };
+    tokio::spawn(serve(s2s.clone(), srv.clone(), tcp, addr, direct_tls, (permit, ip_slot)));
+}
+
+async fn serve(
+    s2s: Arc<S2s>,
+    srv: Arc<Server>,
+    tcp: TcpStream,
+    addr: SocketAddr,
+    direct_tls: bool,
+    _slots: (OwnedSemaphorePermit, IpSlot),
+) {
     let cfg = srv.config();
     let tls = s2s.tls(&srv).await;
     let max = cfg.limits.s2s_stanza_bytes;
@@ -74,6 +98,7 @@ async fn serve(s2s: Arc<S2s>, srv: Arc<Server>, tcp: TcpStream, direct_tls: bool
     } else {
         Stream::new(Io::Plain(tcp), max, write_limit)
     };
+    st.peer = Some(addr);
     let limit = Duration::from_secs(cfg.limits.auth_timeout_secs);
     let neg = match tokio::time::timeout(limit, negotiate(&srv, &tls, &mut st)).await {
         Ok(Ok(n)) => n,

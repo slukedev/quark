@@ -36,6 +36,8 @@ pub struct Config {
     pub dashboard: DashboardSection,
     #[serde(default)]
     pub update: UpdateSection,
+    #[serde(default)]
+    pub acme: AcmeSection,
     /// Where this config was read from (not part of the file).
     #[serde(skip)]
     pub path: PathBuf,
@@ -83,14 +85,31 @@ pub struct Listen {
     #[serde(default = "default_s2s_tls")]
     pub s2s_tls: Vec<SocketAddr>,
     /// WebSocket, BOSH, uploads, invite pages and the admin API. Plain HTTP: put a TLS proxy
-    /// (Caddy) in front, or set `http.tls = true`.
+    /// (Caddy) in front, or set `http.tls = true`, or add `https` listeners.
     #[serde(default = "default_http")]
     pub http: Vec<SocketAddr>,
+    /// The same web listener with TLS of its own (certificates from `tls.cert_dir`). With any,
+    /// plain `http` requests are redirected here, except ACME challenges, `/health` and `/metrics`.
+    #[serde(default)]
+    pub https: Vec<SocketAddr>,
+    /// Networks of TCP proxies that put a PROXY protocol v2 header before each connection
+    /// (`["172.16.0.0/16"]` on Fly.io), on every TCP listener: clients, servers, web and the
+    /// call relay. The header's address then counts as the client's.
+    #[serde(default)]
+    pub proxy_protocol: Vec<crate::turn::Cidr>,
 }
 
 impl Default for Listen {
     fn default() -> Self {
-        Listen { c2s: default_c2s(), c2s_tls: default_c2s_tls(), s2s: default_s2s(), s2s_tls: default_s2s_tls(), http: default_http() }
+        Listen {
+            c2s: default_c2s(),
+            c2s_tls: default_c2s_tls(),
+            s2s: default_s2s(),
+            s2s_tls: default_s2s_tls(),
+            http: default_http(),
+            https: Vec::new(),
+            proxy_protocol: Vec::new(),
+        }
     }
 }
 
@@ -307,6 +326,10 @@ pub struct TurnSection {
     pub enabled: bool,
     #[serde(default = "default_turn_listen")]
     pub listen: SocketAddr,
+    /// Where UDP binds instead of `listen`'s address, as an IP or a host name looked up at
+    /// start: Fly.io only delivers UDP to `fly-global-services`. TCP stays on `listen`.
+    #[serde(default)]
+    pub udp_bind: Option<String>,
     /// The address phones are told to reach the relay at, when it differs from the domain.
     #[serde(default)]
     pub public_host: Option<String>,
@@ -381,6 +404,7 @@ impl Default for TurnSection {
         TurnSection {
             enabled: true,
             listen: default_turn_listen(),
+            udp_bind: None,
             public_host: None,
             external_ip: None,
             relay_min: default_relay_min(),
@@ -458,6 +482,48 @@ impl Default for UpdateSection {
     fn default() -> Self {
         UpdateSection { auto: default_auto_update(), channel: default_channel(), releases_url: default_releases_url() }
     }
+}
+
+/// Certificates from an ACME CA such as Let's Encrypt (docs/config.md#acme), answered over
+/// HTTP-01 on the web listener. Off by default.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeSection {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The CA's directory URL, or `"letsencrypt"` / `"letsencrypt-staging"`.
+    #[serde(default = "default_acme_directory")]
+    pub directory: String,
+    /// A contact address for the CA account (optional).
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Renew this many days before a certificate expires.
+    #[serde(default = "default_renew_days")]
+    pub renew_days: u32,
+    /// A PEM file with the CA certificate the directory's HTTPS uses, for a private ACME CA.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Default for AcmeSection {
+    fn default() -> Self {
+        AcmeSection { enabled: false, directory: default_acme_directory(), email: None, renew_days: default_renew_days(), ca_file: None }
+    }
+}
+
+pub const LETSENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const LETSENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+
+fn default_acme_directory() -> String {
+    LETSENCRYPT.into()
+}
+fn default_renew_days() -> u32 {
+    30
+}
+
+/// Whether `url` may be fetched over plain HTTP: only a test server on this machine.
+pub(crate) fn local_test_url(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")
 }
 
 pub const RELEASES_URL: &str = "https://api.github.com/repos/slukedev/quark/releases";
@@ -676,25 +742,89 @@ impl Config {
         if !self.update.releases_url.starts_with("https://") && !self.update.releases_url.starts_with("http://127.0.0.1") {
             return Err(ConfigError::Invalid("update.releases_url must be an https:// address.".into()));
         }
+        match self.acme.directory.trim() {
+            "letsencrypt" => self.acme.directory = LETSENCRYPT.into(),
+            "letsencrypt-staging" => self.acme.directory = LETSENCRYPT_STAGING.into(),
+            d if d.starts_with("https://") || local_test_url(d) => self.acme.directory = d.to_string(),
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "acme.directory must be an https:// address, \"letsencrypt\" or \"letsencrypt-staging\".".into(),
+                ))
+            }
+        }
+        if let Some(e) = &self.acme.email {
+            let e = e.trim();
+            if !e.is_empty() && (!e.contains('@') || e.contains([' ', ',', '\n']) || e.len() > 254) {
+                return Err(ConfigError::Invalid(format!("acme.email: \"{e}\" isn't an email address.")));
+            }
+            self.acme.email = (!e.is_empty()).then(|| e.to_string());
+        }
+        if !(1..=60).contains(&self.acme.renew_days) {
+            return Err(ConfigError::Invalid("acme.renew_days must be between 1 and 60.".into()));
+        }
+        if let Some(h) = &self.turn.udp_bind {
+            let name = !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+            if !name && h.parse::<std::net::IpAddr>().is_err() {
+                return Err(ConfigError::Invalid(format!("turn.udp_bind: \"{h}\" isn't an IP address or a host name.")));
+            }
+        }
         Ok(())
     }
 
     /// Applies environment overrides, for containers: `QUARK_DOMAIN` (comma separated) adds
-    /// domains, `QUARK_ADMINS` adds admins to them, `QUARK_DATA_DIR` moves the data, and
+    /// domains, `QUARK_ADMINS` adds admins to them, `QUARK_DATA_DIR` and `QUARK_CERT_DIR` move
+    /// the data and the certificates, `QUARK_LISTEN_HTTPS` and `QUARK_PROXY_PROTOCOL` set
+    /// `listen.https` and `listen.proxy_protocol` (comma separated), `QUARK_ACME` turns ACME on
+    /// with a directory (`letsencrypt`, `letsencrypt-staging`, a URL) or `off`,
+    /// `QUARK_ACME_EMAIL` sets its contact, `QUARK_TURN_UDP_BIND` sets `turn.udp_bind`, and
     /// `QUARK_TURN_EXTERNAL_IP` sets `turn.external_ip` (in a container the relay can't see the
     /// host's public address, only its bridge network's), and `QUARK_TURN_PORT`,
     /// `QUARK_TURN_RELAY_MIN` and `QUARK_TURN_RELAY_MAX` move the relay, which must use the same
     /// port numbers inside and outside a container because it tells clients where to send.
     pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
-        if let Some(dir) = env("QUARK_DATA_DIR").filter(|s| !s.is_empty()) {
+        let env = |k: &str| env(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(dir) = env("QUARK_DATA_DIR") {
             self.server.data_dir = PathBuf::from(dir);
         }
-        if let Some(ip) = env("QUARK_TURN_EXTERNAL_IP").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if let Some(dir) = env("QUARK_CERT_DIR") {
+            self.tls.cert_dir = PathBuf::from(dir);
+        }
+        if let Some(list) = env("QUARK_LISTEN_HTTPS") {
+            self.listen.https = list
+                .split(',')
+                .map(|a| {
+                    a.trim()
+                        .parse()
+                        .map_err(|_| ConfigError::Invalid(format!("QUARK_LISTEN_HTTPS: \"{a}\" isn't an address like [::]:5443.")))
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        if let Some(list) = env("QUARK_PROXY_PROTOCOL") {
+            self.listen.proxy_protocol = list
+                .split(',')
+                .map(|n| n.trim().parse().map_err(|e| ConfigError::Invalid(format!("QUARK_PROXY_PROTOCOL: {e}"))))
+                .collect::<Result<_, _>>()?;
+        }
+        if let Some(host) = env("QUARK_TURN_UDP_BIND") {
+            self.turn.udp_bind = Some(host);
+        }
+        match env("QUARK_ACME").as_deref() {
+            None => {}
+            Some("off") => self.acme.enabled = false,
+            Some(dir) => {
+                self.acme.enabled = true;
+                self.acme.directory = dir.to_string();
+            }
+        }
+        if let Some(email) = env("QUARK_ACME_EMAIL") {
+            self.acme.email = Some(email);
+        }
+        if let Some(ip) = env("QUARK_TURN_EXTERNAL_IP") {
             let ip = ip.parse().map_err(|_| ConfigError::Invalid(format!("QUARK_TURN_EXTERNAL_IP: \"{ip}\" isn't an IP address.")))?;
             self.turn.external_ip = Some(ip);
         }
         let port = |k: &str| -> Result<Option<u16>, ConfigError> {
-            match env(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            match env(k) {
                 None => Ok(None),
                 Some(v) => v
                     .parse::<u16>()
@@ -822,6 +952,52 @@ mod tests {
         assert!(c.apply_env(|k| (k == "QUARK_TURN_PORT").then(|| "nope".into())).is_err());
         let mut c = Config::parse("", Path::new("x")).unwrap();
         assert!(c.apply_env(|k| (k == "QUARK_TURN_RELAY_MIN").then(|| "60000".into())).is_err(), "min above max is refused");
+    }
+
+    #[test]
+    fn env_sets_up_a_proxied_host_like_fly() {
+        let mut c = Config::parse("", Path::new("x")).unwrap();
+        c.apply_env(|k| {
+            let v = match k {
+                "QUARK_CERT_DIR" => "/var/lib/quark/certs",
+                "QUARK_LISTEN_HTTPS" => "[::]:5443, 0.0.0.0:8443",
+                "QUARK_PROXY_PROTOCOL" => "172.16.0.0/16",
+                "QUARK_TURN_UDP_BIND" => "fly-global-services",
+                "QUARK_ACME" => "letsencrypt-staging",
+                "QUARK_ACME_EMAIL" => " ops@example.com ",
+                _ => return None,
+            };
+            Some(v.to_string())
+        })
+        .unwrap();
+        assert_eq!(c.tls.cert_dir, PathBuf::from("/var/lib/quark/certs"));
+        assert_eq!(c.listen.https.iter().map(|a| a.port()).collect::<Vec<_>>(), vec![5443, 8443]);
+        assert!(c.listen.proxy_protocol[0].contains("172.16.9.9".parse().unwrap()));
+        assert_eq!(c.turn.udp_bind.as_deref(), Some("fly-global-services"));
+        assert!(c.acme.enabled);
+        assert_eq!((c.acme.directory.as_str(), c.acme.email.as_deref()), (LETSENCRYPT_STAGING, Some("ops@example.com")));
+
+        let mut off = Config::parse("[acme]\nenabled = true\n", Path::new("x")).unwrap();
+        off.apply_env(|k| (k == "QUARK_ACME").then(|| "off".into())).unwrap();
+        assert!(!off.acme.enabled);
+        for (k, v) in [("QUARK_LISTEN_HTTPS", "5443"), ("QUARK_PROXY_PROTOCOL", "fly"), ("QUARK_ACME", "http://ca.example/dir")] {
+            let mut c = Config::parse("", Path::new("x")).unwrap();
+            assert!(c.apply_env(|x| (x == k).then(|| v.into())).is_err(), "{k}={v}");
+        }
+    }
+
+    #[test]
+    fn acme_settings_are_checked() {
+        let c = Config::parse("[acme]\nenabled = true\ndirectory = \"letsencrypt\"\nemail = \"\"\n", Path::new("x")).unwrap();
+        assert_eq!((c.acme.directory.as_str(), c.acme.email.as_deref(), c.acme.renew_days), (LETSENCRYPT, None, 30));
+        assert!(!Config::parse("", Path::new("x")).unwrap().acme.enabled, "off unless asked for");
+        assert!(Config::parse("[acme]\ndirectory = \"http://127.0.0.1:14000/dir\"\n", Path::new("x")).is_ok(), "a local test CA");
+        for bad in ["directory = \"ftp://x\"", "email = \"nobody\"", "email = \"a@b.test, c@d.test\"", "renew_days = 0", "renew_days = 90"]
+        {
+            assert!(Config::parse(&format!("[acme]\n{bad}\n"), Path::new("x")).is_err(), "{bad}");
+        }
+        assert!(Config::parse("[turn]\nudp_bind = \"10.0.0.1\"\n", Path::new("x")).is_ok());
+        assert!(Config::parse("[turn]\nudp_bind = \"bad host\"\n", Path::new("x")).is_err());
     }
 
     #[test]

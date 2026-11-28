@@ -14,7 +14,7 @@ mod policy;
 mod relay;
 pub mod stun;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -64,13 +64,17 @@ pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Vec<SocketAddr>> {
         return Ok(vec![u, tc]);
     }
     let secret = builtin_secret(srv).await?;
-    let (udp, tcp) = io::bind(t.listen).with_context(|| format!("starting the call relay on {}", t.listen))?;
+    let udp_ip = match t.udp_bind.clone() {
+        Some(host) => Some(resolve_bind(host).await?),
+        None => None,
+    };
+    let (udp, tcp) = io::bind(t.listen, udp_ip).with_context(|| format!("starting the call relay on {}", t.listen))?;
     let (u, tc) = (udp.local_addr()?, tcp.local_addr()?);
     let realm = t.public_host.clone().or_else(|| srv.hosts().first().map(|h| h.domain.clone())).unwrap_or_else(|| "quark".into());
     let relay = Arc::new(Relay::new(
         &secret,
         &realm,
-        t.listen.ip(),
+        udp_ip.unwrap_or(t.listen.ip()),
         (t.relay_min, t.relay_max),
         Arc::new(udp),
         relay::Limits::new(t),
@@ -83,6 +87,25 @@ pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Vec<SocketAddr>> {
     io::spawn(srv, relay, tcp);
     tracing::info!(udp = %u, tcp = %tc, "call relay listening");
     Ok(vec![u, tc])
+}
+
+/// The address `turn.udp_bind` names: an IP as is, or a host name from the system resolver
+/// (on Fly.io `fly-global-services` is in /etc/hosts), IPv4 first.
+async fn resolve_bind(host: String) -> anyhow::Result<IpAddr> {
+    if let Ok(ip) = host.parse() {
+        return Ok(ip);
+    }
+    let name = host.clone();
+    let found =
+        tokio::task::spawn_blocking(move || std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), 0)).map(|a| a.collect::<Vec<_>>()))
+            .await?
+            .with_context(|| format!("looking up turn.udp_bind {host}"))?;
+    found
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| found.first())
+        .map(|a| a.ip())
+        .ok_or_else(|| anyhow::anyhow!("turn.udp_bind {host} has no address"))
 }
 
 /// The relay's state for the admin snapshot.
