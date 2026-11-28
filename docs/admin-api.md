@@ -111,6 +111,7 @@ Cheap; use it as a liveness check.
     filesHost: string | null,   // null when files are off
     pushHost: string | null,    // null when the push server is off
     pushDevices: number | null, // devices registered with it, null when it is off
+    pushGateway: boolean,       // whether [push_gateway] is complete (url, key_id, secret); never the values
     // Prosody-compatible module names for what is on, so Gluon's capability list works unchanged:
     // tls saslauth carbons pep bookmarks smacks csi_simple mam muc muc_mam http_file_share
     // cloud_notify s2s bosh websocket invites invites_register server_contact_info

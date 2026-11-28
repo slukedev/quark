@@ -671,6 +671,7 @@ async fn the_push_server_is_off_by_default_and_follows_settings_and_config() -> 
     assert_eq!(condition(&r), "service-unavailable", "{r}");
     let snap = admin_ok(&s, json!({ "cmd": "snapshot", "args": {} })).await;
     assert_eq!(snap["hosts"][0]["pushHost"], service.as_str());
+    assert_eq!(snap["hosts"][0]["pushGateway"], false, "no [push_gateway] here");
     assert!(snap["hosts"][0]["modules"].to_string().contains("push_appserver"));
 
     // Gluon's settings have no pushServer: saving them leaves it as it was.
@@ -696,6 +697,9 @@ async fn the_push_server_is_off_by_default_and_follows_settings_and_config() -> 
 async fn unused_devices_and_deleted_accounts_are_forgotten() -> anyhow::Result<()> {
     let (_gw, url) = Gateway::start().await?;
     let s = server(DOMAIN, &url, "keep_days = 7\n", false).await?;
+    let snap = admin_ok(&s, json!({ "cmd": "snapshot", "args": {} })).await;
+    assert_eq!(snap["hosts"][0]["pushGateway"], true);
+    assert!(!snap.to_string().contains(SECRET) && !snap.to_string().contains(&url), "never the secret or the address");
     let service = format!("push.{DOMAIN}");
     s.add_user("bob", "password-b").await?;
     s.add_user("dan", "password-d").await?;

@@ -82,6 +82,7 @@ async fn host(srv: &Arc<Server>, h: &Arc<Host>) -> Value {
         "filesHost": settings.files.on.then(|| settings.files.host.clone()),
         "pushHost": settings.push_server.on.then(|| settings.push_server.host.clone()),
         "pushDevices": push_devices,
+        "pushGateway": srv.config().push_gateway.target().is_some(),
         "modules": modules(srv, h),
         "requireEncryption": srv.config().tls.require_c2s,
         "tls": srv.certs.info(&h.domain),

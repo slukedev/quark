@@ -21,8 +21,9 @@
   for other 4xx, `Retry-After` honoured, and a growing rest for a gateway that keeps failing.
 - `push_gateway.url` must be `https://`, or plain `http://` to a loopback address only.
 - `pushServer.federated` lets accounts on other servers register too.
-- The admin snapshot adds `pushHost` and `pushDevices`. `settings.set` keeps `pushServer` as it
-  was when the settings sent leave it out (Gluon's `ChatSettings` has no such field).
+- The admin snapshot adds `pushHost`, `pushDevices` and `pushGateway` (whether `[push_gateway]`
+  is set, never its values). `settings.set` keeps `pushServer` as it was when the settings sent
+  leave it out (Gluon's `ChatSettings` has no such field), and fills in fields it leaves out.
 - New environment override: `QUARK_PUSH_GATEWAY_SECRET`.
 
 ### OMEMO
