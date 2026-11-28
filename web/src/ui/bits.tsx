@@ -51,7 +51,8 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function CopyButton({ text, label = "Copy", copiedLabel = "Copied", size = "md", variant = "secondary", iconOnly }: { text: string; label?: string; copiedLabel?: string; size?: "sm" | "md"; variant?: "secondary" | "ghost"; iconOnly?: boolean }) {
+/** `name` is the accessible name while idle when the visible label alone wouldn't say what gets copied. */
+export function CopyButton({ text, label = "Copy", copiedLabel = "Copied", size = "md", variant = "secondary", iconOnly, name }: { text: string; label?: string; copiedLabel?: string; size?: "sm" | "md"; variant?: "secondary" | "ghost"; iconOnly?: boolean; name?: string }) {
   const [state, setState] = useState<"idle" | "done" | "failed">("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -63,7 +64,7 @@ export function CopyButton({ text, label = "Copy", copiedLabel = "Copied", size 
   }
   const shown = state === "done" ? copiedLabel : state === "failed" ? "Select and copy" : label;
   return (
-    <button type="button" className={s.copy} data-size={size} data-variant={variant} data-icon-only={iconOnly ? "" : undefined} data-state={state} onClick={copy} aria-label={iconOnly ? shown : undefined}>
+    <button type="button" className={s.copy} data-size={size} data-variant={variant} data-icon-only={iconOnly ? "" : undefined} data-state={state} onClick={copy} aria-label={iconOnly ? shown : name && state === "idle" ? name : undefined}>
       <span className={s.copyIcons} aria-hidden="true">
         <Icon name="copy" size={16} className={s.copyA} />
         <Icon name="check" size={16} className={s.copyB} />

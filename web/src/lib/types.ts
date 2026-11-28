@@ -123,6 +123,19 @@ export interface Me {
   canInvite?: boolean;
 }
 
+export type OmemoVersion = "legacy" | "v2";
+
+export interface OmemoDevice {
+  /** The device id the chat app picked: a u32. */
+  id: number;
+  label: string | null;
+  versions: OmemoVersion[];
+  /** 64 lowercase hex characters, or null while the device has no keys published. */
+  fingerprint: string | null;
+  /** RFC 3339. */
+  updated: string | null;
+}
+
 export interface DashSession {
   id: string;
   created: number;

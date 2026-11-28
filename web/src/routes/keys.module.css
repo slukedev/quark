@@ -1,0 +1,204 @@
+.section {
+  --keys-row: 132px;
+  --keys-surface: var(--panel);
+  --keys-ring: 0 0 0 1px var(--line);
+  --keys-fp: var(--panel-2);
+  min-width: 0;
+}
+
+.section[data-surface="panel"] {
+  --keys-surface: var(--panel-2);
+  --keys-ring: none;
+  --keys-fp: var(--panel);
+}
+
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
+  margin-bottom: 12px;
+}
+
+.title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  outline-offset: 4px;
+  font-size: var(--text-md);
+  font-weight: 620;
+  font-stretch: 90%;
+}
+
+.section[data-surface="panel"] .title {
+  font-size: var(--text-sm);
+  font-weight: 640;
+  font-stretch: 96%;
+}
+
+.count {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.section[data-surface="panel"] .count {
+  font-size: var(--text-xs);
+}
+
+.stale {
+  align-self: center;
+}
+
+/* One surface for every device; rows are set apart by space and the tone of their fingerprints, not by lines. */
+.group {
+  position: relative;
+  isolation: isolate;
+}
+
+.group::before,
+.tail {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: var(--radius-panel);
+  background: var(--keys-surface);
+  box-shadow: var(--keys-ring);
+}
+
+/* The tail extends the surface while a shorter list settles; its top (TAIL_CLIP in keys.tsx) stays hidden under it. */
+.tail {
+  clip-path: inset(16px -2px -2px -2px);
+}
+
+.list {
+  position: relative;
+  display: grid;
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+}
+
+.item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 10px;
+  row-gap: 10px;
+  padding: 14px 10px 14px 18px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--keys-row);
+}
+
+.section[data-surface="panel"] .item {
+  column-gap: 8px;
+  padding: 12px 8px 12px 12px;
+}
+
+.item[data-exiting] {
+  pointer-events: none;
+}
+
+/* Wide enough for the doubled line, so every name starts at the same place. */
+.line {
+  width: 6px;
+  padding-top: 5px;
+}
+
+.text {
+  display: grid;
+  align-self: center;
+  min-width: 0;
+}
+
+.name {
+  display: -webkit-box;
+  overflow: hidden;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.section[data-surface="panel"] .name {
+  font-size: var(--text-sm);
+}
+
+.meta {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.meta > span {
+  white-space: nowrap;
+}
+
+.noKeys {
+  color: var(--ink-2);
+  font-weight: 560;
+}
+
+.remove {
+  margin-block: -3px;
+}
+
+.fp {
+  grid-column: 2 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 4px 6px 12px;
+  border-radius: var(--radius-control);
+  background: var(--keys-fp);
+}
+
+/* At least two groups a line; on the narrowest screens Copy goes under the fingerprint instead. */
+.fpBox {
+  flex: 1 1 17ch;
+  min-width: 0;
+  container-type: inline-size;
+  font-family: var(--mono);
+  font-size: var(--text-sm);
+}
+
+.fp > :last-child {
+  margin-left: auto;
+}
+
+/* One fingerprint group is 8ch and a space is 1ch, so a line holds 2 groups, or 4 where they fit. */
+.code {
+  display: block;
+  max-width: 17ch;
+  font-size: inherit;
+  line-height: 1.6;
+  letter-spacing: 0;
+  color: var(--ink);
+  font-variant-ligatures: none;
+  overflow-wrap: normal;
+  user-select: all;
+}
+
+@container (min-width: 35ch) {
+  .code {
+    max-width: 35ch;
+  }
+}
+
+@media (max-width: 480px) {
+  .section {
+    --keys-row: 172px;
+  }
+  .fp {
+    grid-column: 1 / -1;
+  }
+}
+
+.skeleton {
+  border-radius: var(--radius-panel);
+}
