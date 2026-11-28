@@ -75,15 +75,24 @@ jobs:
         #   resubmits the form without it can't orphan the room.
         # - Owner lists of semi-anonymous rooms stay hidden from participants (they'd expose JIDs).
         run: |
-          java \
-            -Dsinttest.service=localhost -Dsinttest.host=127.0.0.1 \
-            -Dsinttest.securityMode=required -Dsinttest.acceptAllCertificates=true \
-            -Dsinttest.adminAccountUsername=admin -Dsinttest.adminAccountPassword=adminpassword \
-            -Dsinttest.enabledConnections=tcp -Dsinttest.replyTimeout=5000 \
-            -Dsinttest.disabledTests=FastLowLevelIntegrationTest,FastNegotiationIntegrationTest,FastIntegrationTest,Sasl2NegotiationLowLevelIntegrationTest,Sasl2NegotiationIntegrationTest,EntityCapsTest,HttpFileUploadExtIntegrationTest.testSlotResponseGetUrlProvideTLS,HttpFileUploadExtIntegrationTest.testSlotResponsePutUrlProvideTLS,MultiUserChatEntityIntegrationTest.mucTestForDiscoveringRoomItems,MultiUserChatOwnerConfigRoomIntegrationTest.testRoomConfigRemoveLastOwner,MultiUserChatOwnerIntegrationTest.testRoomHasOwnerAfterOriginalOwnerLeaves \
-            -Dsinttest.debugger=org.igniterealtime.smack.inttest.util.ModifiedStandardSinttestDebuggerMetaFactory \
-            -DlogDir="$PWD/sint-logs" \
-            -jar sint.jar
+          sint() {
+            java \
+              -Dsinttest.service=localhost -Dsinttest.host=127.0.0.1 \
+              -Dsinttest.securityMode=required -Dsinttest.acceptAllCertificates=true \
+              -Dsinttest.adminAccountUsername=admin -Dsinttest.adminAccountPassword=adminpassword \
+              -Dsinttest.enabledConnections=tcp -Dsinttest.replyTimeout=5000 \
+              -Dsinttest.disabledTests=FastLowLevelIntegrationTest,FastNegotiationIntegrationTest,FastIntegrationTest,Sasl2NegotiationLowLevelIntegrationTest,Sasl2NegotiationIntegrationTest,EntityCapsTest,HttpFileUploadExtIntegrationTest.testSlotResponseGetUrlProvideTLS,HttpFileUploadExtIntegrationTest.testSlotResponsePutUrlProvideTLS,MultiUserChatEntityIntegrationTest.mucTestForDiscoveringRoomItems,MultiUserChatOwnerConfigRoomIntegrationTest.testRoomConfigRemoveLastOwner,MultiUserChatOwnerIntegrationTest.testRoomHasOwnerAfterOriginalOwnerLeaves \
+              -Dsinttest.debugger=org.igniterealtime.smack.inttest.util.ModifiedStandardSinttestDebuggerMetaFactory \
+              "$@" \
+              -jar sint.jar
+          }
+          sint -DlogDir="$PWD/sint-logs" 2>&1 | tee sint.out && exit 0
+          # Smack's listeners now and then miss a stanza Quark did send (the logs show it arriving),
+          # so tests that failed get one more run on their own. A real regression fails both times.
+          failed=$(awk '/tests failed!/ {f=1; next} f && /^- [A-Za-z0-9_]+\.[A-Za-z0-9_]+ \(/ {print $2; next} f {f=0}' sint.out | sort -u | paste -sd, -)
+          [ -n "$failed" ] || exit 1
+          echo "::warning::Retrying the tests that failed: $failed"
+          sint -DlogDir="$PWD/sint-logs/retry" -Dsinttest.enabledTests="$failed"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
