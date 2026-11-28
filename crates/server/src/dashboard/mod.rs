@@ -21,6 +21,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Extension, Router};
+use quark_core::Jid;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -367,6 +368,19 @@ async fn sign_out(State(srv): State<Arc<Server>>, headers: HeaderMap) -> Respons
 
 // ------------------------------------------------------------------------------ commands
 
+/// Admin commands members may run on their own account (named by `jid`).
+const OWN_ACCOUNT: &[&str] = &["account.omemo", "account.omemo.remove"];
+
+/// Whether `args` name the signed-in account and nothing else.
+fn own_account(s: &Session, args: &Value) -> Result<(), Refusal> {
+    let me = Jid::bare_unchecked(&s.user, &s.host.domain);
+    let named = args.get("jid").and_then(Value::as_str).and_then(|j| Jid::parse(j.trim()).ok());
+    match named {
+        Some(j) if j.is_bare() && j == me => Ok(()),
+        _ => Err(Refusal::forbidden("You can only manage your own account.")),
+    }
+}
+
 /// Commands about the whole server rather than one domain.
 const SERVER_WIDE: &[&str] = &["config.get", "config.check", "config.set", "reload", "turn.set", "update.check", "update.install"];
 
@@ -397,10 +411,9 @@ fn scope(srv: &Server, host: &Host, cmd: &str, args: &mut Value) -> Result<(), R
         }
     }
     for key in ["service", "jid", "from"] {
+        // Read the way the commands read it: in `a@x/b@y` the domain is x, not y.
         if let Some(j) = o.get(key).and_then(Value::as_str) {
-            let domain = j.rsplit_once('@').map_or(j, |(_, d)| d);
-            let domain = domain.split('/').next().unwrap_or(domain);
-            if !ours(domain) {
+            if !Jid::parse(j.trim()).is_ok_and(|j| ours(j.domain())) {
                 return Err(elsewhere());
             }
         }
@@ -432,6 +445,12 @@ async fn call(State(srv): State<Arc<Server>>, headers: HeaderMap, body: Body) ->
         me::run(&srv, &s, &cmd, args).await
     } else if cmd == "status" {
         crate::admin::execute(&srv, &cmd, json!({}), "dashboard", Some(&s.jid)).await
+    } else if s.role != Role::Admin && OWN_ACCOUNT.contains(&cmd.as_str()) {
+        if let Err(f) = own_account(&s, &args) {
+            crate::admin::audit("dashboard", Some(&s.jid), &cmd, "", Some(&f.error));
+            return refuse(f);
+        }
+        crate::admin::execute(&srv, &cmd, args, "dashboard", Some(&s.jid)).await
     } else if s.role != Role::Admin {
         crate::admin::audit("dashboard", Some(&s.jid), &cmd, "", Some(&ApiError::forbidden("")));
         return refuse(Refusal::forbidden("Only admins can do that."));

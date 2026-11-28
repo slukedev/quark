@@ -33,8 +33,8 @@ function watch(page) {
   return errors;
 }
 
-async function test(name, fn, { width = 1280 } = {}) {
-  const ctx = await browser.newContext({ viewport: { width, height: 900 } });
+async function test(name, fn, { width = 1280, permissions = [] } = {}) {
+  const ctx = await browser.newContext({ viewport: { width, height: 900 }, permissions });
   const page = await ctx.newPage();
   const errors = watch(page);
   const t0 = Date.now();
@@ -179,6 +179,91 @@ await test("a member sees only their own account", async (page) => {
   await page.getByRole("button", { name: "Make invite link" }).click();
   await page.getByRole("img", { name: "QR code for the invite link" }).waitFor();
 });
+
+const FINGERPRINT = /^([0-9a-f]{8} ){7}[0-9a-f]{8}$/;
+
+await test("a member sees their encryption keys and copies a fingerprint", async (page) => {
+  page.__allow403 = true;
+  await signIn(page, "sam", "sam password");
+  const keys = page.getByRole("region", { name: /^Encryption keys/ });
+  await keys.getByRole("heading", { name: "Encryption keys 3" }).waitFor();
+  await keys.getByText("1 device without keys").waitFor();
+  const rows = keys.getByRole("listitem");
+  assert.equal(await rows.count(), 3);
+  assert.match(await rows.first().innerText(), /No keys/, "the device without keys comes first");
+  await keys.getByText("Old protocol").waitFor();
+  const code = keys.getByLabel("Fingerprint of Conversations", { exact: true });
+  assert.match(await code.innerText(), FINGERPRINT);
+
+  const copy = keys.getByRole("button", { name: "Copy fingerprint of Conversations" });
+  await copy.click();
+  await keys.getByRole("button", { name: "Copied" }).waitFor();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await code.innerText());
+  await copy.waitFor({ timeout: 4000 });
+
+  const theirs = await page.evaluate(async () => (await fetch("/dashboard/api/call", { method: "POST", headers: { "content-type": "application/json", "x-quark-dashboard": "1" }, body: JSON.stringify({ cmd: "account.omemo", args: { jid: "luke@chat.example.com" } }) })).status);
+  assert.equal(theirs, 403, "a member can't read someone else's keys");
+}, { permissions: ["clipboard-read", "clipboard-write"] });
+
+await test("removing a key is immediate, rolls back when Quark refuses and moves focus on", async (page) => {
+  await signIn(page, "sam", "sam password");
+  const keys = page.getByRole("region", { name: /^Encryption keys/ });
+  const rows = keys.getByRole("listitem");
+  await rows.nth(2).waitFor();
+
+  await control(EMBED, "latency", { ms: 700 });
+  await control(EMBED, "fail", { cmd: "account.omemo.remove", code: "internal" });
+  await keys.getByRole("button", { name: "Remove Monal on the iPad" }).click();
+  const dialog = page.getByRole("dialog", { name: "Remove Monal on the iPad?" });
+  await dialog.getByRole("button", { name: "Remove" }).click();
+  const t0 = Date.now();
+  await page.waitForFunction(() => document.querySelectorAll("li[data-id]").length === 2, null, { timeout: 600 });
+  assert.ok(Date.now() - t0 < 600, "gone before Quark answers");
+  await page.getByText("Couldn't remove Monal on the iPad").first().waitFor();
+  await keys.getByRole("button", { name: "Remove Monal on the iPad" }).waitFor();
+  assert.equal(await rows.count(), 3);
+  await control(EMBED, "latency", { ms: 0 });
+
+  const stale = keys.getByRole("button", { name: /^Remove device \d+$/ });
+  await stale.focus();
+  await page.keyboard.press("Enter");
+  await page.getByRole("dialog").getByRole("button", { name: "Remove" }).click();
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Remove Conversations");
+  await keys.getByText("1 device without keys").waitFor({ state: "detached" });
+  await page.waitForFunction(() => document.querySelectorAll("li[data-id]").length === 2);
+  await page.reload();
+  await keys.getByRole("heading", { name: "Encryption keys 2" }).waitFor();
+});
+
+await test("an admin reviews and removes a person's keys", async (page) => {
+  await signIn(page, "luke", "correct horse");
+  await page.getByRole("heading", { level: 1 }).waitFor();
+  await page.goto(`${APP}/people`);
+  await page.getByRole("button", { name: /^grandma/ }).click();
+  const many = page.getByRole("region", { name: /^Encryption keys/ });
+  await many.getByRole("heading", { name: "Encryption keys 41" }).waitFor();
+  const last = many.getByRole("listitem").last();
+  await last.scrollIntoViewIfNeeded();
+  await last.getByRole("button", { name: /^Remove / }).waitFor();
+  await page.getByRole("button", { name: /^grandma/ }).click();
+
+  await page.getByRole("button", { name: /^jo@/ }).click();
+  const keys = page.getByRole("region", { name: /^Encryption keys/ });
+  await keys.getByRole("button", { name: "Remove Dino" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Remove" }).click();
+  await keys.getByText("No encryption keys").waitFor();
+  await page.waitForFunction(() => document.activeElement?.tagName === "H2" && document.activeElement.textContent === "Encryption keys");
+});
+
+await test("phone: encryption keys fit a 320px screen", async (page) => {
+  await signIn(page, "sam", "sam password");
+  const code = page.getByLabel("Fingerprint of Conversations", { exact: true });
+  await code.waitFor();
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  assert.equal(overflow, 0);
+  const lines = await code.evaluate((el) => Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
+  assert.ok(lines === 2 || lines === 4, `the fingerprint wraps by whole groups (${lines} lines)`);
+}, { width: 320 });
 
 await test("an expired session goes to sign-in and comes back", async (page) => {
   await signIn(page, "luke", "correct horse");

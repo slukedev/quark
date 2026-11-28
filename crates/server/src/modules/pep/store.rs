@@ -196,6 +196,24 @@ pub fn delete(c: &Connection, o: &Owner, node: &str) -> rusqlite::Result<bool> {
     Ok(n > 0)
 }
 
+/// A deleted node and who could hear of it, read in the same transaction: its affiliations and
+/// subscriptions go with it.
+#[derive(Debug, Clone)]
+pub struct Deleted {
+    pub node: String,
+    pub cfg: NodeConfig,
+    pub affs: Vec<(String, Affiliation)>,
+    pub subs: Vec<String>,
+}
+
+/// Deletes a node like [`delete`], keeping what the delete notification needs.
+pub fn delete_noting(c: &Connection, o: &Owner, node: &str) -> rusqlite::Result<Option<Deleted>> {
+    let Some(cfg) = self::node(c, o, node)? else { return Ok(None) };
+    let (affs, subs) = (affiliations(c, o, node)?, subscribers(c, o, node)?);
+    delete(c, o, node)?;
+    Ok(Some(Deleted { node: node.to_string(), cfg, affs, subs }))
+}
+
 /// Stores an item (replacing one with the same id, which then counts as newest) and keeps only
 /// the newest `keep`, returning the ids of those dropped.
 pub fn put_item(c: &Connection, o: &Owner, node: &str, it: &Item, keep: u32) -> rusqlite::Result<Vec<String>> {

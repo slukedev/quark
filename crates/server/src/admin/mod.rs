@@ -204,7 +204,7 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
         Err(e) => return Err(e),
     }
     let mut raw = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw);
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut raw);
     let token = hex::encode(raw);
     write_private(&path, format!("{token}\n").as_bytes())?;
     tracing::info!(path = %path.display(), "created the admin API token");

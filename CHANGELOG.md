@@ -11,15 +11,52 @@
   becomes an HMAC-SHA256 signed request to the HTTPS gateway in `[push_gateway]` carrying only
   the device token, topic, environment, priority, the app's account label and the message
   count.
-- Per-device rate limits, a cap on devices per account and per other server, expiry of devices
-  unused for `keep_days`, and removal when the gateway answers 410 or another 4xx about the
-  device (not 401, 403, 404, 405, 408, 409, 415 or 429, which are about this server's setup or
-  the moment). Only hashes of the secrets
-  are stored, and tokens and secrets never reach the logs.
+- Per-device push and per-account registration rate limits, caps on devices per account, per
+  other server and from other servers in all, expiry of devices unused for `keep_days`, and
+  removal when the gateway answers 410 or another 4xx about the device (not 401, 403, 404, 405,
+  408, 409, 415 or 429, which are about this server's setup or the moment). Only hashes of the secrets are stored, and tokens and
+  secrets never reach the logs.
+- Publishes are answered from their own tasks, never holding up the link they came in on, with
+  bounds on how many run and how many wait for the gateway. One kept-alive HTTPS client, tight
+  timeouts, capped answer reads, one more try for a 502/503/504 or a failed connection, no retry
+  for other 4xx, `Retry-After` honoured, and a growing rest for a gateway that keeps failing.
+- `push_gateway.url` must be `https://`, or plain `http://` to a loopback address only.
 - `pushServer.federated` lets accounts on other servers register too.
-- The admin snapshot adds `pushHost` and `pushDevices`. `settings.set` keeps `pushServer` as it
-  was when the settings sent leave it out (Gluon's `ChatSettings` has no such field).
+- The admin snapshot adds `pushHost`, `pushDevices` and `pushGateway` (whether `[push_gateway]`
+  is set, never its values). `settings.set` keeps `pushServer` as it was when the settings sent
+  leave it out (Gluon's `ChatSettings` has no such field), and fills in fields it leaves out.
 - New environment override: `QUARK_PUSH_GATEWAY_SECRET`.
+
+### OMEMO
+
+- `account.omemo` lists an account's OMEMO devices, legacy and OMEMO 2, with labels and identity
+  key fingerprints; `account.omemo.remove` takes one out of both device lists and deletes its
+  bundles, with the notifications a client would cause (docs/admin-api.md). Admins use them for
+  any account, members in the dashboard for their own.
+- Asking a single-item node for item `current` finds its item whatever id the publisher gave it,
+  so OMEMO 2 clients read device lists that other clients published without that id.
+- Legacy OMEMO keeps one node per device, so an account whose apps were reinstalled over the
+  years could reach the limit of 512 nodes and then fail to save bookmarks or an avatar. Now,
+  only at that limit, the bundle node of a device no longer in the device list that was updated
+  longest ago is deleted to make room, with the usual delete notification. The OMEMO 2 bundles
+  node does the same when full: the oldest bundle of an unlisted device goes, instead of
+  the new one being refused. Bundles of listed devices are never removed.
+
+### Fixes
+
+- In group chats, OMEMO 2 messages without a fallback body count as messages: they are no longer
+  dropped quietly over the rate limit like chat states, and visitors without a voice hear why.
+- A stanza dropped for bad addresses is logged by name only, never with its content.
+- On a server with several domains, a domain's admin could name an address on another domain
+  in the dashboard by writing it as `user@other/x@theirs` (to send a message as that user, or to
+  destroy a group chat there). Addresses are now read the way the commands read them.
+- A node's delete notification goes to the subscribers it had at the moment it was deleted.
+- Upload slots and invite links name the port of Quark's own HTTPS listener (`listen.https`, or
+  `http.tls`) when clients reach it directly, as the plain-HTTP redirect already did. They used
+  to say `https://<domain>` on port 443, so with nothing listening there every upload hung until
+  the client timed out. Behind a TCP proxy (`listen.proxy_protocol`, Fly.io) links stay on 443.
+- Without a TLS listener of its own or `http.public_url`, Quark says at startup that links
+  assume a TLS proxy on port 443.
 
 ## 0.3.0 - 2026-11-28
 

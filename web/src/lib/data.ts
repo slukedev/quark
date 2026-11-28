@@ -1,10 +1,10 @@
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import useSWR, { mutate as globalMutate, type SWRConfiguration } from "swr";
 import { ApiError, call, type Cmd, type Commands } from "./api";
 import { transport } from "./session";
 import { KEYS, local } from "./storage";
 import { TrafficHistory } from "./traffic";
-import type { HostSnapshot, Settings, Snapshot } from "./types";
+import type { HostSnapshot, OmemoDevice, Settings, Snapshot } from "./types";
 
 export const POLL_MS = 5000;
 
@@ -175,4 +175,38 @@ export function saveSettings(host: string, patch: Patch): Promise<{ notes: strin
       throw e;
     },
   );
+}
+
+const NONE: ReadonlySet<number> = new Set();
+
+/**
+ * One account's encryption keys. `remove` takes the device off the screen at once and puts it back if the server
+ * refuses; a device that is already gone counts as removed.
+ */
+export function useOmemo(jid: string) {
+  const q = useCmd("account.omemo", { jid }, { keepPreviousData: false });
+  const [gone, setGone] = useState(NONE);
+  const { mutate } = q;
+  const devices = useMemo<OmemoDevice[] | undefined>(() => (gone.size ? q.data?.devices.filter((d) => !gone.has(d.id)) : q.data?.devices), [q.data, gone]);
+
+  const remove = useCallback(
+    async (id: number) => {
+      setGone((g) => new Set(g).add(id));
+      try {
+        await call(transport(), "account.omemo.remove", { jid, id }).catch((e: unknown) => {
+          if (!(e instanceof ApiError && e.code === "not_found")) throw e;
+        });
+        await mutate((cur) => cur && { devices: cur.devices.filter((d) => d.id !== id) }, { revalidate: true });
+      } finally {
+        setGone((g) => {
+          const next = new Set(g);
+          next.delete(id);
+          return next.size ? next : NONE;
+        });
+      }
+    },
+    [jid, mutate],
+  );
+
+  return { devices, error: q.error, retry: () => void mutate(), remove };
 }

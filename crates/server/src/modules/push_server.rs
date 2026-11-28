@@ -10,23 +10,28 @@
 //! A publish counts when it comes from the registering account's domain and carries the secret.
 //! What reaches the gateway is the token, the app's topic and environment, the priority, the
 //! account label the app chose and the message count: no sender, no text. The request is signed
-//! with HMAC-SHA256, and a gateway answer of 410 (the token is dead), or another 4xx about the
-//! device, removes the node.
+//! with HMAC-SHA256, and a gateway answer of 410 (the token is dead) removes the node.
+//!
+//! Publishes never hold up the link they came in on: each is answered from a task of its own,
+//! with a bound on how many run at once and on how many wait for the gateway.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use quark_core::stanza::{error_reply, iq_result, IqType};
 use quark_core::{ns, Condition, Element, ErrorType, Jid, StanzaError};
-use rand::RngCore;
+use rand::Rng;
+use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 
 use super::forms::Values;
+use super::push::{PRIORITY, PUBLISH_OPTIONS, SUMMARY};
 use super::{Component, Event, Module};
 use crate::config::PushGatewaySection;
 use crate::db::{params, DbError, Migration, OptionalExtension};
@@ -60,21 +65,39 @@ pub static MIGRATION: Migration = Migration {
     CREATE INDEX push_server_nodes_by_used ON push_server_nodes (used);"],
 };
 
-pub const PUBLISH_OPTIONS: &str = "http://jabber.org/protocol/pubsub#publish-options";
-const SUMMARY: &str = "urn:xmpp:push:summary";
-const PRIORITY: &str = "tigase:push:priority:0";
 /// What the gateway signature covers starts with this, so it can't be replayed as anything else.
 pub const SIGNATURE_CONTEXT: &str = "quark-push-v1";
+pub const SIGNATURE_HEADER: &str = "x-quark-signature";
 
 /// Devices registered from one other server at most, so a hostile one can't fill the table.
 const MAX_PER_REMOTE_DOMAIN: i64 = 1000;
-/// Gateway requests in flight at once; more are refused for the publisher to retry.
+/// Devices from all other servers together, since one server can name any number of subdomains.
+const MAX_REMOTE: i64 = 50_000;
+/// Registrations and unregistrations one account may make per minute (in bursts of as many).
+const REGISTRATIONS_PER_MINUTE: u32 = 10;
+/// Rate limit entries kept at once; past this, devices and accounts not yet counted wait.
+const MAX_BUCKETS: usize = 100_000;
+/// Publishes being handled at once; more are refused for the publisher to retry.
+const MAX_PUBLISHING: usize = 1024;
+/// Gateway requests in flight at once. A publish waits up to `QUEUE_WAIT` for its turn.
 const MAX_IN_FLIGHT: usize = 64;
-const GATEWAY_TIMEOUT: Duration = Duration::from_secs(10);
+const QUEUE_WAIT: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const GATEWAY_TIMEOUT: Duration = Duration::from_secs(8);
+const RETRY_AFTER: Duration = Duration::from_millis(250);
+/// What is read of a gateway answer, only so its connection can be used again.
+const MAX_ANSWER_BYTES: usize = 16 * 1024;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// After this many failures in a row the gateway gets a rest, doubling up to `MAX_REST`.
+const FAILURES_BEFORE_REST: u32 = 5;
+const MAX_REST: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(3600);
+const SWEEP_BATCH: i64 = 1000;
 const DAY_MS: i64 = 86_400_000;
 /// A push refreshes a node's `used` time at most this often, to spare the database.
 const TOUCH_EVERY_MS: i64 = 3_600_000;
+const MAX_NODE: usize = 256;
+const MAX_SECRET: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -89,7 +112,7 @@ impl Platform {
             Platform::Fcm => "fcm",
         }
     }
-    fn from_str(s: &str) -> Option<Platform> {
+    fn parse(s: &str) -> Option<Platform> {
         match s {
             "apns" => Some(Platform::Apns),
             "fcm" => Some(Platform::Fcm),
@@ -114,7 +137,7 @@ const COMMANDS: &[(&str, bool, Platform, &str)] = &[
 ];
 
 /// A registered device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Device {
     pub platform: Platform,
     pub token: String,
@@ -123,18 +146,34 @@ pub struct Device {
     pub account: Option<String>,
 }
 
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Device")
+            .field("platform", &self.platform)
+            .field("token", &format_args!("<{} characters>", self.token.len()))
+            .field("topic", &self.topic)
+            .field("environment", &self.environment)
+            .field("account", &self.account)
+            .finish()
+    }
+}
+
 /// One wake-up for the gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wake {
+pub struct Wake<'a> {
     /// Random, so the gateway can drop a replayed request.
     pub id: String,
     pub ts: i64,
-    pub device: Device,
+    pub device: &'a Device,
     pub high: bool,
     pub count: u32,
 }
 
-impl Wake {
+impl<'a> Wake<'a> {
+    fn new(device: &'a Device, high: bool, count: u32) -> Wake<'a> {
+        Wake { id: hex::encode(random(16)), ts: quark_core::time::now_ms(), device, high, count }
+    }
+
     fn priority(&self) -> &'static str {
         if self.high {
             "high"
@@ -146,7 +185,7 @@ impl Wake {
     /// The text the signature covers: every field of the body, one per line, in a fixed order.
     /// None of them can hold a line break, so no two bodies share it.
     pub fn signed_text(&self, key_id: &str) -> String {
-        let d = &self.device;
+        let d = self.device;
         [
             SIGNATURE_CONTEXT,
             key_id,
@@ -164,7 +203,7 @@ impl Wake {
     }
 
     pub fn body(&self, key_id: &str) -> serde_json::Value {
-        let d = &self.device;
+        let d = self.device;
         serde_json::json!({
             "v": 1,
             "key": key_id,
@@ -199,7 +238,7 @@ fn secret_matches(stored: &[u8], given: &str) -> bool {
 
 fn random(bytes: usize) -> Vec<u8> {
     let mut b = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut b);
+    rand::rng().fill_bytes(&mut b);
     b
 }
 
@@ -208,22 +247,32 @@ fn plain(s: &str, max: usize, extra: &[u8]) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
 }
 
-/// Reads and checks a registration form. Errors are sentences for the app's developer.
-fn parse_device(platform: Platform, v: &Values) -> Result<(String, Device), StanzaError> {
-    let bad = |t: &str| StanzaError::bad_request().with_text(t.to_string());
+fn bad(text: &str) -> StanzaError {
+    StanzaError::bad_request().with_text(text.to_string())
+}
+
+/// The device a registration or unregistration names. Errors are sentences for the app's developer.
+fn device_id(platform: Platform, v: &Values) -> Result<String, StanzaError> {
     let get = |k: &str| v.get(k).map(str::trim).filter(|s| !s.is_empty());
-    let device_id =
-        get(platform.device_field()).or_else(|| get("device-id")).ok_or_else(|| bad("Say which device this is ('device-id')."))?;
-    if !plain(device_id, 128, b"._:-") {
+    let id = get(platform.device_field()).or_else(|| get("device-id")).ok_or_else(|| bad("Say which device this is ('device-id')."))?;
+    if !plain(id, 128, b"._:-") {
         return Err(bad("The device id may only hold letters, digits, dots, colons, dashes and underscores (128 at most)."));
     }
+    Ok(id.to_string())
+}
+
+/// Reads and checks a registration form.
+fn parse_device(platform: Platform, v: &Values) -> Result<(String, Device), StanzaError> {
+    let get = |k: &str| v.get(k).map(str::trim).filter(|s| !s.is_empty());
+    let device_id = device_id(platform, v)?;
     let token = get("token").ok_or_else(|| bad("Send the device's push token ('token')."))?;
     let token = match platform {
-        Platform::Apns if plain(token, 200, b"") && token.len() >= 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) => {
+        // 32 bytes today; Apple allows for up to 100.
+        Platform::Apns if (64..=200).contains(&token.len()) && token.len() % 2 == 0 && token.bytes().all(|b| b.is_ascii_hexdigit()) => {
             token.to_ascii_lowercase()
         }
-        Platform::Apns => return Err(bad("An APNs token is hexadecimal.")),
-        Platform::Fcm if plain(token, 4096, b"_:-") => token.to_string(),
+        Platform::Apns => return Err(bad("An APNs token is 64 to 200 hexadecimal characters.")),
+        Platform::Fcm if token.len() >= 32 && plain(token, 4096, b"_:-") => token.to_string(),
         Platform::Fcm => return Err(bad("That isn't an FCM token.")),
     };
     let topic = get("topic").map(str::to_string);
@@ -240,11 +289,11 @@ fn parse_device(platform: Platform, v: &Values) -> Result<(String, Device), Stan
     if account.as_deref().is_some_and(|a| !plain(a, 128, b"._:@+=/-")) {
         return Err(bad("The account label may hold letters, digits and ._:@+=/- (128 at most)."));
     }
-    Ok((device_id.to_string(), Device { platform, token, topic, environment, account }))
+    Ok((device_id, Device { platform, token, topic, environment, account }))
 }
 
 /// What a publish asks for: the node, the secret, the priority and the message count.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct Publish {
     node: String,
     secret: String,
@@ -252,17 +301,23 @@ struct Publish {
     count: u32,
 }
 
+impl std::fmt::Debug for Publish {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Publish").field("node", &self.node).field("high", &self.high).field("count", &self.count).finish_non_exhaustive()
+    }
+}
+
 /// Reads a notification publish (XEP-0357 §7). Anything besides the count and the priority (a
 /// sender, a body) is ignored, never forwarded.
 fn parse_publish(pubsub: &Element) -> Result<Publish, StanzaError> {
     let publish = pubsub.get_child("publish", ns::PUBSUB).ok_or_else(StanzaError::bad_request)?;
-    let node = publish.attr("node").filter(|n| !n.is_empty() && n.len() <= 256).ok_or_else(StanzaError::bad_request)?;
+    let node = publish.attr("node").filter(|n| !n.is_empty() && n.len() <= MAX_NODE).ok_or_else(StanzaError::bad_request)?;
     let secret = pubsub
         .get_child("publish-options", ns::PUBSUB)
         .and_then(|o| o.get_child("x", ns::DATA_FORMS))
         .map(Values::parse)
         .filter(|v| v.form_type() == Some(PUBLISH_OPTIONS))
-        .and_then(|v| v.get("secret").map(str::to_string))
+        .and_then(|v| v.get("secret").filter(|s| s.len() <= MAX_SECRET).map(str::to_string))
         .ok_or_else(|| StanzaError::forbidden().with_text("A push needs the secret from the registration."))?;
     let note = publish.get_child("item", ns::PUBSUB).and_then(|i| i.get_child("notification", ns::PUSH));
     let summary = note.and_then(|n| n.get_child("x", ns::DATA_FORMS)).map(Values::parse).filter(|v| v.form_type() == Some(SUMMARY));
@@ -274,52 +329,35 @@ fn parse_publish(pubsub: &Element) -> Result<Publish, StanzaError> {
 }
 
 /// What the gateway said.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Delivered,
     /// 410: the token will never work again.
     Unregistered,
-    /// Another 4xx about the device (its token, its platform): the wake-up can never work.
+    /// 429, with the wait the gateway asked for.
+    Busy(Option<Duration>),
+    /// Another 4xx: the request itself is wrong (a bad signature, an unknown key), so sending
+    /// it again won't help.
     Refused,
-    /// 429: slow down.
-    Busy,
-    Failed,
+    /// No answer, a timeout or a 5xx. `again` when another try soon may well work: the request
+    /// never got there, or a proxy in front of the gateway stumbled.
+    Down {
+        again: bool,
+    },
 }
 
-/// What a gateway status means for the device. A 4xx says the wake-up can never work, so the node
-/// goes as for a 410, except the ones about this server rather than the device: a wrong secret or
-/// clock (401), a firewall (403), a wrong URL (404, 405), a timeout (408), a replay (409), a body
-/// the gateway doesn't take (415) and slow down (429). Removing nodes over those would remove every
-/// device for one setup mistake.
-fn outcome(status: reqwest::StatusCode) -> Outcome {
-    match status.as_u16() {
-        200..=299 => Outcome::Delivered,
-        410 => Outcome::Unregistered,
-        429 => Outcome::Busy,
-        401 | 403 | 404 | 405 | 408 | 409 | 415 => Outcome::Failed,
-        400..=499 => Outcome::Refused,
-        _ => Outcome::Failed,
-    }
-}
-
-/// Per-node token buckets: (tokens left, when last counted).
+/// Per-key token buckets: (tokens left, when last counted).
 type Buckets = HashMap<(String, String), (f64, i64)>;
 
-struct State {
-    buckets: Mutex<Buckets>,
-    in_flight: Arc<tokio::sync::Semaphore>,
-    /// The gateway client, and whether it may use plain HTTP (a test gateway on this machine).
-    client: Mutex<Option<(bool, reqwest::Client)>>,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        State { buckets: Mutex::default(), in_flight: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)), client: Mutex::default() }
-    }
-}
-
-/// Takes one push from the node's bucket, which holds `per_minute` and refills at that rate.
+/// Takes one from the bucket for `key`, which holds `per_minute` and refills at that rate. A
+/// bucket untouched for a minute is full again, the same as none, so those make room for new ones.
 fn take(buckets: &mut Buckets, key: (String, String), per_minute: u32, now: i64) -> bool {
+    if buckets.len() >= MAX_BUCKETS && !buckets.contains_key(&key) {
+        buckets.retain(|_, (_, at)| now - *at < 60_000);
+        if buckets.len() >= MAX_BUCKETS {
+            return false;
+        }
+    }
     let cap = f64::from(per_minute);
     let (tokens, at) = buckets.entry(key).or_insert((cap, now));
     let elapsed = (now - *at).max(0) as f64;
@@ -333,58 +371,167 @@ fn take(buckets: &mut Buckets, key: (String, String), per_minute: u32, now: i64)
     }
 }
 
-fn client(srv: &Server, url: &str) -> Result<reqwest::Client, reqwest::Error> {
-    let local = crate::config::local_test_url(url);
-    let st = srv.ext::<State>();
-    let mut slot = st.client.lock();
-    if let Some((l, c)) = &*slot {
-        if *l == local {
-            return Ok(c.clone());
-        }
-    }
-    let c = reqwest::Client::builder()
-        .user_agent(concat!("quark/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(GATEWAY_TIMEOUT)
-        .https_only(!local)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    *slot = Some((local, c.clone()));
-    Ok(c)
+/// Gives a gateway that keeps failing a rest, so a long outage costs each push a quick refusal
+/// rather than a connection attempt.
+#[derive(Debug, Default)]
+struct Breaker {
+    failures: u32,
+    resting_until: Option<Instant>,
 }
 
-async fn send(srv: &Server, gw: &PushGatewaySection, wake: &Wake) -> Outcome {
-    let Some((url, key_id, secret)) = gw.target() else { return Outcome::Failed };
-    let c = match client(srv, url) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "couldn't set up the push gateway client");
-            return Outcome::Failed;
+impl Breaker {
+    fn resting(&self, now: Instant) -> bool {
+        self.resting_until.is_some_and(|t| now < t)
+    }
+
+    fn note(&mut self, outcome: Outcome, now: Instant) {
+        match outcome {
+            Outcome::Down { .. } => {
+                self.failures = self.failures.saturating_add(1);
+                if let Some(over) = self.failures.checked_sub(FAILURES_BEFORE_REST) {
+                    let rest = (Duration::from_secs(1) * 2u32.pow(over.min(6))).min(MAX_REST);
+                    self.resting_until = Some(now + rest);
+                }
+            }
+            Outcome::Busy(Some(wait)) => {
+                let until = now + wait.min(MAX_REST);
+                self.resting_until = Some(self.resting_until.map_or(until, |t| t.max(until)));
+            }
+            Outcome::Busy(None) => {}
+            Outcome::Delivered | Outcome::Unregistered | Outcome::Refused => *self = Breaker::default(),
         }
-    };
-    let body = wake.body(key_id).to_string();
+    }
+}
+
+struct State {
+    pushes: Mutex<Buckets>,
+    registrations: Mutex<Buckets>,
+    publishing: Arc<Semaphore>,
+    in_flight: Semaphore,
+    breaker: Mutex<Breaker>,
+    https: OnceLock<reqwest::Client>,
+    loopback: OnceLock<reqwest::Client>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            pushes: Mutex::default(),
+            registrations: Mutex::default(),
+            publishing: Arc::new(Semaphore::new(MAX_PUBLISHING)),
+            in_flight: Semaphore::new(MAX_IN_FLIGHT),
+            breaker: Mutex::default(),
+            https: OnceLock::new(),
+            loopback: OnceLock::new(),
+        }
+    }
+}
+
+impl State {
+    /// One client for every gateway request, so connections are kept and reused.
+    fn client(&self, plain_http: bool) -> Result<reqwest::Client, reqwest::Error> {
+        let slot = if plain_http { &self.loopback } else { &self.https };
+        if let Some(c) = slot.get() {
+            return Ok(c.clone());
+        }
+        let c = reqwest::Client::builder()
+            .user_agent(concat!("quark/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(GATEWAY_TIMEOUT)
+            .https_only(!plain_http)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(slot.get_or_init(|| c).clone())
+    }
+}
+
+/// One request to the gateway.
+async fn post(c: &reqwest::Client, url: &str, key_id: &str, secret: &str, wake: &Wake<'_>) -> Outcome {
     let r = c
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header("x-quark-signature", signature(secret, &wake.signed_text(key_id)))
-        .body(body)
+        .header(SIGNATURE_HEADER, signature(secret, &wake.signed_text(key_id)))
+        .body(wake.body(key_id).to_string())
         .send()
         .await;
-    match r {
-        Ok(r) => {
-            let o = outcome(r.status());
-            let platform = wake.device.platform.as_str();
-            match o {
-                Outcome::Refused => tracing::warn!(status = %r.status(), platform, "the push gateway refused a device for good"),
-                Outcome::Failed => tracing::warn!(status = %r.status(), platform, "the push gateway refused a wake-up"),
-                _ => {}
-            }
-            o
-        }
+    let mut r = match r {
+        Ok(r) => r,
         Err(e) => {
+            let again = e.is_connect();
             tracing::warn!(error = %e.without_url(), "couldn't reach the push gateway");
-            Outcome::Failed
+            return Outcome::Down { again };
         }
+    };
+    let status = r.status();
+    let wait = r
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
+    // Reading a small answer to its end lets the connection serve the next request.
+    if r.content_length().is_none_or(|n| n <= MAX_ANSWER_BYTES as u64) {
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+            let mut left = MAX_ANSWER_BYTES;
+            while let Ok(Some(chunk)) = r.chunk().await {
+                let Some(l) = left.checked_sub(chunk.len()) else { break };
+                left = l;
+            }
+        })
+        .await;
+    }
+    match status {
+        s if s.is_success() => Outcome::Delivered,
+        StatusCode::GONE => Outcome::Unregistered,
+        StatusCode::TOO_MANY_REQUESTS => Outcome::Busy(wait),
+        s if s.is_server_error() => {
+            tracing::warn!(status = %s, "the push gateway failed");
+            Outcome::Down { again: matches!(s, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT) }
+        }
+        s if refuses_the_device(s) => {
+            tracing::warn!(status = %s, "the push gateway refused a device for good");
+            Outcome::Unregistered
+        }
+        s => {
+            tracing::warn!(status = %s, "the push gateway refused a wake-up");
+            Outcome::Refused
+        }
+    }
+}
+
+/// A 4xx about the device (its token, its platform) means its wake-ups can never work, so its node
+/// goes as for a 410. Not the ones about this server rather than the device: a wrong secret or
+/// clock (401), a firewall (403), a wrong URL (404, 405), a timeout (408), a replay (409), a body
+/// the gateway doesn't take (415), a version it doesn't speak (501 is a 5xx anyway) and slow down
+/// (429). Removing nodes over those would remove every device for one setup mistake.
+fn refuses_the_device(status: StatusCode) -> bool {
+    status.is_client_error() && !matches!(status.as_u16(), 401 | 403 | 404 | 405 | 408 | 409 | 415 | 429)
+}
+
+/// Sends a wake-up for `device`, trying once more after a moment when that may help. The second
+/// try is a new request (its own id and time), so the gateway's replay check lets it through.
+async fn deliver(st: &State, gw: &PushGatewaySection, device: &Device, high: bool, count: u32) -> Outcome {
+    let Some((url, key_id, secret)) = gw.target() else { return Outcome::Refused };
+    let c = match st.client(gw.plain_http()) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e.without_url(), "couldn't set up the push gateway client");
+            return Outcome::Down { again: false };
+        }
+    };
+    let mut tried = false;
+    loop {
+        let outcome = post(&c, url, key_id, secret, &Wake::new(device, high, count)).await;
+        let again = {
+            let mut b = st.breaker.lock();
+            b.note(outcome, Instant::now());
+            !tried && outcome == (Outcome::Down { again: true }) && !b.resting(Instant::now())
+        };
+        if !again {
+            return outcome;
+        }
+        tried = true;
+        tokio::time::sleep(RETRY_AFTER).await;
     }
 }
 
@@ -397,23 +544,43 @@ fn wait(condition: Condition, text: &str) -> StanzaError {
     StanzaError::new(condition).with_type(ErrorType::Wait).with_text(text.to_string())
 }
 
-/// Removes devices nobody registered or pushed to for `keep_days`. Returns how many went.
+/// Removes devices nobody registered or pushed to for `keep_days`, a batch at a time so other
+/// writes never wait long. Returns how many went.
 pub async fn sweep(srv: &Arc<Server>, now: i64) -> usize {
     let cutoff = now - i64::from(srv.config().push_gateway.keep_days) * DAY_MS;
-    let gone = srv.db.write(move |t| t.execute("DELETE FROM push_server_nodes WHERE used < ?1", [cutoff])).await;
-    srv.ext::<State>().buckets.lock().retain(|_, (_, at)| now - *at < 10 * 60_000);
-    match gone {
-        Ok(n) => {
-            if n > 0 {
-                tracing::info!(removed = n, "forgot push devices that went unused");
+    let st = srv.ext::<State>();
+    for b in [&st.pushes, &st.registrations] {
+        b.lock().retain(|_, (_, at)| now - *at < 60_000);
+    }
+    let mut removed = 0;
+    loop {
+        let gone = srv
+            .db
+            .write(move |t| {
+                t.execute(
+                    "DELETE FROM push_server_nodes WHERE (service, node) IN
+                     (SELECT service, node FROM push_server_nodes WHERE used < ?1 LIMIT ?2)",
+                    params![cutoff, SWEEP_BATCH],
+                )
+            })
+            .await;
+        match gone {
+            Ok(n) => {
+                removed += n;
+                if (n as i64) < SWEEP_BATCH {
+                    break;
+                }
             }
-            n
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "push device expiry failed");
-            0
+            Err(e) => {
+                tracing::warn!(error = %e, "push device expiry failed");
+                break;
+            }
         }
     }
+    if removed > 0 {
+        tracing::info!(removed, "forgot push devices that went unused");
+    }
+    removed
 }
 
 /// Devices registered with `service`, for the admin snapshot.
@@ -462,11 +629,16 @@ impl Module for PushServer {
     }
 
     fn start(&self, srv: &Arc<Server>) {
+        let mut shutdown = srv.shutdown_signal();
         let srv = Arc::downgrade(srv);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(SWEEP_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = shutdown.changed() => return,
+                }
                 let Some(srv) = srv.upgrade() else { return };
                 sweep(&srv, quark_core::time::now_ms()).await;
             }
@@ -518,9 +690,13 @@ impl Component for Service {
             (ns::PING, "ping", IqType::Get) => Ok(None),
             (ns::COMMANDS, "command", IqType::Set) => self.command(srv, &from, &payload).await.map(Some),
             (ns::PUBSUB, "pubsub", IqType::Set) => {
+                let Ok(permit) = srv.ext::<State>().publishing.clone().try_acquire_owned() else {
+                    return reply(srv, &iq, Err(wait(Condition::ResourceConstraint, "The push server is busy; try again shortly."))).await;
+                };
                 // The gateway may take seconds; the link this came in on mustn't wait for it.
                 let (srv, service, host) = (srv.clone(), self.domain.clone(), self.host.clone());
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let r = publish(&srv, &service, &host, &from, &payload).await.map(|()| None);
                     reply(&srv, &iq, r).await;
                 });
@@ -612,12 +788,11 @@ impl Service {
             "execute" | "complete" | "next" => {}
             _ => return Err(StanzaError::bad_request()),
         }
-        let settings = self.host.settings();
         let owner = from.to_bare();
         if owner.node().is_none() {
             return Err(StanzaError::forbidden().with_text("Devices are registered by accounts."));
         }
-        if owner.domain() != self.host.domain && !settings.push_server.federated {
+        if owner.domain() != self.host.domain && !self.host.settings().push_server.federated {
             return Err(StanzaError::forbidden().with_text(format!("Only accounts on {} can register devices here.", self.host.domain)));
         }
         let gw = srv.config().push_gateway.clone();
@@ -639,34 +814,54 @@ impl Service {
             return Ok(done("executing").child(f));
         };
         let values = Values::parse(x);
-        let (h, o, od, p) = (self.domain.clone(), owner.to_string(), owner.domain().to_string(), platform.as_str());
-        if !register {
-            let device = values
-                .get(platform.device_field())
-                .or_else(|| values.get("device-id"))
-                .map(str::trim)
-                .filter(|d| !d.is_empty())
-                .ok_or_else(|| StanzaError::bad_request().with_text("Say which device to unregister ('device-id')."))?
-                .to_string();
-            let n = srv
-                .db
-                .write(move |t| {
-                    t.execute(
-                        "DELETE FROM push_server_nodes WHERE service = ?1 AND owner = ?2 AND platform = ?3 AND device = ?4",
-                        params![h, o, p, device],
-                    )
-                })
-                .await
-                .map_err(db_error)?;
-            if n == 0 {
-                return Err(StanzaError::item_not_found().with_text("That device isn't registered."));
-            }
-            return Ok(done("completed"));
+        let device = if register { parse_device(platform, &values).map(Some)? } else { None };
+        let device_id = match &device {
+            Some((id, _)) => id.clone(),
+            None => device_id(platform, &values)?,
+        };
+        let key = (self.domain.clone(), owner.to_string());
+        if !take(&mut srv.ext::<State>().registrations.lock(), key, REGISTRATIONS_PER_MINUTE, quark_core::time::now_ms()) {
+            return Err(wait(Condition::ResourceConstraint, "Too many registrations from this account; try again in a minute."));
         }
-        let (device_id, dev) = parse_device(platform, &values)?;
+        let Some((_, dev)) = device else {
+            self.unregister(srv, &owner, platform, device_id).await?;
+            return Ok(done("completed"));
+        };
+        let (node, secret) = self.register(srv, &owner, device_id, dev, gw.max_devices).await?;
+        let form = Element::new("x", ns::DATA_FORMS)
+            .attr_set("type", "result")
+            .child(field("jid", "jid-single", Some(&self.domain)))
+            .child(field("node", "text-single", Some(&node)))
+            .child(field("secret", "text-private", Some(&secret)));
+        Ok(done("completed").child(form))
+    }
+
+    async fn unregister(&self, srv: &Server, owner: &Jid, platform: Platform, device: String) -> Result<(), StanzaError> {
+        let (h, o, p) = (self.domain.clone(), owner.to_string(), platform.as_str());
+        let n = srv
+            .db
+            .write(move |t| {
+                t.execute(
+                    "DELETE FROM push_server_nodes WHERE service = ?1 AND owner = ?2 AND platform = ?3 AND device = ?4",
+                    params![h, o, p, device],
+                )
+            })
+            .await
+            .map_err(db_error)?;
+        if n == 0 {
+            return Err(StanzaError::item_not_found().with_text("That device isn't registered."));
+        }
+        Ok(())
+    }
+
+    /// Stores the device under its node (kept from an earlier registration, or new) with a new
+    /// secret, and returns both. One transaction, so registrations racing each other end up as
+    /// one row per device.
+    async fn register(&self, srv: &Server, owner: &Jid, device_id: String, dev: Device, max: u32) -> Result<(String, String), StanzaError> {
         let secret = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, random(32));
         let (fresh, secret_hash, now) = (hex::encode(random(16)), hash(&secret), quark_core::time::now_ms());
-        let (max, remote) = (i64::from(gw.max_devices), owner.domain() != self.host.domain);
+        let (h, o, od, here) = (self.domain.clone(), owner.to_string(), owner.domain().to_string(), self.host.domain.clone());
+        let p = dev.platform.as_str();
         let saved = srv
             .db
             .write(move |t| {
@@ -674,11 +869,13 @@ impl Service {
                     .prepare_cached("SELECT node FROM push_server_nodes WHERE service = ?1 AND owner = ?2 AND platform = ?3 AND device = ?4")?
                     .query_row(params![h, o, p, device_id], |r| r.get(0))
                     .optional()?;
-                if existing.is_none() && remote {
-                    let n: i64 = t
-                        .prepare_cached("SELECT COUNT(*) FROM push_server_nodes WHERE service = ?1 AND owner_domain = ?2")?
-                        .query_row(params![h, od], |r| r.get(0))?;
-                    if n >= MAX_PER_REMOTE_DOMAIN {
+                if existing.is_none() && od != here {
+                    let count = |sql: &str, other: &str| {
+                        t.prepare_cached(sql)?.query_row(params![h, other], |r| r.get::<_, i64>(0))
+                    };
+                    let from_there = count("SELECT COUNT(*) FROM push_server_nodes WHERE service = ?1 AND owner_domain = ?2", &od)?;
+                    let from_all = count("SELECT COUNT(*) FROM push_server_nodes WHERE service = ?1 AND owner_domain != ?2", &here)?;
+                    if from_there >= MAX_PER_REMOTE_DOMAIN || from_all >= MAX_REMOTE {
                         return Ok(None);
                     }
                 }
@@ -691,15 +888,15 @@ impl Service {
                 t.execute(
                     "INSERT INTO push_server_nodes (service, node, owner, owner_domain, platform, device, token, topic, environment, account, secret_hash, created, used)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
-                     ON CONFLICT(service, node) DO UPDATE SET token = excluded.token, topic = excluded.topic, environment = excluded.environment,
-                       account = excluded.account, secret_hash = excluded.secret_hash, used = excluded.used",
+                     ON CONFLICT(service, owner, platform, device) DO UPDATE SET token = excluded.token, topic = excluded.topic,
+                       environment = excluded.environment, account = excluded.account, secret_hash = excluded.secret_hash, used = excluded.used",
                     params![h, node, o, od, p, device_id, dev.token, dev.topic, dev.environment, dev.account, secret_hash, now],
                 )?;
-                // The account's least recently used devices beyond the cap go.
+                // The account's least recently used devices beyond the cap go, never this one.
                 t.execute(
                     "DELETE FROM push_server_nodes WHERE service = ?1 AND owner = ?2 AND node NOT IN
-                     (SELECT node FROM push_server_nodes WHERE service = ?1 AND owner = ?2 ORDER BY used DESC, node LIMIT ?3)",
-                    params![h, o, max],
+                     (SELECT node FROM push_server_nodes WHERE service = ?1 AND owner = ?2 ORDER BY node = ?4 DESC, used DESC, node LIMIT ?3)",
+                    params![h, o, i64::from(max), node],
                 )?;
                 Ok(Some(node))
             })
@@ -708,12 +905,7 @@ impl Service {
         let Some(node) = saved else {
             return Err(wait(Condition::ResourceConstraint, "Too many devices from your server are registered here."));
         };
-        let form = Element::new("x", ns::DATA_FORMS)
-            .attr_set("type", "result")
-            .child(field("jid", "jid-single", Some(&self.domain)))
-            .child(field("node", "text-single", Some(&node)))
-            .child(field("secret", "text-private", Some(&secret)));
-        Ok(done("completed").child(form))
+        Ok((node, secret))
     }
 }
 
@@ -754,10 +946,11 @@ async fn publish(srv: &Arc<Server>, service: &str, host: &Host, from: &Jid, pubs
         .await
         .map_err(db_error)?
         .and_then(|(owner_domain, secret_hash, platform, token, topic, environment, account, used)| {
-            let platform = Platform::from_str(&platform)?;
+            let platform = Platform::parse(&platform)?;
             Some(Target { owner_domain, secret_hash, device: Device { platform, token, topic, environment, account }, used })
         });
-    // Another server's publish to a node it doesn't own looks like one to no node at all.
+    // `from` is the address the link this came in on proved (or this server's own), so another
+    // server's publish to a node it doesn't own looks like one to no node at all.
     let federated = host.settings().push_server.federated;
     let gone = || StanzaError::item_not_found().with_text("There's no such push node.");
     let Some(t) = target.filter(|t| t.owner_domain == from.domain() && (federated || t.owner_domain == host.domain)) else {
@@ -770,41 +963,49 @@ async fn publish(srv: &Arc<Server>, service: &str, host: &Host, from: &Jid, pubs
     if gw.target().is_none() {
         return Err(wait(Condition::ServiceUnavailable, "This push server has no gateway set up."));
     }
-    let now = quark_core::time::now_ms();
     let st = srv.ext::<State>();
-    if !take(&mut st.buckets.lock(), (service.to_string(), p.node.clone()), gw.pushes_per_minute, now) {
+    let unreachable = || wait(Condition::InternalServerError, "The push gateway couldn't be reached; try again later.");
+    if st.breaker.lock().resting(Instant::now()) {
+        return Err(unreachable());
+    }
+    let now = quark_core::time::now_ms();
+    if !take(&mut st.pushes.lock(), (service.to_string(), p.node.clone()), gw.pushes_per_minute, now) {
         return Err(wait(Condition::ResourceConstraint, "Too many pushes to this device; try again in a minute."));
     }
-    let Ok(_permit) = st.in_flight.clone().try_acquire_owned() else {
-        return Err(wait(Condition::ResourceConstraint, "The push server is busy; try again shortly."));
+    let busy = || wait(Condition::ResourceConstraint, "The push gateway is busy; try again shortly.");
+    let Ok(Ok(_turn)) = tokio::time::timeout(QUEUE_WAIT, st.in_flight.acquire()).await else {
+        return Err(busy());
     };
-    let wake = Wake { id: hex::encode(random(16)), ts: now, device: t.device, high: p.high, count: p.count };
-    let (s, n) = (service.to_string(), p.node);
-    match send(srv, &gw, &wake).await {
+    let (s, n, token) = (service.to_string(), p.node, t.device.token.clone());
+    match deliver(&st, &gw, &t.device, p.high, p.count).await {
         Outcome::Delivered => {
             if now - t.used > TOUCH_EVERY_MS {
-                if let Err(e) = srv
+                let touched = srv
                     .db
                     .write(move |tx| {
                         tx.execute("UPDATE push_server_nodes SET used = ?3 WHERE service = ?1 AND node = ?2", params![s, n, now])
                     })
-                    .await
-                {
+                    .await;
+                if let Err(e) = touched {
                     tracing::warn!(error = %e, "couldn't note a push device's use");
                 }
             }
             Ok(())
         }
-        Outcome::Unregistered | Outcome::Refused => {
-            tracing::info!(owner_domain = %t.owner_domain, "the push gateway says a device can't be woken; removing its node");
+        Outcome::Unregistered => {
+            tracing::info!(owner_domain = %t.owner_domain, "the push gateway says a device token is dead; removing its node");
+            // Only while it still holds that token: the device may have registered a new one meanwhile.
             srv.db
-                .write(move |tx| tx.execute("DELETE FROM push_server_nodes WHERE service = ?1 AND node = ?2", params![s, n]))
+                .write(move |tx| {
+                    tx.execute("DELETE FROM push_server_nodes WHERE service = ?1 AND node = ?2 AND token = ?3", params![s, n, token])
+                })
                 .await
                 .map_err(db_error)?;
             Err(gone())
         }
-        Outcome::Busy => Err(wait(Condition::ResourceConstraint, "The push gateway is busy; try again shortly.")),
-        Outcome::Failed => Err(wait(Condition::InternalServerError, "The push gateway couldn't be reached; try again later.")),
+        Outcome::Busy(_) => Err(busy()),
+        Outcome::Refused => Err(wait(Condition::InternalServerError, "The push gateway refused the wake-up; try again later.")),
+        Outcome::Down { .. } => Err(unreachable()),
     }
 }
 
@@ -845,20 +1046,36 @@ mod tests {
         assert_eq!(d.account.as_deref(), Some("acct-1"));
         let (_, d) = parse_device(Platform::Apns, &form(&[("device-id", "x"), ("token", TOKEN)])).unwrap();
         assert_eq!(d.environment.as_deref(), Some("production"));
-        let (id, d) = parse_device(Platform::Fcm, &form(&[("android-id", "92afd7a91cdba9a0"), ("token", "eeDX:APA91b-x_y")])).unwrap();
+        let fcm = "eeDX:APA91bHun4MxP5egoKMwt2KZFBaFUH-1RYqx";
+        let (id, d) = parse_device(Platform::Fcm, &form(&[("android-id", "92afd7a91cdba9a0"), ("token", fcm)])).unwrap();
         assert_eq!((id.as_str(), d.environment), ("92afd7a91cdba9a0", None));
 
+        let long_hex = "ab".repeat(101);
+        let odd_hex = &TOKEN[1..];
+        let long_id = "d".repeat(129);
+        let long_label = "a".repeat(129);
+        let long_topic = format!("com.{}", "x".repeat(252));
         for bad in [
             form(&[("token", TOKEN)]),
             form(&[("device-id", "x")]),
             form(&[("device-id", "x"), ("token", "../../3/device")]),
             form(&[("device-id", "x"), ("token", "abc")]),
+            form(&[("device-id", "x"), ("token", &"ab".repeat(16))]),
+            form(&[("device-id", "x"), ("token", &long_hex)]),
+            form(&[("device-id", "x"), ("token", odd_hex)]),
             form(&[("device-id", "a b"), ("token", TOKEN)]),
+            form(&[("device-id", &long_id), ("token", TOKEN)]),
             form(&[("device-id", "x"), ("token", TOKEN), ("environment", "staging")]),
             form(&[("device-id", "x"), ("token", TOKEN), ("account", "line\nbreak")]),
+            form(&[("device-id", "x"), ("token", TOKEN), ("account", &long_label)]),
             form(&[("device-id", "x"), ("token", TOKEN), ("topic", "a b")]),
+            form(&[("device-id", "x"), ("token", TOKEN), ("topic", &long_topic)]),
         ] {
             assert!(parse_device(Platform::Apns, &bad).is_err(), "{bad:?}");
+        }
+        let huge = "a".repeat(4097);
+        for bad in ["short:token", "has space in it but is long enough to pass", huge.as_str()] {
+            assert!(parse_device(Platform::Fcm, &form(&[("device-id", "x"), ("token", bad)])).is_err(), "{bad}");
         }
     }
 
@@ -872,9 +1089,10 @@ mod tests {
             <priority xmlns='tigase:push:priority:0'>normal</priority></notification></item></publish>\
             <publish-options><x xmlns='jabber:x:data' type='submit'>\
             <field var='FORM_TYPE'><value>http://jabber.org/protocol/pubsub#publish-options</value></field>\
-            <field var='secret'><value>s3</value></field></x></publish-options></pubsub>"))
+            <field var='secret'><value>s3cr3t-value</value></field></x></publish-options></pubsub>"))
         .unwrap();
-        assert_eq!(p, Publish { node: "n1".into(), secret: "s3".into(), high: false, count: 3 });
+        assert_eq!(p, Publish { node: "n1".into(), secret: "s3cr3t-value".into(), high: false, count: 3 });
+        assert!(!format!("{p:?}").contains("s3cr3t-value"), "the secret stays out of logs");
 
         // ejabberd and Prosody without the priority tag: an alert, one message.
         let p = parse_publish(&el("<pubsub xmlns='http://jabber.org/protocol/pubsub'><publish node='n1'><item>\
@@ -889,6 +1107,8 @@ mod tests {
         assert_eq!(parse_publish(&no_secret).unwrap_err().condition, Condition::Forbidden);
         let no_node = el("<pubsub xmlns='http://jabber.org/protocol/pubsub'><publish/></pubsub>");
         assert_eq!(parse_publish(&no_node).unwrap_err().condition, Condition::BadRequest);
+        let long_node = el(&format!("<pubsub xmlns='http://jabber.org/protocol/pubsub'><publish node='{}'/></pubsub>", "n".repeat(257)));
+        assert_eq!(parse_publish(&long_node).unwrap_err().condition, Condition::BadRequest);
     }
 
     #[test]
@@ -902,19 +1122,14 @@ mod tests {
 
     #[test]
     fn the_signature_covers_every_field() {
-        let w = Wake {
-            id: "00ff".into(),
-            ts: 1_700_000_000_000,
-            device: Device {
-                platform: Platform::Apns,
-                token: "ab".repeat(32),
-                topic: Some("dev.xenia.matrix".into()),
-                environment: Some("production".into()),
-                account: Some("acct-1".into()),
-            },
-            high: true,
-            count: 2,
+        let device = Device {
+            platform: Platform::Apns,
+            token: "ab".repeat(32),
+            topic: Some("dev.xenia.matrix".into()),
+            environment: Some("production".into()),
+            account: Some("acct-1".into()),
         };
+        let w = Wake { id: "00ff".into(), ts: 1_700_000_000_000, device: &device, high: true, count: 2 };
         assert_eq!(
             w.signed_text("k1"),
             format!("quark-push-v1\nk1\n00ff\n1700000000000\napns\n{}\ndev.xenia.matrix\nproduction\nhigh\nacct-1\n2", "ab".repeat(32))
@@ -931,21 +1146,9 @@ mod tests {
         let mut other = w.clone();
         other.high = false;
         assert_ne!(signature("s", &w.signed_text("k1")), signature("s", &other.signed_text("k1")));
-    }
-
-    #[test]
-    fn gateway_answers_about_the_device_remove_it_and_the_rest_are_retried() {
-        let o = |s: u16| outcome(reqwest::StatusCode::from_u16(s).unwrap());
-        assert_eq!(o(200), Outcome::Delivered);
-        assert_eq!(o(204), Outcome::Delivered);
-        assert_eq!(o(410), Outcome::Unregistered);
-        for s in [400, 413, 422] {
-            assert_eq!(o(s), Outcome::Refused, "{s}");
-        }
-        assert_eq!(o(429), Outcome::Busy);
-        for s in [401, 403, 404, 405, 408, 409, 415, 500, 502, 503, 504] {
-            assert_eq!(o(s), Outcome::Failed, "{s} is about this server or the moment, not the device");
-        }
+        assert!(!format!("{w:?}").contains(&device.token), "tokens stay out of logs");
+        let (a, b) = (Wake::new(&device, true, 1), Wake::new(&device, true, 1));
+        assert_ne!(a.id, b.id, "every request has its own id");
     }
 
     #[test]
@@ -959,5 +1162,46 @@ mod tests {
         assert!(!take(&mut b, key(), 3, 10_000));
         assert!(take(&mut b, key(), 3, 20_000), "one comes back every 20 seconds at 3 a minute");
         assert!(take(&mut b, ("push.a".into(), "other".into()), 3, 20_000), "each node has its own");
+        assert!(!take(&mut b, key(), 3, 5_000), "a clock going back refills nothing");
+    }
+
+    #[test]
+    fn buckets_are_bounded_and_full_ones_make_room() {
+        let mut b = Buckets::new();
+        let key = |i: usize| ("push.a".to_string(), i.to_string());
+        for i in 0..MAX_BUCKETS {
+            assert!(take(&mut b, key(i), 2, 0));
+        }
+        assert!(!take(&mut b, key(MAX_BUCKETS), 2, 59_999), "every bucket is still refilling");
+        assert!(take(&mut b, key(0), 2, 59_999), "known ones keep working");
+        assert_eq!(b.len(), MAX_BUCKETS);
+        assert!(take(&mut b, key(MAX_BUCKETS), 2, 60_000), "the full ones are dropped for it");
+        assert_eq!(b.len(), 2, "only those still refilling are kept");
+    }
+
+    #[test]
+    fn a_failing_gateway_gets_a_growing_rest_and_a_working_one_none() {
+        let t0 = Instant::now();
+        let mut b = Breaker::default();
+        let down = Outcome::Down { again: true };
+        for _ in 0..FAILURES_BEFORE_REST - 1 {
+            b.note(down, t0);
+            assert!(!b.resting(t0), "a few failures are just bad luck");
+        }
+        b.note(down, t0);
+        assert!(b.resting(t0) && !b.resting(t0 + Duration::from_secs(1)));
+        b.note(down, t0);
+        assert!(b.resting(t0 + Duration::from_millis(1500)), "the rest doubles");
+        for _ in 0..20 {
+            b.note(down, t0);
+        }
+        assert!(b.resting(t0 + MAX_REST - Duration::from_millis(1)) && !b.resting(t0 + MAX_REST), "and stops growing");
+        b.note(Outcome::Refused, t0);
+        assert!(!b.resting(t0), "an answer, even a refusal, means it's up");
+        b.note(Outcome::Busy(Some(Duration::from_secs(3600))), t0);
+        assert!(b.resting(t0 + MAX_REST - Duration::from_millis(1)) && !b.resting(t0 + MAX_REST), "Retry-After, within reason");
+        b.note(Outcome::Delivered, t0);
+        b.note(Outcome::Busy(None), t0);
+        assert!(!b.resting(t0));
     }
 }

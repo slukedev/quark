@@ -3,8 +3,9 @@
 Quark serves a web dashboard at `/dashboard` on its web listener (port 5280 behind your TLS
 proxy, or its own HTTPS listener). The page and its API share one origin; no other site can use
 the API. Sign in with a chat account and its password. Admins see and change everything the
-[admin API](admin-api.md) can; members see their own account: devices, dashboard sessions,
-password, and invites for friends when sign-up allows them.
+[admin API](admin-api.md) can; members see their own account: devices, OMEMO keys, dashboard
+sessions, password, encryption keys (the OMEMO devices other apps encrypt to, with their fingerprints), and
+invites for friends when sign-up allows them. Admins see and remove any person's encryption keys.
 
 ```toml
 [dashboard]

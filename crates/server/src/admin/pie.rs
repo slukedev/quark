@@ -271,7 +271,7 @@ async fn import_user(srv: &Arc<Server>, h: &Arc<Host>, user: &str, el: &Element)
                 None => {
                     notes.push(format!("{jid} came without a password, so it got a random one. Send them a password reset invite."));
                     let mut raw = [0u8; 24];
-                    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw);
+                    rand::Rng::fill_bytes(&mut rand::rng(), &mut raw);
                     hex::encode(raw)
                 }
             };

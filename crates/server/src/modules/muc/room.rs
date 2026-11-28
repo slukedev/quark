@@ -318,6 +318,11 @@ pub fn occupant_id(salt: &str, bare: &Jid) -> String {
     hex::encode(&h.finalize()[..16])
 }
 
+/// An OMEMO message (legacy or OMEMO 2): what people read, even without a fallback body.
+fn omemo(msg: &Element) -> bool {
+    msg.has_child("encrypted", ns::OMEMO) || msg.has_child("encrypted", OMEMO_2)
+}
+
 /// What a client puts in its presence that the room replaces with its own.
 fn room_owned(e: &Element) -> bool {
     e.ns() == ns::MUC || e.ns() == ns::MUC_USER || e.is("occupant-id", ns::OCCUPANT_ID) || e.ns() == HATS
@@ -1134,7 +1139,7 @@ impl Room {
         let has_body = msg.has_child("body", ns::CLIENT);
         let is_subject = subject.is_some() && !has_body;
         if o.role < Role::Participant {
-            if !has_body && !is_subject && !msg.has_child("encrypted", ns::OMEMO) {
+            if !has_body && !is_subject && !omemo(msg) {
                 // Chat states from visitors: nothing to say, nothing to refuse.
                 return Ok(None);
             }
@@ -1142,7 +1147,7 @@ impl Room {
         }
         // Chat states, markers and reactions cost a quarter and are dropped quietly when over the
         // limit, so they never crowd out what people read.
-        if !has_body && !is_subject && !msg.has_child("encrypted", ns::OMEMO) {
+        if !has_body && !is_subject && !omemo(msg) {
             if !o.bucket.take_some(0.25) {
                 return Ok(None);
             }
@@ -1169,8 +1174,7 @@ impl Room {
             && (has_body
                 || is_subject
                 || retract.is_some()
-                || msg.has_child("encrypted", ns::OMEMO)
-                || msg.has_child("encrypted", OMEMO_2)
+                || omemo(msg)
                 || msg.has_child("reactions", REACTIONS)
                 || msg.has_child("apply-to", FASTEN)
                 || msg.has_child("store", ns::HINTS));

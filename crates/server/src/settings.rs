@@ -82,7 +82,7 @@ pub struct Calls {
 /// The push app server (XEP-0357) on its own subdomain: phones register with it, and servers
 /// publish to it to wake them through the gateway in the config file (`[push_gateway]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PushServer {
     pub on: bool,
     /// Empty until filled in with `push.<domain>` ([`Settings::validate`]).

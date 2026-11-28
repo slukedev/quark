@@ -161,7 +161,9 @@ export function createMock(scenario: Scenario = "default"): Mock {
       failNext.delete(cmd);
       throw new Refusal(500, forced, "Quark couldn't do that right now. Try again.");
     }
-    if (s.role !== "admin" && !ADMIN_ONLY_FOR_MEMBERS.has(cmd)) throw new Refusal(403, "forbidden", "Only admins can do that.");
+    const ownKeys = (cmd === "account.omemo" || cmd === "account.omemo.remove") && args.jid === s.jid;
+    if (s.role !== "admin" && (cmd === "account.omemo" || cmd === "account.omemo.remove") && !ownKeys) throw new Refusal(403, "forbidden", "You can only manage your own account.");
+    if (s.role !== "admin" && !ADMIN_ONLY_FOR_MEMBERS.has(cmd) && !ownKeys) throw new Refusal(403, "forbidden", "Only admins can do that.");
     const now = Date.now();
     const me = findAccount(s.jid);
     switch (cmd) {
@@ -209,6 +211,21 @@ export function createMock(scenario: Scenario = "default"): Mock {
         if (`${String(args.user)}@${h.host}` === s.jid) throw new Refusal(400, "invalid", "You can't delete the account you're signed in with.");
         h.accounts = h.accounts.filter((a) => a.user !== args.user);
         return true;
+      }
+      case "account.omemo": {
+        const jid = str(args.jid, "Address").toLowerCase();
+        if (!findAccount(jid)) throw new Refusal(404, "not_found", `${jid} doesn't exist.`);
+        return { devices: w.omemo.get(jid) ?? [] };
+      }
+      case "account.omemo.remove": {
+        const jid = str(args.jid, "Address").toLowerCase();
+        const id = args.id;
+        if (typeof id !== "number" || !Number.isInteger(id) || id < 1 || id > 0xffff_ffff) throw new Refusal(400, "invalid", "id is a device number from 1 to 4294967295.");
+        if (!findAccount(jid)) throw new Refusal(404, "not_found", `${jid} doesn't exist.`);
+        const list = w.omemo.get(jid) ?? [];
+        if (!list.some((d) => d.id === id)) throw new Refusal(404, "not_found", `${jid} has no OMEMO device ${id}.`);
+        w.omemo.set(jid, list.filter((d) => d.id !== id));
+        return { removed: true };
       }
       case "invite.create": {
         const h = hostOf(args.host);

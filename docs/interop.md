@@ -41,6 +41,18 @@ features they use. Anything that misbehaves is a bug report with the library's w
 | mellium, go-xmpp | Go clients, go-sendxmpp | STARTTLS quirks, SASL2 + Bind2, FAST |
 | loudmouth | mcabber | PLAIN, legacy session |
 
+### OMEMO
+
+`crates/testkit/tests/omemo.rs` covers the patterns of the OMEMO apps: Conversations, Cheogram,
+Monal and Siskin (legacy device list and bundle nodes with publish-options, reconfiguring after
+precondition-not-met), Dino, Gajim and Converse.js (OMEMO 2 device list item `current`, one bundle
+item per device), Pidgin with lurch and Profanity (no item ids, no publish-options,
+`max_items='1'`), fetches by people who aren't contacts here and on other servers, and the group
+chat prerequisites. Trillian has no OMEMO; the same file checks that a plain client beside an
+OMEMO one on the same account gets fallback bodies and no key notifications. With real apps, check
+that a new device shows up for a contact, that a message to a contact who never added you
+decrypts, and that a members-only non-anonymous group offers encryption.
+
 Things these found that Quark's own tests didn't, all covered by protocol tests now:
 
 - go-xmpp sends a newline after `<starttls/>` and waits for features after SASL2 success.

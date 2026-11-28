@@ -47,6 +47,7 @@ mod http;
 mod invites;
 mod mam;
 mod muc;
+mod omemo;
 mod pep;
 mod push;
 mod push_server;

@@ -1,4 +1,4 @@
-import type { Account, Device, HostSnapshot, Invite, Role, Room, Settings, Snapshot } from "../src/lib/types.ts";
+import type { Account, Device, HostSnapshot, Invite, OmemoDevice, Role, Room, Settings, Snapshot } from "../src/lib/types.ts";
 
 export type Scenario = "default" | "first-run" | "many" | "multi";
 
@@ -40,6 +40,8 @@ export interface World {
   update: { auto: "off" | "notify" | "install"; channel: "stable" | "edge"; installingUntil: number; restartUntil: number };
   stats: { base: number; t0: number };
   membersInvite: boolean;
+  /** OMEMO devices by bare JID, newest first. */
+  omemo: Map<string, OmemoDevice[]>;
 }
 
 function rand(seed: number) {
@@ -109,6 +111,78 @@ export function invite(host: string, now: number, o: { username?: string | null;
     inviter: o.inviter ?? null,
     uses: 0,
   };
+}
+
+const LABELS = ["Pixel 8", "iPhone", "Work laptop", "Gajim on the desktop", "Dino", "Monal on the iPad", "Conversations", "Cheogram", "Old phone", null, null];
+const LONG_LABELS = [
+  "Margaret's iPad in the kitchen, the old one with the cracked screen",
+  "Conversations on the Samsung that Peter set up for the trip to Lisbon",
+  "Grandpa's reading tablet (do not update, it forgets the big font)",
+];
+
+function hex(r: () => number, n: number): string {
+  let out = "";
+  while (out.length < n) out += Math.floor(r() * 16).toString(16);
+  return out;
+}
+
+function omemoDevice(r: () => number, now: number, o: Partial<OmemoDevice> & { ageDays?: number } = {}): OmemoDevice {
+  const { ageDays, ...over } = o;
+  const age = (ageDays ?? r() * 200) * DAY;
+  return {
+    id: Math.floor(r() * 2 ** 31) + 1,
+    label: LABELS[Math.floor(r() * LABELS.length)] ?? null,
+    versions: r() > 0.25 ? ["legacy", "v2"] : ["legacy"],
+    fingerprint: hex(r, 64),
+    updated: new Date(now - age).toISOString(),
+    ...over,
+  };
+}
+
+const newest = (list: OmemoDevice[]) => list.toSorted((a, b) => (b.updated ? Date.parse(b.updated) : 0) - (a.updated ? Date.parse(a.updated) : 0));
+
+/**
+ * Seeded so every case is on hand: luke and sam have a few devices, among them one that never published keys and
+ * one on the old protocol only; alex has none, jo has one, the long-named account has about 40 with long labels.
+ */
+function seedOmemo(r: () => number, now: number, hosts: HostSnapshot[]): Map<string, OmemoDevice[]> {
+  const out = new Map<string, OmemoDevice[]>();
+  for (const h of hosts) {
+    for (const a of h.accounts) {
+      const jid = `${a.user}@${h.host}`;
+      let list: OmemoDevice[];
+      if (a.user === "luke") {
+        list = [
+          omemoDevice(r, now, { label: "Pixel 8", versions: ["legacy", "v2"], ageDays: 0.2 }),
+          omemoDevice(r, now, { label: "Gajim on the desktop", versions: ["v2"], ageDays: 3 }),
+          omemoDevice(r, now, { label: null, versions: ["legacy"], ageDays: 41 }),
+          omemoDevice(r, now, { label: "Old phone", versions: ["legacy"], fingerprint: null, updated: null }),
+        ];
+      } else if (a.user === "sam") {
+        list = [
+          omemoDevice(r, now, { label: "Conversations", versions: ["legacy", "v2"], ageDays: 0.01 }),
+          omemoDevice(r, now, { label: "Monal on the iPad", versions: ["legacy"], ageDays: 12 }),
+          omemoDevice(r, now, { label: null, versions: ["legacy"], fingerprint: null, updated: new Date(now - 230 * DAY).toISOString() }),
+        ];
+      } else if (a.user === "alex") {
+        list = [];
+      } else if (a.user === "jo") {
+        list = [omemoDevice(r, now, { label: "Dino", versions: ["v2"], ageDays: 6 })];
+      } else if (a.user.startsWith("grandma")) {
+        list = Array.from({ length: 41 }, (_, i) =>
+          omemoDevice(r, now, {
+            ...(i % 7 === 3 ? { label: null } : i % 5 === 0 ? { label: LONG_LABELS[i % LONG_LABELS.length]! } : {}),
+            ...(i % 9 === 4 ? { fingerprint: null, updated: null } : {}),
+            ageDays: i * 9 + r() * 5,
+          }),
+        );
+      } else {
+        list = Array.from({ length: Math.floor(r() * 3) }, () => omemoDevice(r, now));
+      }
+      out.set(jid, newest(list));
+    }
+  }
+  return out;
 }
 
 const MODULES = "tls saslauth carbons pep bookmarks smacks csi_simple mam muc muc_mam http_file_share cloud_notify s2s bosh websocket invites invites_register server_contact_info turn_external external_services blocklist vcard4 vcard_legacy register ping time version uptime lastactivity offline roster disco private account_activity welcome".split(" ");
@@ -208,6 +282,8 @@ export function createWorld(scenario: Scenario = "default", now = Date.now()): W
 
   for (const h of hosts) for (const a of h.accounts) if (!passwords.has(`${a.user}@${h.host}`)) passwords.set(`${a.user}@${h.host}`, "password");
 
+  const omemo = seedOmemo(rand(7), now, hosts);
+
   return {
     scenario,
     version: "0.2.4",
@@ -222,5 +298,6 @@ export function createWorld(scenario: Scenario = "default", now = Date.now()): W
     update: { auto: "notify", channel: "stable", installingUntil: 0, restartUntil: 0 },
     stats: { base: scenario === "first-run" ? 40 : 2_400_000, t0: now },
     membersInvite: true,
+    omemo,
   };
 }

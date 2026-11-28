@@ -1,4 +1,4 @@
-import type { ConfigCheck, DashSession, Invite, Me, Meta, Role, SessionUser, Settings, Snapshot, UpdateInfo } from "./types";
+import type { ConfigCheck, DashSession, Invite, Me, Meta, OmemoDevice, Role, SessionUser, Settings, Snapshot, UpdateInfo } from "./types";
 
 export type ErrorCode =
   | "unauthorized"
@@ -43,6 +43,8 @@ export interface Commands {
   "account.create": [{ host: string; user: string; password: string; role: Role }, true];
   "account.update": [{ host: string; user: string; password?: string; role?: Role; enabled?: boolean; signOut?: true | string }, { closed: number }];
   "account.delete": [{ host: string; user: string }, true];
+  "account.omemo": [{ jid: string }, { devices: OmemoDevice[] }];
+  "account.omemo.remove": [{ jid: string; id: number }, { removed: true }];
   "invite.create": [{ host: string; username: string | null; role: Role; days: number; reusable: boolean; reset?: boolean }, Invite];
   "invite.revoke": [{ host: string; token: string }, true];
   "room.create": [{ service: string; room: string; name: string; description: string; public: boolean; membersOnly: boolean; owner: string | null }, { jid: string }];
