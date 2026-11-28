@@ -104,13 +104,15 @@ export function useHost() {
   return { ...snap, host: pickHost(snap.data, name), setHost: setName };
 }
 
+function withHostSettings(h: HostSnapshot, settings: Settings): HostSnapshot {
+  const next = { ...h, settings, groupsHost: settings.groups.on ? settings.groups.host : null, filesHost: settings.files.on ? settings.files.host : null };
+  const push = settings.pushServer;
+  if (!push) return next;
+  return { ...next, pushHost: push.on ? push.host : null, pushDevices: push.on ? (h.pushDevices ?? null) : null };
+}
+
 export function withSettings(snap: Snapshot, host: string, settings: Settings): Snapshot {
-  return {
-    ...snap,
-    hosts: snap.hosts.map((h) =>
-      h.host === host ? { ...h, settings, groupsHost: settings.groups.on ? settings.groups.host : null, filesHost: settings.files.on ? settings.files.host : null } : h,
-    ),
-  };
+  return { ...snap, hosts: snap.hosts.map((h) => (h.host === host ? withHostSettings(h, settings) : h)) };
 }
 
 type Patch = (s: Settings) => Settings;

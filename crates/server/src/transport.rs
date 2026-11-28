@@ -47,6 +47,11 @@ impl StreamError {
     }
 }
 
+/// The largest element a client may send before it has signed in. SASL, registration and
+/// binding take a few kilobytes; a connection that hasn't proved anything yet shouldn't get to
+/// make the server hold a full-size stanza.
+pub const SIGN_IN_STANZA_BYTES: u64 = 32 * 1024;
+
 /// The receiving half of an established stream.
 #[async_trait]
 pub trait StanzaReader: Send {
@@ -225,7 +230,7 @@ impl TcpTransport {
         tune_socket(&tcp);
         let (r, w) = tokio::io::split(Io::Plain(tcp));
         let written = Arc::default();
-        let mut reader = StreamReader::new(r, max_stanza);
+        let mut reader = StreamReader::new(r, max_stanza.min(SIGN_IN_STANZA_BYTES));
         reader.server_ns = stream_ns == ns::SERVER;
         TcpTransport {
             reader: Some(reader),
@@ -249,7 +254,7 @@ impl TcpTransport {
         let (sni, _, cb) = crate::tls::session_facts(&tls, &certs);
         let (r, w) = tokio::io::split(Io::Tls(Box::new(tls)));
         let written = Arc::default();
-        let mut reader = StreamReader::new(r, max_stanza);
+        let mut reader = StreamReader::new(r, max_stanza.min(SIGN_IN_STANZA_BYTES));
         reader.server_ns = stream_ns == ns::SERVER;
         TcpTransport {
             reader: Some(reader),
@@ -355,7 +360,7 @@ impl Transport for TcpTransport {
         self.cb = cb;
         self.secure = true;
         let (r, w) = tokio::io::split(Io::Tls(Box::new(tls)));
-        let mut reader = StreamReader::new(r, self.max_stanza);
+        let mut reader = StreamReader::new(r, self.max_stanza.min(SIGN_IN_STANZA_BYTES));
         reader.server_ns = self.stream_ns == ns::SERVER;
         self.reader = Some(reader);
         self.writer = Some(tcp_out(w, &self.written));
@@ -383,7 +388,10 @@ impl Transport for TcpTransport {
         let peer_closed = PeerClosed::default();
         let reader = me
             .reader
-            .map(|r| Box::new(TcpReader { r: Some(r), read: 0, peer_closed: peer_closed.clone() }) as Box<dyn StanzaReader>)
+            .map(|mut r| {
+                r.max_stanza = me.max_stanza;
+                Box::new(TcpReader { r: Some(r), read: 0, peer_closed: peer_closed.clone() }) as Box<dyn StanzaReader>
+            })
             .unwrap_or_else(|| Box::new(Closed));
         let writer = me
             .writer

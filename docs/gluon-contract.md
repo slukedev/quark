@@ -22,3 +22,12 @@ Gluon (`src/server/chat/quark.ts`, `quark-map.ts`, `backend.ts`) drives Quark th
 7. **`invite.page` is null when the web side is off**; Gluon then uses its own page and
    `invite.peek`.
 8. Image `ghcr.io/slukedev/quark:0.2`; project URL `https://github.com/slukedev/quark`.
+9. **Updates.** The image installs updates onto its data volume (`QUARK_INSTALL=volume`, the
+   image's default after 0.3.0) when an admin asks or `[update] auto = "install"`, and the
+   entrypoint runs one only while the container uses the image it was installed over: pulling a
+   new image and recreating the container always runs the new image. `update.check` answers
+   `mode: "volume"` and `canInstall: true` there, and `update.install` works. To keep updates
+   to Gluon alone, start the container with `QUARK_INSTALL=container` (then `mode: "container"`,
+   `canInstall: false`, `update.install` answers `invalid`, as before) or set `auto = "notify"`
+   or `"off"` and don't call `update.install`. Existing calls and fields are unchanged; new fields
+   are only added.

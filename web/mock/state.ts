@@ -1,4 +1,5 @@
 import type { Account, Device, HostSnapshot, Invite, OmemoDevice, Role, Room, Settings, Snapshot } from "../src/lib/types.ts";
+import { createUpdate, type UpdateWorld } from "./update.ts";
 
 export type Scenario = "default" | "first-run" | "many" | "multi";
 
@@ -37,11 +38,13 @@ export interface World {
   failures: Map<string, { count: number; until: number }>;
   turn: Snapshot["turn"];
   config: string;
-  update: { auto: "off" | "notify" | "install"; channel: "stable" | "edge"; installingUntil: number; restartUntil: number };
+  update: { auto: "off" | "notify" | "install"; channel: "stable" | "edge" };
+  updater: UpdateWorld;
   stats: { base: number; t0: number };
   membersInvite: boolean;
   /** OMEMO devices by bare JID, newest first. */
   omemo: Map<string, OmemoDevice[]>;
+  pushNodes: Map<string, number>;
 }
 
 function rand(seed: number) {
@@ -62,6 +65,9 @@ function settings(host: string, over: Partial<Settings> = {}): Settings {
     federation: true,
     web: true,
     calls: { on: true, host: `turn.${host}` },
+    pushServer: { on: false, host: `push.${host}`, federated: false },
+    minPassword: { on: false, length: 8 },
+    lockout: { on: false, tries: 10, minutes: 5 },
     welcome: "Welcome to the family chat. Say hi in the lobby.",
     contact: `luke@${host}`,
     ...over,
@@ -198,6 +204,9 @@ function host(name: string, accounts: Account[], invites: Invite[], rooms: Room[
     rooms,
     groupsHost: s.groups.on ? s.groups.host : null,
     filesHost: s.files.on ? s.files.host : null,
+    pushHost: null,
+    pushDevices: null,
+    pushGateway: false,
     modules: MODULES,
     requireEncryption: true,
     tls,
@@ -238,6 +247,12 @@ auto = "notify"
 channel = "stable"
 `;
 
+const GATEWAY = `
+[push_gateway]
+url = "https://push.example.net/api/xmpp"
+key_id = "chat.example.com"
+`;
+
 export function createWorld(scenario: Scenario = "default", now = Date.now()): World {
   const r = rand(42);
   const main = "chat.example.com";
@@ -276,28 +291,32 @@ export function createWorld(scenario: Scenario = "default", now = Date.now()): W
     if (scenario === "multi") {
       const second = "family.example.org";
       passwords.set(`luke@${second}`, "correct horse");
-      hosts.push(host(second, [account(r, now, "luke", "admin", 0), account(r, now, "nan", "member", 1)], [], rooms(r, `rooms.${second}`, 1), { selfSigned: false, notAfter: now + 70 * DAY, issuer: "Let's Encrypt E6" }, { federation: false }));
+      hosts.push(host(second, [account(r, now, "luke", "admin", 0), account(r, now, "nan", "member", 1)], [], rooms(r, `rooms.${second}`, 1), { selfSigned: false, notAfter: now + 70 * DAY, issuer: "Let's Encrypt E6" }, { federation: false, pushServer: { on: true, host: `push.${second}`, federated: true } }));
     }
+    if (scenario === "many") hosts[0]!.settings.pushServer = { on: true, host: `push.${main}`, federated: true };
   }
 
   for (const h of hosts) for (const a of h.accounts) if (!passwords.has(`${a.user}@${h.host}`)) passwords.set(`${a.user}@${h.host}`, "password");
 
   const omemo = seedOmemo(rand(7), now, hosts);
+  const startedAt = now - (scenario === "first-run" ? 4 * 60_000 : 12 * DAY - 5 * 3600_000);
 
   return {
     scenario,
     version: "0.2.4",
     latest,
-    startedAt: now - (scenario === "first-run" ? 4 * 60_000 : 12 * DAY - 5 * 3600_000),
+    startedAt,
     hosts,
     passwords,
     sessions: new Map(),
     failures: new Map(),
     turn: { builtIn: true, port: 3478, relayMin: 49160, relayMax: 49200, running: scenario !== "multi" },
-    config: CONFIG(hosts.map((h) => h.host)),
-    update: { auto: "notify", channel: "stable", installingUntil: 0, restartUntil: 0 },
+    config: CONFIG(hosts.map((h) => h.host)) + (scenario === "many" || scenario === "multi" ? GATEWAY : ""),
+    update: { auto: "notify", channel: "stable" },
+    updater: createUpdate(latest ? "stable" : "current", now, startedAt),
     stats: { base: scenario === "first-run" ? 40 : 2_400_000, t0: now },
     membersInvite: true,
     omemo,
+    pushNodes: new Map(scenario === "many" ? [[main, 1284]] : scenario === "multi" ? [["family.example.org", 1]] : []),
   };
 }

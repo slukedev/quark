@@ -1,13 +1,13 @@
-import { act, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { saveSettings, useOmemo, useSnapshot } from "./data";
+import { clearCache, refreshSnapshot, saveSettings, useOmemo, useSnapshot } from "./data";
 import type { OmemoDevice, Settings, Snapshot } from "./types";
 
 const base: Settings = { signUp: "invite", history: "3m", groups: { on: true, host: "rooms.a", whoCreates: "everyone" }, files: { on: true, host: "up.a", maxMb: 100, keepDays: 30 }, push: true, federation: true, web: true, calls: { on: true, host: "turn.a" }, welcome: null, contact: null };
 
-function makeServer() {
-  let settings = structuredClone(base);
+function makeServer(initial: Settings = base, devices = 0) {
+  let settings = structuredClone(initial);
   const sets: Settings[] = [];
   const gates: (() => void)[] = [];
   let failNext = false;
@@ -19,7 +19,22 @@ function makeServer() {
     certDir: "",
     turn: { builtIn: true, port: 1, relayMin: 1, relayMax: 2, running: true },
     stats: { c2s: 0, s2sIn: 0, s2sOut: 0, stanzasIn: 0, stanzasOut: 0 },
-    hosts: [{ host: "a", settings: structuredClone(settings), admins: [], accounts: [], invites: [], rooms: [], groupsHost: null, filesHost: null, modules: [], requireEncryption: true, tls: null }],
+    hosts: [
+      {
+        host: "a",
+        settings: structuredClone(settings),
+        admins: [],
+        accounts: [],
+        invites: [],
+        rooms: [],
+        groupsHost: null,
+        filesHost: null,
+        ...(settings.pushServer && { pushHost: settings.pushServer.on ? settings.pushServer.host : null, pushDevices: settings.pushServer.on ? devices : null }),
+        modules: [],
+        requireEncryption: true,
+        tls: null,
+      },
+    ],
   });
   const fetch = vi.fn(async (_url: string, init: RequestInit) => {
     const { cmd, args } = JSON.parse(init.body as string);
@@ -31,7 +46,7 @@ function makeServer() {
         failNext = false;
         return Response.json({ ok: false, code: "invalid", error: "Nope." });
       }
-      settings = args.settings;
+      settings = { pushServer: settings.pushServer, ...args.settings };
       return Response.json({ ok: true, value: { applied: true, notes: [] } });
     }
     throw new Error(cmd);
@@ -68,6 +83,7 @@ describe("live settings", () => {
     // Only one request is in flight; the second waits for the first.
     await waitFor(() => expect(server.sets).toHaveLength(1));
     expect(server.sets[0]).toMatchObject({ push: false, federation: false });
+    expect(server.sets[0], "a server that never sent pushServer isn't sent one").not.toHaveProperty("pushServer");
     await act(async () => {
       server.release();
       await a;
@@ -95,6 +111,86 @@ describe("live settings", () => {
       await c.catch(() => {});
     });
     await waitFor(() => expect(seen.current?.hosts[0]?.settings.signUp).toBe("invite"));
+  });
+});
+
+describe("the push server", () => {
+  it("shows its address at once, keeps the device count Quark last gave, sends the whole object and rolls back on failure", async () => {
+    cleanup();
+    await act(() => clearCache());
+    const server = makeServer({ ...base, pushServer: { on: true, host: "push.a", federated: false } }, 3);
+    vi.stubGlobal("fetch", server.fetch);
+    render(<Probe />);
+    await act(() => refreshSnapshot());
+    const host = () => seen.current?.hosts[0];
+    await waitFor(() => expect(host()).toMatchObject({ pushHost: "push.a", pushDevices: 3 }));
+
+    let off!: Promise<unknown>;
+    act(() => {
+      off = saveSettings("a", (s) => ({ ...s, pushServer: { ...s.pushServer!, on: false } }));
+    });
+    await waitFor(() => expect(host()).toMatchObject({ pushHost: null, pushDevices: null }));
+    await act(async () => {
+      server.release();
+      await off;
+    });
+    await waitFor(() => expect(server.sets).toHaveLength(1));
+    expect(server.sets[0]!.pushServer).toEqual({ on: false, host: "push.a", federated: false });
+
+    let on!: Promise<unknown>;
+    act(() => {
+      on = saveSettings("a", (s) => ({ ...s, pushServer: { ...s.pushServer!, on: true, federated: true } }));
+    });
+    await waitFor(() => expect(host()).toMatchObject({ pushHost: "push.a", pushDevices: null }));
+    server.failOnce();
+    await waitFor(() => expect(server.sets).toHaveLength(2));
+    await act(async () => {
+      server.release();
+      await on.catch(() => {});
+    });
+    await expect(on).rejects.toThrow("Nope.");
+    await waitFor(() => expect(host()).toMatchObject({ pushHost: null, pushDevices: null, settings: { pushServer: { on: false, federated: false } } }));
+    cleanup();
+  });
+});
+
+describe("passwords and sign-in", () => {
+  it("sends the minimum length and the lockout whole, and rolls a refused change back to off", async () => {
+    cleanup();
+    await act(() => clearCache());
+    const server = makeServer({ ...base, minPassword: { on: false, length: 8 }, lockout: { on: false, tries: 10, minutes: 5 } });
+    vi.stubGlobal("fetch", server.fetch);
+    render(<Probe />);
+    await act(() => refreshSnapshot());
+    const settings = () => seen.current?.hosts[0]?.settings;
+    await waitFor(() => expect(settings()?.minPassword).toEqual({ on: false, length: 8 }));
+
+    let on!: Promise<unknown>;
+    act(() => {
+      on = saveSettings("a", (s) => ({ ...s, minPassword: { ...s.minPassword!, on: true } }));
+    });
+    await waitFor(() => expect(settings()?.minPassword).toEqual({ on: true, length: 8 }));
+    await act(async () => {
+      server.release();
+      await on;
+    });
+    expect(server.sets[0]).toMatchObject({ minPassword: { on: true, length: 8 }, lockout: { on: false, tries: 10, minutes: 5 } });
+
+    let lock!: Promise<unknown>;
+    act(() => {
+      lock = saveSettings("a", (s) => ({ ...s, lockout: { ...s.lockout!, on: true, tries: 3 } }));
+    });
+    await waitFor(() => expect(settings()?.lockout).toEqual({ on: true, tries: 3, minutes: 5 }));
+    server.failOnce();
+    await waitFor(() => expect(server.sets).toHaveLength(2));
+    await act(async () => {
+      server.release();
+      await lock.catch(() => {});
+    });
+    await expect(lock).rejects.toThrow("Nope.");
+    await waitFor(() => expect(settings()?.lockout).toEqual({ on: false, tries: 10, minutes: 5 }));
+    expect(settings()?.minPassword, "the earlier change stays").toEqual({ on: true, length: 8 });
+    cleanup();
   });
 });
 

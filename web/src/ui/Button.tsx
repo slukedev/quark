@@ -1,4 +1,5 @@
 import type { ButtonHTMLAttributes, ReactNode, Ref } from "react";
+import { Link } from "react-router";
 import s from "./Button.module.css";
 import { Icon, type IconName } from "./Icon";
 
@@ -31,5 +32,14 @@ export function Button({ variant = "secondary", size = "md", icon, loading, labe
       {icon && <Icon name={icon} size={size === "sm" ? 16 : 18} />}
       {children && <span className={s.label}>{children}</span>}
     </button>
+  );
+}
+
+/** A link in a button's clothes, for going somewhere rather than doing something. */
+export function ButtonLink({ to, variant = "secondary", size = "md", children }: { to: string; variant?: ButtonVariant; size?: "sm" | "md"; children: ReactNode }) {
+  return (
+    <Link to={to} className={[s.button, s[variant], s[size], s.link].join(" ")}>
+      <span className={s.label}>{children}</span>
+    </Link>
   );
 }

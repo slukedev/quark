@@ -22,6 +22,10 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml clippy.toml ./
 COPY crates crates
 COPY --from=web /src/web/dist web/dist
+# What the binary says it is (`quark build-info`); CI passes them, a local build is `dev`.
+ARG QUARK_COMMIT=
+ARG QUARK_COMMIT_TIME=
+ARG QUARK_BUILD_CHANNEL=dev
 RUN cargo build --release --locked -p quark --bin quark
 
 FROM debian:trixie-slim
@@ -35,8 +39,10 @@ RUN apt-get update \
 COPY --from=build /src/target/release/quark /usr/local/bin/quark
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 ENV QUARK_CONFIG=/etc/quark/quark.toml
-# Tells the updater not to replace the binary: the image is updated instead.
-ENV QUARK_INSTALL=container
+# Updates from the dashboard go onto the data volume, and the entrypoint starts them unless a
+# newer or different image is deployed. QUARK_INSTALL=container turns that off: the image alone
+# decides the version (docs/dashboard.md#updates).
+ENV QUARK_INSTALL=volume
 VOLUME ["/etc/quark", "/var/lib/quark"]
 # 5222 clients (STARTTLS), 5223 clients (direct TLS), 5269/5270 servers, 5280 web, 3478 calls relay.
 EXPOSE 5222 5223 5269 5270 5280 3478 3478/udp 49160-49200/udp

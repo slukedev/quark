@@ -224,26 +224,36 @@ pub fn valid_username(u: &str) -> bool {
 /// Who chooses a password.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetBy {
-    /// The account's owner (signing up, changing their own): at least 8 characters.
+    /// The account's owner (signing up, changing their own) or the admin API: held to the
+    /// domain's minimum length when one is set (the `minPassword` setting).
     Owner,
-    /// An admin creating or resetting someone's account: their call, as long as it isn't empty.
+    /// An admin creating or resetting someone's account from a chat app (XEP-0133): their call,
+    /// whatever the minimum.
     Admin,
 }
 
+/// Refuses passwords nobody could sign in with: empty, longer than 1 KB, or with characters
+/// chat apps can't send. Any length rule comes on top ([`check_length`]).
 pub fn check_password(p: &str) -> Result<(), AccountError> {
-    check_password_by(p, SetBy::Owner)
-}
-
-pub fn check_password_by(p: &str, by: SetBy) -> Result<(), AccountError> {
-    match by {
-        SetBy::Owner if p.chars().count() < 8 => return Err(AccountError::Invalid("Passwords are at least 8 characters.".into())),
-        SetBy::Admin if p.is_empty() => return Err(AccountError::Invalid("The password can't be empty.".into())),
-        _ => {}
+    if p.is_empty() {
+        return Err(AccountError::Invalid("The password can't be empty.".into()));
     }
     if p.len() > 1024 || p.chars().any(|c| c.is_control()) {
         return Err(AccountError::Invalid("That password has characters chat apps can't send.".into()));
     }
     Ok(())
+}
+
+/// [`check_password`], then the minimum length `min` (in characters) when whoever chose the
+/// password is held to it.
+pub fn check_length(p: &str, by: SetBy, min: Option<u32>) -> Result<(), AccountError> {
+    check_password(p)?;
+    match (by, min) {
+        (SetBy::Owner, Some(min)) if p.chars().count() < min as usize => {
+            Err(AccountError::Invalid(format!("Passwords here are at least {min} characters.")))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[derive(Clone)]
@@ -286,7 +296,7 @@ impl Accounts {
         Self::with_slots(db, std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 16))
     }
 
-    fn with_slots(db: Db, slots: usize) -> Self {
+    pub(crate) fn with_slots(db: Db, slots: usize) -> Self {
         Accounts { db, slots: Arc::new(Semaphore::new(slots)), known: Arc::default() }
     }
 
@@ -302,18 +312,15 @@ impl Accounts {
         .map_err(|e| DbError::Join(e.to_string()))
     }
 
+    /// Makes an account. The password only has to pass [`check_password`]: a domain's minimum
+    /// length is checked by the callers that know who chose it (`modules::register`).
     pub async fn create(&self, host: &str, user: &str, password: &str, role: Role) -> Result<(), AccountError> {
-        self.create_by(host, user, password, role, SetBy::Owner).await
-    }
-
-    /// [`Accounts::create`], with the password rules for whoever chose it.
-    pub async fn create_by(&self, host: &str, user: &str, password: &str, role: Role, by: SetBy) -> Result<(), AccountError> {
         if !valid_username(user) {
             return Err(AccountError::Invalid(
                 "Usernames use lowercase letters, numbers, dots, dashes or underscores, starting with a letter or number.".into(),
             ));
         }
-        check_password_by(password, by)?;
+        check_password(password)?;
         let jid = format!("{user}@{host}");
         // A taken name is refused before hashing: trying names that exist must stay cheap. The
         // insert below still settles a race between two sign-ups for one name.
@@ -587,13 +594,9 @@ impl Accounts {
         Ok(None)
     }
 
+    /// Sets a new password, which only has to pass [`check_password`], like [`Accounts::create`].
     pub async fn set_password(&self, host: &str, user: &str, password: &str) -> Result<(), AccountError> {
-        self.set_password_by(host, user, password, SetBy::Owner).await
-    }
-
-    /// [`Accounts::set_password`], with the password rules for whoever chose it.
-    pub async fn set_password_by(&self, host: &str, user: &str, password: &str, by: SetBy) -> Result<(), AccountError> {
-        check_password_by(password, by)?;
+        check_password(password)?;
         let pw = password.to_string();
         let d = self.hashing(move || derive(&pw)).await?;
         let (h, u) = (host.to_string(), user.to_string());
@@ -692,15 +695,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_admins_may_choose_short_passwords() {
+    async fn any_password_but_an_empty_one_works() {
         let a = accounts().await;
-        assert!(matches!(a.create("a.test", "sam", "short", Role::Member).await, Err(AccountError::Invalid(_))));
-        a.create_by("a.test", "sam", "short", Role::Member, SetBy::Admin).await.unwrap();
-        assert!(a.verify_password("a.test", "sam", "short").await.unwrap());
-        assert!(matches!(a.set_password("a.test", "sam", "tiny").await, Err(AccountError::Invalid(_))));
-        a.set_password_by("a.test", "sam", "tiny", SetBy::Admin).await.unwrap();
-        assert!(matches!(a.set_password_by("a.test", "sam", "", SetBy::Admin).await, Err(AccountError::Invalid(_))));
-        assert!(a.verify_password("a.test", "sam", "tiny").await.unwrap());
+        assert!(matches!(a.create("a.test", "sam", "", Role::Member).await, Err(AccountError::Invalid(_))));
+        assert!(!a.exists("a.test", "sam").await.unwrap());
+        a.create("a.test", "sam", "x", Role::Member).await.unwrap();
+        assert!(a.verify_password("a.test", "sam", "x").await.unwrap());
+        assert!(!a.verify_password("a.test", "sam", "y").await.unwrap());
+        assert!(matches!(a.set_password("a.test", "sam", "").await, Err(AccountError::Invalid(_))));
+        assert!(matches!(a.set_password("a.test", "sam", "a\nb").await, Err(AccountError::Invalid(_))));
+        a.set_password("a.test", "sam", "é").await.unwrap();
+        assert!(a.verify_password("a.test", "sam", "é").await.unwrap());
+    }
+
+    #[test]
+    fn a_minimum_length_holds_owners_to_it_and_counts_characters() {
+        let invalid = |r: Result<(), AccountError>| matches!(r, Err(AccountError::Invalid(_)));
+        assert!(check_length("x", SetBy::Owner, None).is_ok(), "no minimum");
+        assert!(invalid(check_length("", SetBy::Owner, None)));
+        assert!(invalid(check_length("", SetBy::Admin, None)));
+        assert!(invalid(check_length("seven77", SetBy::Owner, Some(8))));
+        assert!(check_length("eight888", SetBy::Owner, Some(8)).is_ok());
+        assert!(check_length("ééééé", SetBy::Owner, Some(5)).is_ok(), "characters, not bytes");
+        assert!(check_length("x", SetBy::Admin, Some(8)).is_ok(), "admins in chat apps choose for themselves");
+        assert!(invalid(check_length("", SetBy::Admin, Some(8))));
     }
 
     #[tokio::test]

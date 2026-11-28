@@ -17,6 +17,7 @@ fn main() {
     println!("cargo:rustc-env=QUARK_TARGET={target}");
 
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    stamp(&manifest);
     let dist = std::env::var_os("QUARK_WEB_DIST").map(PathBuf::from).unwrap_or_else(|| manifest.join("../../web/dist"));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
     let mut files = Vec::new();
@@ -56,6 +57,43 @@ fn main() {
     let dest = out.join("dashboard_assets.rs");
     let mut f = std::fs::File::create(&dest).unwrap_or_else(|e| panic!("writing {}: {e}", dest.display()));
     f.write_all(code.as_bytes()).unwrap_or_else(|e| panic!("writing {}: {e}", dest.display()));
+}
+
+/// What the binary knows about its own build (`quark build-info`, crates/server/src/update):
+/// the commit, its time and the track it was built for. CI sets `QUARK_COMMIT`,
+/// `QUARK_COMMIT_TIME` and `QUARK_BUILD_CHANNEL`; a local build asks git, and is a `dev` build.
+fn stamp(manifest: &Path) {
+    for k in ["QUARK_COMMIT", "QUARK_COMMIT_TIME", "QUARK_BUILD_CHANNEL"] {
+        println!("cargo:rerun-if-env-changed={k}");
+    }
+    let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let root = manifest.join("../..");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&root).args(args).output().ok()?;
+        let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (out.status.success() && !s.is_empty()).then_some(s)
+    };
+    let from_ci = env("QUARK_COMMIT").is_some();
+    let commit =
+        env("QUARK_COMMIT").or_else(|| git(&["rev-parse", "HEAD"])).filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()));
+    let time = if from_ci { env("QUARK_COMMIT_TIME") } else { commit.as_ref().and_then(|_| git(&["show", "-s", "--format=%ct", "HEAD"])) }
+        .filter(|t| t.parse::<u64>().is_ok());
+    let channel = env("QUARK_BUILD_CHANNEL").filter(|c| matches!(c.as_str(), "stable" | "edge")).unwrap_or_else(|| "dev".into());
+    if !from_ci {
+        // A missing path would rerun this on every build, so only files that exist are named.
+        let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+        for name in std::iter::once("HEAD".to_string()).chain(branch) {
+            if let Some(p) = git(&["rev-parse", "--git-path", &name]) {
+                let p = if Path::new(&p).is_absolute() { PathBuf::from(p) } else { root.join(p) };
+                if p.is_file() {
+                    println!("cargo:rerun-if-changed={}", p.display());
+                }
+            }
+        }
+    }
+    println!("cargo:rustc-env=QUARK_COMMIT={}", commit.map(|c| c.to_ascii_lowercase()).unwrap_or_default());
+    println!("cargo:rustc-env=QUARK_COMMIT_TIME={}", time.unwrap_or_default());
+    println!("cargo:rustc-env=QUARK_BUILD_CHANNEL={channel}");
 }
 
 /// Regular files under `dir`, as (path relative to `root` with `/`, full path). Hidden files and

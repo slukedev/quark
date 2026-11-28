@@ -33,6 +33,15 @@ enum Cmd {
         /// The file to check (defaults to --config).
         file: Option<PathBuf>,
     },
+    /// Print this build's version, commit and track as one JSON line.
+    #[command(hide = true)]
+    BuildInfo,
+    /// For the image's entrypoint: print the binary to start, this one or an update in `dir`.
+    #[command(hide = true)]
+    SelectBinary {
+        /// Where updates are installed (`QUARK_UPDATE_DIR`).
+        dir: PathBuf,
+    },
 }
 
 fn main() -> std::process::ExitCode {
@@ -63,6 +72,20 @@ fn main() -> std::process::ExitCode {
                     std::process::ExitCode::FAILURE
                 }
             }
+        }
+        Cmd::BuildInfo => {
+            println!("{}", quark::update::stamp::info_line());
+            std::process::ExitCode::SUCCESS
+        }
+        Cmd::SelectBinary { dir } => {
+            let image = std::env::current_exe().unwrap_or_else(|_| quark::update::image_binary());
+            let this = quark::update::stamp::this();
+            let (bin, why) = rt.block_on(quark::update::select::choose(&dir, &image, this, &cli.config));
+            if let Some(why) = why {
+                eprintln!("quark: starting the image's {}: {why}", this.label());
+            }
+            println!("{}", bin.display());
+            std::process::ExitCode::SUCCESS
         }
         Cmd::CheckConfig { file } => {
             let path = file.unwrap_or(cli.config);

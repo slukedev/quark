@@ -288,7 +288,8 @@ async fn plain(ctx: &Context<'_>, initial: &[u8]) -> Step {
     }
     // The password first: saying "disabled" to anyone would tell them the account exists (and
     // is disabled) without knowing its password. SCRAM checks the proof first the same way.
-    match ctx.accounts.password_state(ctx.host, &user, pass).await {
+    // An unknown name is hashed too, so the answer takes as long as for a wrong password.
+    match ctx.accounts.check_sign_in(ctx.host, &user, pass).await {
         Ok(Some(true)) => Step::Success { user, data: None, token: None },
         Ok(Some(false)) => Step::Failure(Failure::AccountDisabled, None),
         Ok(None) => Step::Failure(Failure::NotAuthorized, None),
@@ -550,6 +551,19 @@ mod tests {
         assert!(matches!(Sasl::start(&c, "PLAIN", Some(b"\0user\0nope")).await.1, Step::Failure(Failure::NotAuthorized, _)));
         c.secure = false;
         assert!(matches!(Sasl::start(&c, "PLAIN", Some(b"\0user\0pencil-pencil")).await.1, Step::Failure(Failure::EncryptionRequired, _)));
+    }
+
+    #[tokio::test]
+    async fn plain_hashes_for_unknown_accounts_too() {
+        let db = Db::memory().unwrap();
+        db.migrate(&[&crate::accounts::MIGRATION]).unwrap();
+        // No hashing slots: anything that hashes waits forever, so an answer means it didn't.
+        let a = Accounts::with_slots(db, 0);
+        let cb = ChannelBindings::default();
+        let c = ctx(&a, &cb);
+        let wait = std::time::Duration::from_millis(300);
+        let check = Sasl::start(&c, "PLAIN", Some(b"\0nobody\0guess-guess"));
+        assert!(tokio::time::timeout(wait, check).await.is_err());
     }
 
     #[tokio::test]

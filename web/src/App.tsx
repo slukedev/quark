@@ -60,6 +60,7 @@ function AppRoutes() {
         <Route path="people/*" element={<Lazy id="people" />} />
         <Route path="groups" element={<Lazy id="groups" />} />
         <Route path="settings" element={<Lazy id="settings" />} />
+        <Route path="settings/update" element={<Lazy id="update" />} />
         <Route path="account" element={<Lazy id="account" />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>

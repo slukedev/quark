@@ -30,11 +30,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - id: stamp
+        run: echo "time=$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
       - id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          # What the binary says it is, so an update installed on the volume can tell whether
+          # it is newer than this image (docs/dashboard.md#updates).
+          build-args: |
+            QUARK_COMMIT=${{ github.sha }}
+            QUARK_COMMIT_TIME=${{ steps.stamp.outputs.time }}
+            QUARK_BUILD_CHANNEL=${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'edge' }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.platform }}
           cache-to: type=gha,mode=max,scope=${{ matrix.platform }}

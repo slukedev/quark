@@ -1,5 +1,6 @@
 import { daysLeft } from "./format";
 import type { Snapshot, UpdateInfo } from "./types";
+import { hasUpdate, updateLabel } from "./updater";
 
 export type Severity = "fault" | "attention";
 
@@ -27,7 +28,7 @@ export function findings(snap: Snapshot, update: UpdateInfo | null | undefined, 
   }
   const callsOn = snap.hosts.some((h) => h.settings.calls.on);
   if (callsOn && snap.turn.builtIn && !snap.turn.running) out.push({ id: "relay", kind: "relay-down", severity: "fault" });
-  if (update?.latest && update.latest !== update.current) out.push({ id: `update-${update.latest}`, kind: "update", severity: "attention", latest: update.latest });
+  if (update && hasUpdate(update)) out.push({ id: `update-${update.latest}-${update.latestBuild?.commit ?? ""}`, kind: "update", severity: "attention", latest: updateLabel(update) });
   return out.toSorted((a, b) => (a.severity === b.severity ? 0 : a.severity === "fault" ? -1 : 1));
 }
 

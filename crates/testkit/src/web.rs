@@ -77,6 +77,18 @@ pub async fn https_request(
     http_exchange(tls, method, path, headers, body).await
 }
 
+/// A TLS connection (any certificate accepted, ALPN `http/1.1`) with SNI `server_name`, after
+/// `prefix` in the clear, for tests that write HTTP by hand.
+pub async fn https_stream(
+    addr: SocketAddr,
+    prefix: &[u8],
+    server_name: &str,
+) -> anyhow::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let mut tcp = TcpStream::connect(addr).await?;
+    tcp.write_all(prefix).await?;
+    crate::tls_connect(tcp, server_name, &[b"http/1.1"]).await
+}
+
 async fn http_exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut tcp: S,
     method: &str,
@@ -113,7 +125,8 @@ async fn http_exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     parse_http_response(&raw, method == "HEAD")
 }
 
-fn parse_http_response(raw: &[u8], head_only: bool) -> anyhow::Result<HttpResponse> {
+/// Parses a whole HTTP/1.1 response (headers and a plain or chunked body) read off a connection.
+pub fn parse_http_response(raw: &[u8], head_only: bool) -> anyhow::Result<HttpResponse> {
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").context("no end of headers")?;
     let head = std::str::from_utf8(&raw[..end])?;
     let mut lines = head.split("\r\n");

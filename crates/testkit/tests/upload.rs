@@ -4,8 +4,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use quark_testkit::quark_core::{ns, Element};
-use quark_testkit::{http_request, Client, Options, TestServer};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use quark_testkit::{http_request, https_request, https_stream, parse_http_response, Client, HttpResponse, Options, TestServer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const SERVICE: &str = "upload.quark.test";
@@ -109,6 +109,8 @@ async fn uploads_must_match_their_slot() -> anyhow::Result<()> {
 
     let r = http_request(s.web(), "PUT", &put, &[("Content-Length", "99")], b"").await?;
     assert_eq!(r.status, 400, "a different length is refused before reading");
+    let r = http_request(s.web(), "PUT", &put, &[("Content-Length", "101")], b"").await?;
+    assert_eq!(r.status, 413);
     // Refused before the body is read, so these send only the headers.
     let announce = [("Content-Length", "100")];
     let forged = format!("{}0", put);
@@ -124,12 +126,14 @@ async fn uploads_must_match_their_slot() -> anyhow::Result<()> {
         Some(true)
     );
 
-    let (put, _) = slot(&mut alice, "pic.jpg", 10, Some("image/jpeg")).await?;
-    let r = http_request(s.web(), "PUT", &put, &[("Content-Type", "text/html"), ("Content-Length", "10")], b"").await?;
-    assert_eq!(r.status, 400, "the type must match the slot");
-    // The failed attempt gave the slot back.
-    let r = http_request(s.web(), "PUT", &put, &[("Content-Type", "image/jpeg")], &[0u8; 10]).await?;
-    assert_eq!(r.status, 201);
+    // Whatever type the PUT claims, the file is served with the slot's (and nosniff).
+    let (put, get) = slot(&mut alice, "pic.jpg", 10, Some("image/jpeg")).await?;
+    let r = http_request(s.web(), "PUT", &put, &[("Content-Type", "text/html")], b"<script>x</").await?;
+    assert_eq!(r.status, 413, "eleven bytes for a ten-byte slot");
+    let r = http_request(s.web(), "PUT", &put, &[("Content-Type", "text/html")], b"<b>x</b>!!").await?;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = http_request(s.web(), "GET", &get, &[], b"").await?;
+    assert_eq!((r.header("content-type"), r.header("x-content-type-options")), (Some("image/jpeg"), Some("nosniff")));
 
     assert_eq!(http_request(s.web(), "GET", "/upload/0123456789abcdef0123456789abcdef/x", &[], b"").await?.status, 404);
     assert_eq!(http_request(s.web(), "GET", "/upload/..%2F..%2Fquark.db/x", &[], b"").await?.status, 404);
@@ -459,5 +463,492 @@ async fn slots_behind_a_tcp_proxy_stay_on_443() -> anyhow::Result<()> {
     let mut alice = s.login("alice", "password-a").await?;
     let (put, _) = slot(&mut alice, "a.txt", 3, Some("text/plain")).await?;
     assert!(put.starts_with("/upload/"), "{put}");
+    Ok(())
+}
+
+/// (put, get) URLs of a slot, as the client gets them.
+async fn slot_urls(c: &mut Client, name: &str, size: u64, ctype: Option<&str>) -> anyhow::Result<(String, String)> {
+    let r = c.iq_get(Some(SERVICE), slot_request(name, size, ctype)).await?;
+    anyhow::ensure!(r.attr("type") == Some("result"), "slot refused: {r}");
+    let slot = r.get_child("slot", ns::HTTP_UPLOAD).expect("a slot");
+    let url = |n: &str| slot.get_child(n, ns::HTTP_UPLOAD).and_then(|p| p.attr("url")).map(String::from).expect("a url");
+    Ok((url("put"), url("get")))
+}
+
+/// The path and query of an absolute URL.
+fn path_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.find('/').map_or("/".into(), |i| rest[i..].to_string())
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 7 % 251) as u8).collect()
+}
+
+/// `data` in HTTP/1.1 chunked encoding, cut into pieces of the given sizes in turn.
+fn chunked(data: &[u8], sizes: &[usize]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut at, mut k) = (0, 0);
+    while at < data.len() {
+        let n = sizes[k % sizes.len()].min(data.len() - at);
+        out.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+        out.extend_from_slice(&data[at..at + n]);
+        out.extend_from_slice(b"\r\n");
+        at += n;
+        k += 1;
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    out
+}
+
+/// Reads until the server closes, then parses the final response (after any 1xx).
+async fn read_response<S: AsyncRead + Unpin>(io: &mut S) -> anyhow::Result<HttpResponse> {
+    let mut raw = Vec::new();
+    match tokio::time::timeout(Duration::from_secs(60), io.read_to_end(&mut raw)).await? {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {}
+        r => {
+            r?;
+        }
+    }
+    let mut rest = &raw[..];
+    while rest.starts_with(b"HTTP/1.1 1") {
+        let end = rest.windows(4).position(|w| w == b"\r\n\r\n").expect("an interim response ends");
+        rest = &rest[end + 4..];
+    }
+    parse_http_response(rest, false)
+}
+
+/// Reads one header block (an interim or final response's head) without waiting for the close.
+async fn read_head<S: AsyncRead + Unpin>(io: &mut S) -> anyhow::Result<String> {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        anyhow::ensure!(tokio::time::timeout(Duration::from_secs(5), io.read(&mut b)).await?? == 1, "closed: {head:?}");
+        head.push(b[0]);
+    }
+    Ok(String::from_utf8(head)?)
+}
+
+async fn send_raw<S: AsyncRead + AsyncWrite + Unpin>(mut io: S, head: &str, body: &[u8]) -> anyhow::Result<HttpResponse> {
+    io.write_all(head.as_bytes()).await?;
+    io.write_all(body).await?;
+    io.flush().await?;
+    read_response(&mut io).await
+}
+
+fn uploads_dir(s: &TestServer) -> std::path::PathBuf {
+    s.srv.config().server.data_dir.join("uploads")
+}
+
+/// The root cause behind uploads failing behind Caddy and other HTTP/2 and HTTP/3 proxies: a
+/// proxy that receives a body without a length forwards it chunked, and every such upload was
+/// refused with 411. The size is now enforced as the body streams in instead.
+#[tokio::test]
+async fn a_body_forwarded_chunked_by_a_proxy_is_taken_and_its_size_enforced() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let head = |put: &str| {
+        format!(
+            "PUT {put} HTTP/1.1\r\nHost: quark.test\r\nX-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n\
+             Content-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+    };
+    let data = pattern(300_000);
+    let (put, get) = slot(&mut alice, "clip.mp4", data.len() as u64, Some("video/mp4")).await?;
+    let r = send_raw(TcpStream::connect(s.web()).await?, &head(&put), &chunked(&data, &[1, 4095, 65_536, 7, 100_000])).await?;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = http_request(s.web(), "GET", &get, &[], b"").await?;
+    assert_eq!((r.status, r.header("content-length")), (200, Some("300000")));
+    assert!(r.body == data, "the file is stored exactly as sent");
+
+    // One byte too many is refused as it arrives, and the slot can be used again.
+    let (put, get) = slot(&mut alice, "ten.mp4", 10, Some("video/mp4")).await?;
+    let token = get.split('/').nth(2).unwrap().to_string();
+    let r = send_raw(TcpStream::connect(s.web()).await?, &head(&put), &chunked(&pattern(11), &[6])).await?;
+    assert_eq!(r.status, 413);
+    let r = send_raw(TcpStream::connect(s.web()).await?, &head(&put), &chunked(&pattern(9), &[6])).await?;
+    assert_eq!(r.status, 400, "one byte short");
+    assert!(!uploads_dir(&s).join(format!(".{token}.part")).exists(), "no partial file is left behind");
+    let r = send_raw(TcpStream::connect(s.web()).await?, &head(&put), &chunked(&pattern(10), &[3])).await?;
+    assert_eq!(r.status, 201, "{}", r.text());
+
+    // Neither a length nor chunks: nothing says how big the body is.
+    let (put, _) = slot(&mut alice, "none.bin", 10, None).await?;
+    let bare = format!("PUT {put} HTTP/1.1\r\nHost: quark.test\r\nConnection: close\r\n\r\n");
+    assert_eq!(send_raw(TcpStream::connect(s.web()).await?, &bare, b"").await?.status, 411);
+    Ok(())
+}
+
+/// A video of tens of MB over Quark's own HTTPS listener, the way phones send it: headers with
+/// `Expect: 100-continue`, the body only after the go-ahead, and it lands on disk as it streams
+/// (never held in memory). Then played back the way AVPlayer and browsers do, with ranges.
+#[tokio::test]
+async fn a_large_video_streams_to_disk_over_https_and_plays_back_in_ranges() -> anyhow::Result<()> {
+    let s = TestServer::start_with(Options { listen_extra: "https = [\"127.0.0.1:0\"]".into(), ..Default::default() }).await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let tls = s.web_ports()[1];
+    let data = pattern(40 << 20);
+    let (put, get) = slot_urls(&mut alice, "Holiday clip.mp4", data.len() as u64, Some("video/mp4")).await?;
+    assert!(put.starts_with(&format!("https://quark.test:{}/upload/", tls.port())), "{put}");
+    let (put, get) = (path_of(&put), path_of(&get));
+    let token = get.split('/').nth(2).unwrap().to_string();
+    let part = uploads_dir(&s).join(format!(".{token}.part"));
+
+    let mut io = https_stream(tls, b"", "quark.test").await?;
+    let head = format!(
+        "PUT {put} HTTP/1.1\r\nHost: quark.test:{}\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        tls.port(),
+        data.len()
+    );
+    io.write_all(head.as_bytes()).await?;
+    io.flush().await?;
+    let interim = read_head(&mut io).await?;
+    assert!(interim.starts_with("HTTP/1.1 100"), "the go-ahead comes before any body: {interim}");
+    let half = data.len() / 2;
+    for piece in data[..half].chunks(64 * 1024) {
+        io.write_all(piece).await?;
+    }
+    io.flush().await?;
+    let on_disk = || std::fs::metadata(&part).map_or(0, |m| m.len());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while on_disk() + (1 << 20) < half as u64 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(on_disk() + (1 << 20) >= half as u64, "half the body is on disk while the rest is still coming ({} bytes)", on_disk());
+    for piece in data[half..].chunks(64 * 1024) {
+        io.write_all(piece).await?;
+    }
+    io.flush().await?;
+    let r = read_response(&mut io).await?;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert!(!part.exists());
+
+    let fetch = |method: &'static str, headers: &'static [(&'static str, &'static str)]| {
+        let get = get.clone();
+        async move { https_request(tls, b"", "quark.test", method, &get, headers, b"").await }
+    };
+    let r = fetch("HEAD", &[]).await?;
+    assert_eq!((r.status, r.header("content-length"), r.header("accept-ranges")), (200, Some("41943040"), Some("bytes")));
+    assert_eq!(r.header("content-type"), Some("video/mp4"));
+    assert!(r.header("content-disposition").is_some_and(|d| d.starts_with("inline")));
+    // AVPlayer's first probe, then a seek into the middle, then the tail.
+    let r = fetch("GET", &[("Range", "bytes=0-1")]).await?;
+    assert_eq!((r.status, r.header("content-range")), (206, Some("bytes 0-1/41943040")));
+    assert_eq!(r.body, &data[..2]);
+    let r = fetch("GET", &[("Range", "bytes=20971520-21037055")]).await?;
+    assert_eq!(r.status, 206);
+    assert!(r.body == data[20_971_520..21_037_056]);
+    let r = fetch("GET", &[("Range", "bytes=41943000-")]).await?;
+    assert_eq!((r.header("content-range"), r.body.len()), (Some("bytes 41943000-41943039/41943040"), 40));
+    let r = fetch("GET", &[]).await?;
+    assert!(r.status == 200 && r.body == data, "the whole video comes back intact");
+    Ok(())
+}
+
+/// A PUT a client announces with `Expect: 100-continue` is answered at once when it can't
+/// succeed, so the phone doesn't send megabytes that would be thrown away.
+#[tokio::test]
+async fn refusals_come_before_the_body_is_sent() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let (put, _) = slot(&mut alice, "a.bin", 3, None).await?;
+    assert_eq!(http_request(s.web(), "PUT", &put, &[], b"abc").await?.status, 201);
+    let (big, _) = slot(&mut alice, "b.bin", 1000, None).await?;
+    for (path, length, status) in [(&put, 3, "409"), (&big, 5_000_000, "413")] {
+        let mut tcp = TcpStream::connect(s.web()).await?;
+        let head = format!("PUT {path} HTTP/1.1\r\nHost: quark.test\r\nContent-Length: {length}\r\nExpect: 100-continue\r\n\r\n");
+        tcp.write_all(head.as_bytes()).await?;
+        let answer = read_head(&mut tcp).await?;
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status}")), "{answer}");
+    }
+    Ok(())
+}
+
+/// Two uploads to one slot at the same time (a client retrying while its first try still
+/// runs): the second is refused, the first completes, and the file is the first one's.
+#[tokio::test]
+async fn a_second_upload_to_a_busy_slot_is_refused() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let first = vec![1u8; 2000];
+    let (put, get) = slot(&mut alice, "a.bin", 2000, None).await?;
+    let mut running = start_put(s.web(), &put, 2000, &first[..500]).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = http_request(s.web(), "PUT", &put, &[], &[2u8; 2000]).await?;
+    assert_eq!(r.status, 409, "{}", r.text());
+    running.write_all(&first[500..]).await?;
+    let r = read_response(&mut running).await?;
+    assert_eq!(r.status, 201);
+    assert_eq!(http_request(s.web(), "GET", &get, &[], b"").await?.body, first);
+    assert_eq!(http_request(s.web(), "PUT", &put, &[], &[2u8; 2000]).await?.status, 409, "and it stays used");
+    Ok(())
+}
+
+/// Turning file sharing off stops uploads at once, slots already handed out included; files
+/// already shared stay reachable, since they're linked in people's chat history.
+#[tokio::test]
+async fn turning_files_off_stops_uploads_to_slots_already_granted() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let (put, get) = slot(&mut alice, "kept.txt", 4, None).await?;
+    assert_eq!(http_request(s.web(), "PUT", &put, &[], b"kept").await?.status, 201);
+    let (pending, _) = slot(&mut alice, "late.txt", 4, None).await?;
+    s.set_settings(|st| st.files.on = false).await?;
+    assert_eq!(http_request(s.web(), "PUT", &pending, &[], b"late").await?.status, 403);
+    assert_eq!(http_request(s.web(), "GET", &get, &[], b"").await?.body, b"kept");
+    Ok(())
+}
+
+/// Where slots point in each way of running Quark.
+#[tokio::test]
+async fn slot_urls_follow_public_url_and_the_web_listeners_own_tls() -> anyhow::Result<()> {
+    let s = TestServer::start_with(Options {
+        listen_extra: "https = [\"127.0.0.1:0\"]".into(),
+        extra_config: "[http]\npublic_url = \"https://files.example.net:8443/chat/\"\n".into(),
+        ..Default::default()
+    })
+    .await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let (put, get) = slot_urls(&mut alice, "a.txt", 3, None).await?;
+    assert!(put.starts_with("https://files.example.net:8443/chat/upload/") && put.contains("?e="), "public_url wins: {put}");
+    assert!(get.starts_with("https://files.example.net:8443/chat/upload/") && !get.contains('?'), "{get}");
+
+    // http.tls: the plain listener does TLS itself, so links name its port, and they work.
+    let s = TestServer::start_with(Options { extra_config: "[http]\ntls = true\n".into(), ..Default::default() }).await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let web = s.web_ports()[0];
+    let (put, get) = slot_urls(&mut alice, "b.txt", 3, Some("text/plain")).await?;
+    assert!(put.starts_with(&format!("https://quark.test:{}/upload/", web.port())), "{put}");
+    let r = https_request(web, b"", "quark.test", "PUT", &path_of(&put), &[], b"abc").await?;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(https_request(web, b"", "quark.test", "GET", &path_of(&get), &[], b"").await?.body, b"abc");
+    Ok(())
+}
+
+/// The Fly.io path: Fly's proxy puts a PROXY header before the TLS handshake on 443, which
+/// reaches Quark's own HTTPS listener; slots name 443, and the PUT and GET work through it.
+#[tokio::test]
+async fn uploads_work_through_a_tcp_proxy_with_proxy_protocol() -> anyhow::Result<()> {
+    let s = TestServer::start_with(Options {
+        listen_extra: "proxy_protocol = [\"127.0.0.0/8\"]\nhttps = [\"127.0.0.1:0\"]".into(),
+        ..Default::default()
+    })
+    .await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let tls = s.web_ports()[1];
+    let hdr = quark::proxy::header("203.0.113.77:50123".parse()?, tls);
+    let data = pattern(3 << 20);
+    let (put, get) = slot_urls(&mut alice, "IMG_0001.HEIC", data.len() as u64, Some("image/heic")).await?;
+    assert!(put.starts_with("https://quark.test/upload/"), "{put}");
+    let r = https_request(tls, &hdr, "quark.test", "PUT", &path_of(&put), &[("Content-Type", "image/heic")], &data).await?;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = https_request(tls, &hdr, "quark.test", "GET", &path_of(&get), &[], b"").await?;
+    assert_eq!(r.header("content-type"), Some("image/heic"));
+    assert!(r.body == data);
+    Ok(())
+}
+
+/// Names with spaces, accents, other scripts and characters that mean something in URLs survive
+/// the trip, whichever equivalent percent-encoding the app (or a proxy) puts on the path.
+#[tokio::test]
+async fn filenames_with_spaces_unicode_and_url_characters_round_trip() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    for (name, encoded) in [
+        ("My photo (1).jpg", "My%20photo%20%281%29.jpg"),
+        ("日本の夏 ü.png", "%E6%97%A5%E6%9C%AC%E3%81%AE%E5%A4%8F%20%C3%BC.png"),
+        ("100% done #1.txt", "100%25%20done%20%231.txt"),
+        ("a+b&c=d;e.pdf", "a%2Bb%26c%3Dd%3Be.pdf"),
+    ] {
+        let (put, get) = slot(&mut alice, name, 2, None).await?;
+        assert!(get.ends_with(&format!("/{encoded}")), "{name}: {get}");
+        // An app that writes the hex digits in lowercase and leaves parentheses unescaped.
+        let respelled = put.replace(encoded, &lower_hex(encoded).replace("%28", "(").replace("%29", ")"));
+        let r = http_request(s.web(), "PUT", &respelled, &[], b"ok").await?;
+        assert_eq!(r.status, 201, "{name}: {respelled}: {}", r.text());
+        let r = http_request(s.web(), "GET", &get, &[], b"").await?;
+        assert_eq!(r.body, b"ok");
+        let d = r.header("content-disposition").unwrap_or_default().to_string();
+        assert!(d.contains(&format!("filename*=UTF-8''{encoded}")), "{name}: {d}");
+        assert!(d.is_ascii(), "the header itself stays ASCII: {d}");
+    }
+    Ok(())
+}
+
+/// Percent-escapes with lowercase hex digits (`%C3%BC` as `%c3%bc`).
+fn lower_hex(s: &str) -> String {
+    let mut out = String::new();
+    let mut left = 0;
+    for c in s.chars() {
+        if c == '%' {
+            left = 2;
+            out.push(c);
+        } else if left > 0 {
+            left -= 1;
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A PNG with an eXIf chunk.
+fn png_with_exif() -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (kind, data) in
+        [(&b"IHDR"[..], &[0u8, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0][..]), (b"eXIf", b"MM\0\x2a\0\0\0\x08GPS"), (b"IEND", b"")]
+    {
+        v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        v.extend_from_slice(kind);
+        v.extend_from_slice(data);
+        v.extend_from_slice(&[0, 0, 0, 0]);
+    }
+    v
+}
+
+/// The start of a HEIC file: an `ftyp` box, then a `meta` box naming an Exif item.
+fn heic_with_exif() -> Vec<u8> {
+    let mut v = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".to_vec();
+    v.extend_from_slice(b"\0\0\0\x1cmeta\0\0\0\0\0\0\0\x10iinf\0\0\0\0Exif");
+    v.extend(pattern(5000));
+    v
+}
+
+/// A JPEG of a few MB whose EXIF carries a location, with scan data long enough to cross many
+/// network reads and stuffed 0xFF bytes in it, as encoders write them. Returns it with and
+/// without the EXIF segment.
+fn big_jpeg_with_gps() -> (Vec<u8>, Vec<u8>) {
+    let exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x88\x25\0\x04\0\0\0\x01\0\0\0\x1a\0\0\0\0GPS 52.52N 13.40E";
+    let mut scan: Vec<u8> = pattern(3 << 20).into_iter().map(|b| if b == 0xFF { 0xFE } else { b }).collect();
+    for i in (1000..scan.len() - 1).step_by(4099) {
+        scan[i] = 0xFF;
+        scan[i + 1] = 0x00;
+    }
+    let sos = [0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0];
+    let mut with = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, (exif.len() + 2) as u8];
+    with.extend_from_slice(exif);
+    let mut without = vec![0xFF, 0xD8];
+    for v in [&mut with, &mut without] {
+        v.extend_from_slice(&sos);
+        v.extend_from_slice(&scan);
+        v.extend_from_slice(&[0xFF, 0xD9]);
+    }
+    (with, without)
+}
+
+/// With photo metadata stripping on, a multi-MB JPEG loses exactly its EXIF however the body
+/// is cut up on the way, while PNG and HEIC photos (which the scrubber doesn't touch) and the
+/// served types are left exactly as sent.
+#[tokio::test]
+async fn photo_stripping_handles_real_sized_jpegs_and_leaves_png_and_heic_intact() -> anyhow::Result<()> {
+    let s = TestServer::start_with(Options { extra_config: "[http]\nstrip_photo_metadata = true\n".into(), ..Default::default() }).await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let (jpeg, stripped) = big_jpeg_with_gps();
+    let (put, get) = slot(&mut alice, "IMG_2001.JPG", jpeg.len() as u64, Some("image/jpeg")).await?;
+    let head = format!("PUT {put} HTTP/1.1\r\nHost: quark.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+    let r = send_raw(TcpStream::connect(s.web()).await?, &head, &chunked(&jpeg, &[1, 3, 5, 4096, 1, 65_535])).await?;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = http_request(s.web(), "GET", &get, &[], b"").await?;
+    assert_eq!(r.header("content-length").map(String::from), Some(stripped.len().to_string()));
+    assert!(r.body == stripped, "only the EXIF segment went");
+
+    for (name, ctype, body) in [("IMG_2002.PNG", "image/png", png_with_exif()), ("IMG_2003.HEIC", "image/heic", heic_with_exif())] {
+        let (put, get) = slot(&mut alice, name, body.len() as u64, Some(ctype)).await?;
+        assert_eq!(http_request(s.web(), "PUT", &put, &[("Content-Type", ctype)], &body).await?.status, 201);
+        let r = http_request(s.web(), "GET", &get, &[], b"").await?;
+        assert_eq!(r.header("content-type"), Some(ctype));
+        assert!(r.body == body, "{name} is stored byte for byte");
+    }
+    Ok(())
+}
+
+/// Web clients (Converse.js, Movim) upload from the browser: the preflight allows the headers
+/// they ask for, and PUT, GET and HEAD answers can be read cross-origin.
+#[tokio::test]
+async fn browsers_can_upload_and_read_files_cross_origin() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let (put, get) = slot(&mut alice, "cat.png", 4, Some("image/png")).await?;
+    let origin = ("Origin", "https://webchat.example");
+    let asked = [origin, ("Access-Control-Request-Method", "PUT"), ("Access-Control-Request-Headers", "content-type,x-requested-with")];
+    let r = http_request(s.web(), "OPTIONS", &put, &asked, b"").await?;
+    assert_eq!(r.status, 204);
+    assert_eq!(r.header("access-control-allow-origin"), Some("*"));
+    assert_eq!(r.header("access-control-allow-headers"), Some("content-type,x-requested-with"));
+    assert!(r.header("access-control-allow-methods").is_some_and(|m| m.contains("PUT") && m.contains("HEAD")));
+    let r = http_request(s.web(), "PUT", &put, &[origin, ("Content-Type", "image/png")], b"\x89PNG").await?;
+    assert_eq!((r.status, r.header("access-control-allow-origin")), (201, Some("*")));
+    for method in ["GET", "HEAD"] {
+        let r = http_request(s.web(), method, &get, &[origin, ("Range", "bytes=0-1")], b"").await?;
+        assert_eq!((r.status, r.header("access-control-allow-origin")), (206, Some("*")), "{method}");
+        assert!(r.header("access-control-expose-headers").is_some_and(|h| h.contains("Content-Range")));
+    }
+    Ok(())
+}
+
+/// Files are served from the chat domain, next to the dashboard: uploaded HTML and SVG must
+/// never run script there, and only media and plain text show in the browser.
+#[tokio::test]
+async fn uploaded_html_and_svg_are_downloaded_and_cannot_run_script() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let page = b"<script>fetch('/dashboard/api/session')</script>";
+    for (name, ctype, inline) in [
+        ("page.html", Some("text/html"), false),
+        ("logo.svg", Some("image/svg+xml"), false),
+        ("page.xhtml", Some("application/xhtml+xml"), false),
+        ("notes.txt", None, true),
+        ("photo.jpg", None, true),
+    ] {
+        let (put, get) = slot(&mut alice, name, page.len() as u64, ctype).await?;
+        assert_eq!(http_request(s.web(), "PUT", &put, &[], page).await?.status, 201);
+        let r = http_request(s.web(), "GET", &get, &[], b"").await?;
+        let disposition = r.header("content-disposition").unwrap_or_default();
+        assert_eq!(disposition.starts_with("inline"), inline, "{name}: {disposition}");
+        assert_eq!(r.header("x-content-type-options"), Some("nosniff"), "{name}");
+        let csp = r.header("content-security-policy").unwrap_or_default();
+        assert!(csp.contains("default-src 'none'") && csp.contains("sandbox") && !csp.contains("script-src"), "{name}: {csp}");
+    }
+    Ok(())
+}
+
+/// The uploads folder disappearing under a running server (a volume remounted, a cleanup script)
+/// doesn't break uploads until a restart.
+#[tokio::test]
+async fn uploads_recreate_a_missing_uploads_folder() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    std::fs::remove_dir_all(uploads_dir(&s))?;
+    let (put, get) = slot(&mut alice, "a.txt", 2, None).await?;
+    assert_eq!(http_request(s.web(), "PUT", &put, &[], b"hi").await?.status, 201);
+    assert_eq!(http_request(s.web(), "GET", &get, &[], b"").await?.body, b"hi");
+    Ok(())
+}
+
+/// A slot past its time is refused even with a URL whose own expiry hasn't come yet.
+#[tokio::test]
+async fn an_expired_slot_takes_no_upload() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let (put, get) = slot(&mut alice, "late.txt", 2, None).await?;
+    let token = get.split('/').nth(2).unwrap().to_string();
+    s.srv.db.write(move |t| t.execute("UPDATE uploads SET slot_expires = 1 WHERE token = ?1", [token])).await?;
+    assert_eq!(http_request(s.web(), "PUT", &put, &[], b"hi").await?.status, 409);
+    assert_eq!(http_request(s.web(), "GET", &get, &[], b"").await?.status, 404);
     Ok(())
 }

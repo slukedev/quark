@@ -303,7 +303,8 @@ impl State {
                 let mut made_room = Vec::new();
                 // A limit at the most this server keeps means "as many as possible": the client
                 // never asked to lose its oldest bookmark, so a full node refuses instead. The
-                // OMEMO 2 bundles node lets go of bundles of devices no longer listed first.
+                // OMEMO 2 bundles node lets go of bundles of devices no longer listed, and never
+                // of a listed device's, whatever its limit: that device would stop receiving.
                 let bundles = node == omemo::V2_BUNDLES;
                 if cfg.persist && (cfg.max_items >= MAX_ITEMS || bundles) {
                     let (count, replaces) = store::fill(t, &o, &node, &item.id)?;
@@ -311,9 +312,13 @@ impl State {
                         if bundles {
                             made_room.extend(omemo::evict_v2_bundle(t, &o)?);
                         }
-                        if made_room.is_empty() && cfg.max_items >= MAX_ITEMS {
-                            return Ok(Err(StanzaError::new(Condition::ResourceConstraint)
-                                .with_text(format!("This node is full ({MAX_ITEMS} items); remove one first."))));
+                        if made_room.is_empty() {
+                            let text = if bundles {
+                                format!("This node is full ({} bundles of devices in use); remove a device first.", cfg.keep())
+                            } else {
+                                format!("This node is full ({MAX_ITEMS} items); remove one first.")
+                            };
+                            return Ok(Err(StanzaError::new(Condition::ResourceConstraint).with_text(text)));
                         }
                     }
                 }

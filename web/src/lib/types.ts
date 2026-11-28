@@ -11,8 +11,34 @@ export interface Settings {
   federation: boolean;
   web: boolean;
   calls: { on: boolean; host: string };
+  /** Quark's own, not Gluon's: left out, `settings.set` keeps it as it was. */
+  pushServer?: PushServer;
+  /** Quark's own, like `pushServer`: a minimum length for new passwords, off by default. */
+  minPassword?: MinPassword;
+  /** Quark's own, like `pushServer`: dashboard sign-ins for one account wait after wrong passwords, off by default. */
+  lockout?: Lockout;
   welcome: string | null;
   contact: string | null;
+}
+
+export interface PushServer {
+  on: boolean;
+  host: string;
+  federated: boolean;
+}
+
+export interface MinPassword {
+  on: boolean;
+  /** Characters, 1 to 128. */
+  length: number;
+}
+
+export interface Lockout {
+  on: boolean;
+  /** Wrong passwords before waits start, 1 to 100. */
+  tries: number;
+  /** The longest wait, 1 to 1440. */
+  minutes: number;
 }
 
 export interface Invite {
@@ -74,6 +100,9 @@ export interface HostSnapshot {
   rooms: Room[];
   groupsHost: string | null;
   filesHost: string | null;
+  pushHost?: string | null;
+  pushDevices?: number | null;
+  pushGateway?: boolean;
   modules: string[];
   requireEncryption: boolean;
   tls: Tls | null;
@@ -121,6 +150,8 @@ export interface Me {
   devices: MyDevice[];
   storageMb?: number;
   canInvite?: boolean;
+  /** Characters a new password needs; null or missing: any password that isn't empty. */
+  minPassword?: number | null;
 }
 
 export type OmemoVersion = "legacy" | "v2";
@@ -147,16 +178,52 @@ export interface DashSession {
 export type UpdateAuto = "off" | "notify" | "install";
 export type UpdateChannel = "stable" | "edge";
 
+export interface BuildView {
+  version: string;
+  /** 40 lowercase hex characters, or null for a local build. */
+  commit: string | null;
+  /** The commit's time. */
+  time: number | null;
+  channel: "stable" | "edge" | "dev";
+}
+
+export interface UpdateCommit {
+  sha: string;
+  title: string;
+  url: string | null;
+}
+
 export interface UpdateInfo {
   current: string;
   latest: string | null;
   notes: string | null;
   url: string | null;
   published: number | null;
-  mode: "binary" | "container";
+  mode: "binary" | "container" | "volume";
   canInstall: boolean;
   auto: UpdateAuto;
   checkedAt: number;
+  build?: BuildView;
+  channel?: UpdateChannel;
+  latestBuild?: BuildView | null;
+  commits?: UpdateCommit[] | null;
+  totalCommits?: number | null;
+  compareUrl?: string | null;
+  repoUrl?: string | null;
+  /** Why this install can't update itself, as one sentence. */
+  installBlocked?: string | null;
+}
+
+export type UpdatePhase = "idle" | "checking" | "downloading" | "verifying" | "installing" | "restarting" | "failed";
+
+export interface UpdateStatus {
+  phase: UpdatePhase;
+  received: number;
+  total: number | null;
+  target: BuildView | null;
+  error: string | null;
+  startedAt: number;
+  build: BuildView;
 }
 
 export interface ConfigCheck {

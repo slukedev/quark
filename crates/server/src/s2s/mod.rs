@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use hickory_resolver::TokioResolver;
 use parking_lot::{Mutex, RwLock};
-use quark_core::{Condition, Element, StanzaError};
+use quark_core::{Condition, Element, ErrorType, StanzaError};
 use rustls::sign::CertifiedKey;
 use serde::Serialize;
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -369,6 +369,11 @@ impl S2s {
             },
             None => el,
         };
+        if out.len() >= cfg.s2s.max_outgoing.max(1) && !out.contains_key(&pair) {
+            drop(out);
+            let text = format!("This server is connected to too many others right now to reach {remote}. Try again later.");
+            return bounce(srv, el, StanzaError::new(Condition::ResourceConstraint).with_type(ErrorType::Wait).with_text(text));
+        }
         let Some(me) = self.me() else { return };
         let (tx, rx) = mpsc::channel(cfg.limits.max_queue.max(16));
         // A fresh channel has room.

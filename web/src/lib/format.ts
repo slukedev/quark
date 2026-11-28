@@ -13,6 +13,10 @@ export function plural(n: number, word: string, many = `${word}s`): string {
   return `${count(n)} ${n === 1 ? word : many}`;
 }
 
+export function pushDevices(n: number): string {
+  return n ? `${plural(n, "device")} registered` : "No devices yet";
+}
+
 /** "just now", "4 min ago", "3 h ago", "yesterday", "12 days ago", and the same forward in time. */
 export function relative(at: number | null | undefined, now: number): string {
   if (at === null || at === undefined) return "never";

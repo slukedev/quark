@@ -1,27 +1,26 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "react-router";
 import { ApiError, call } from "../lib/api";
-import { readPrefs, setAuto, setChannel, type Edit } from "../lib/config-edit";
 import { refreshSnapshot, saveSettings, useCmd, useHost } from "../lib/data";
-import { count, relative } from "../lib/format";
-import { useNow } from "../lib/hooks";
+import { count, pushDevices } from "../lib/format";
 import { transport } from "../lib/session";
-import type { ConfigCheck, HistoryKeep, HostSnapshot, Settings as S, Snapshot, UpdateAuto, UpdateChannel } from "../lib/types";
+import { buildLabel, hasUpdate, updateLabel } from "../lib/updater";
+import type { ConfigCheck, HistoryKeep, HostSnapshot, Lockout, MinPassword, PushServer, Settings as S, Snapshot } from "../lib/types";
 import { PageHeader, useUpdateInfo } from "../shell/Shell";
 import { Notice, Skeleton, StateLine } from "../ui/bits";
 import { Disclosure } from "../ui/Disclosure";
-import { Button } from "../ui/Button";
+import { Button, ButtonLink } from "../ui/Button";
 import { Segmented, Select, Switch } from "../ui/Controls";
 import { Field, Input, PasswordInput, TextArea } from "../ui/Field";
 import { Icon } from "../ui/Icon";
 import { toast } from "../ui/toast";
-import { UpdateDialog } from "./Update";
 import s from "./Settings.module.css";
 
 const HOST_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 const SECTIONS = [
   { id: "sign-up", label: "Sign-up" },
+  { id: "sign-in", label: "Sign-in" },
   { id: "history", label: "History" },
   { id: "groups", label: "Group chats" },
   { id: "files", label: "Photos and files" },
@@ -185,6 +184,90 @@ function CommitInput({ value, onCommit, validate, label, mono, after, placeholde
   );
 }
 
+type Apply = ReturnType<typeof useApply>;
+
+function PushServerRow({ host, push, apply }: { host: HostSnapshot; push: PushServer; apply: Apply }) {
+  const set = (what: string, change: Partial<PushServer>) => apply(what, (c) => (c.pushServer ? { ...c, pushServer: { ...c.pushServer, ...change } } : c));
+  const devices = host.pushDevices;
+  return (
+    <Row toggle title="Push server" description="Phones register here and get woken through your push gateway." control={<Switch aria-label="Push server" checked={push.on} onChange={(on) => void set("the push server", { on })} />}>
+      {push.on && (
+        <div className={s.more}>
+          <div className={s.status}>
+            {host.pushGateway === false ? (
+              <StateLine state="attention" label="No push gateway set in the config file." />
+            ) : typeof devices === "number" ? (
+              <StateLine state="ok" className="num" label={pushDevices(devices)} />
+            ) : (
+              <Skeleton w={150} h={14} />
+            )}
+          </div>
+          <CommitInput
+            label="Address"
+            mono
+            value={push.host}
+            validate={(x) => (HOST_RE.test(x.toLowerCase()) && x.toLowerCase() !== host.host ? null : `Use an address like push.${host.host}.`)}
+            onCommit={(x) => set("the push server address", { host: x.toLowerCase() })}
+          />
+          <Field label="Devices from">
+            {() => (
+              <Segmented
+                aria-label="Devices from"
+                value={push.federated ? "any" : "here"}
+                onChange={(x) => void set("who can register", { federated: x === "any" })}
+                options={[
+                  { value: "here", label: "This server" },
+                  { value: "any", label: "Any server" },
+                ]}
+              />
+            )}
+          </Field>
+          {push.federated && !host.settings.federation && (
+            <div className={`${s.status} ${s.appear}`}>
+              <StateLine state="attention" label="Other servers are off, so only devices here can register." />
+            </div>
+          )}
+        </div>
+      )}
+    </Row>
+  );
+}
+
+/** A whole number from `min` to `max`, as typed, or the sentence that says what's allowed. */
+function wholeIn(min: number, max: number, unit: string) {
+  return (x: string) => (/^\d+$/.test(x) && Number(x) >= min && Number(x) <= max ? null : `Between ${min} and ${max} ${unit}.`);
+}
+
+function SignInRows({ min, lockout, apply }: { min?: MinPassword; lockout?: Lockout; apply: Apply }) {
+  const setMin = (what: string, change: Partial<MinPassword>) => apply(what, (c) => (c.minPassword ? { ...c, minPassword: { ...c.minPassword, ...change } } : c));
+  const setLockout = (what: string, change: Partial<Lockout>) => apply(what, (c) => (c.lockout ? { ...c, lockout: { ...c.lockout, ...change } } : c));
+  return (
+    <>
+      {min && (
+        <Row toggle title="Minimum length" description="New passwords need at least this many characters." control={<Switch aria-label="Minimum password length" checked={min.on} onChange={(on) => void setMin("the minimum password length", { on })} />}>
+          {min.on && (
+            <div className={s.more}>
+              <CommitInput label="Characters" inputMode="numeric" value={String(min.length)} validate={wholeIn(1, 128, "characters")} onCommit={(x) => setMin("the minimum password length", { length: Number(x) })} />
+            </div>
+          )}
+        </Row>
+      )}
+      {lockout && (
+        <Row toggle title="Account lockout" description="Wrong passwords make that account wait to sign in to the dashboard." control={<Switch aria-label="Account lockout" checked={lockout.on} onChange={(on) => void setLockout("the account lockout", { on })} />}>
+          {lockout.on && (
+            <div className={s.more}>
+              <div className={`${s.pair} ${s.even}`}>
+                <CommitInput label="Tries allowed" inputMode="numeric" value={String(lockout.tries)} validate={wholeIn(1, 100, "tries")} onCommit={(x) => setLockout("the tries allowed", { tries: Number(x) })} />
+                <CommitInput label="Longest wait" inputMode="numeric" after="min" value={String(lockout.minutes)} validate={wholeIn(1, 1440, "minutes")} onCommit={(x) => setLockout("the longest wait", { minutes: Number(x) })} />
+              </div>
+            </div>
+          )}
+        </Row>
+      )}
+    </>
+  );
+}
+
 function ChatSettings({ host, snap }: { host: HostSnapshot; snap: Snapshot }) {
   const apply = useApply(host.host);
   const v = host.settings;
@@ -205,6 +288,12 @@ function ChatSettings({ host, snap }: { host: HostSnapshot; snap: Snapshot }) {
           />
         </Row>
       </Section>
+
+      {(v.minPassword || v.lockout) && (
+        <Section id="sign-in" title="Passwords and sign-in">
+          <SignInRows min={v.minPassword} lockout={v.lockout} apply={apply} />
+        </Section>
+      )}
 
       <Section id="history" title="Message history">
         <Row
@@ -268,6 +357,7 @@ function ChatSettings({ host, snap }: { host: HostSnapshot; snap: Snapshot }) {
 
       <Section id="push" title="Push notifications">
         <Row toggle title="When the app is closed" description="Phones get a short nudge through Apple or Google. The message itself stays here." control={<Switch aria-label="Notifications when the app is closed" checked={v.push} onChange={(x) => void apply("notifications", (c) => ({ ...c, push: x }))} />} />
+        {v.pushServer && <PushServerRow host={host} push={v.pushServer} apply={apply} />}
       </Section>
 
       <Section id="federation" title="Other servers">
@@ -372,134 +462,25 @@ function ExternalRelay() {
   );
 }
 
-/** Writes one edit to quark.toml: on the file as it is now, checked first, so a change made elsewhere isn't lost. */
-async function editConfig(edit: Edit): Promise<string> {
-  const t = transport();
-  const current = await call(t, "config.get", {});
-  const next = edit(current.text);
-  if (next === null) throw new ApiError(0, "config", "This part of the config file is written in a way this screen can't change. Edit it in the config file below.");
-  if (next === current.text) return next;
-  const check = await call(t, "config.check", { text: next });
-  if (!check.ok) throw new ApiError(0, "config", check.line ? `Line ${check.line}: ${check.message}` : check.message);
-  await call(t, "config.set", { text: next });
-  return next;
-}
-
 function ConfigSettings() {
   const config = useCmd("config.get", {}, { revalidateOnFocus: false });
   const update = useUpdateInfo(true);
-  const now = useNow(60_000);
-  const [pending, setPending] = useState<{ auto?: UpdateAuto; channel?: UpdateChannel }>({});
-  const [checking, setChecking] = useState(false);
-  const [updateOpen, setUpdateOpen] = useState(false);
-  const prefs = config.data ? readPrefs(config.data.text) : null;
-  const auto = pending.auto ?? prefs?.auto ?? "notify";
-  const channel = pending.channel ?? prefs?.channel ?? "stable";
-
-  async function change(next: typeof pending, edit: Edit, what: string): Promise<boolean> {
-    setPending((p) => ({ ...p, ...next }));
-    try {
-      const text = await editConfig(edit);
-      await config.mutate({ file: config.data?.file ?? "", text }, { revalidate: false });
-      return true;
-    } catch (e) {
-      toast.error(`Couldn't change ${what}`, e instanceof ApiError ? e.message : undefined);
-      return false;
-    } finally {
-      setPending((p) => {
-        const copy = { ...p };
-        for (const k of Object.keys(next) as (keyof typeof next)[]) delete copy[k];
-        return copy;
-      });
-    }
-  }
-
-  async function checkNow() {
-    setChecking(true);
-    try {
-      const info = await call(transport(), "update.check", {});
-      await update.mutate(info, { revalidate: false });
-      if (!info.latest || info.latest === info.current) toast.success("You're on the newest version");
-    } catch (e) {
-      toast.error("Couldn't check for updates", e instanceof ApiError ? e.message : undefined);
-    } finally {
-      setChecking(false);
-    }
-  }
-
   const info = update.data;
   // On servers with several domains, server-wide settings belong to the first domain's admins.
   if (config.error?.status === 403) return null;
-
+  const available = hasUpdate(info);
   return (
-    <>
-      <Section id="updates" title="Updates">
-        <Row
-          title="Version"
-          description={
-            info ? (
-              info.latest && info.latest !== info.current ? (
-                <>
-                  {info.current} now, {info.latest} is out.
-                </>
-              ) : (
-                <>
-                  {info.current} is the newest. Checked {relative(info.checkedAt, now)}.
-                </>
-              )
-            ) : update.error ? (
-              update.error.code === "unavailable" ? update.error.message : "Couldn't check for updates."
-            ) : (
-              <Skeleton w={180} h={14} />
-            )
-          }
-          control={
-            info?.latest && info.latest !== info.current ? (
-              <Button variant="primary" onClick={() => setUpdateOpen(true)}>
-                {info.canInstall && info.mode === "binary" ? `Install ${info.latest}` : `See ${info.latest}`}
-              </Button>
-            ) : (
-              <Button onClick={() => void checkNow()} loading={checking} icon="refresh">
-                Check now
-              </Button>
-            )
-          }
-        />
-        <Row title="Automatic updates" description={info?.mode === "container" ? "Containers update when you pull a new image." : auto === "install" ? "New releases install and restart overnight." : auto === "notify" ? "You see new releases here and choose when." : "Quark doesn't look for new releases."}>
-          <Segmented
-            aria-label="Automatic updates"
-            value={auto}
-            disabled={!prefs || prefs.locked.updates}
-            onChange={(x) => void change({ auto: x }, setAuto(x), "automatic updates")}
-            options={[
-              { value: "off", label: "Off" },
-              { value: "notify", label: "Tell me" },
-              { value: "install", label: "Install" },
-            ]}
-          />
-        </Row>
-        <Row
-          title="Releases"
-          description={channel === "edge" ? "Includes test releases before they're final." : "Final releases only."}
-          control={
-            <Segmented
-              aria-label="Releases"
-              size="sm"
-              value={channel}
-              disabled={!prefs || prefs.locked.updates}
-              onChange={(x) => void change({ channel: x }, setChannel(x), "the release channel")}
-              options={[
-                { value: "stable", label: "Stable" },
-                { value: "edge", label: "Edge" },
-              ]}
-            />
-          }
-        />
-        {prefs?.locked.updates && <p className={s.locked}>Set in the config file in a form this screen doesn't edit.</p>}
-      </Section>
-
-      {info?.latest && <UpdateDialog info={info} open={updateOpen} onOpenChange={setUpdateOpen} onDone={() => void (refreshSnapshot(), update.mutate())} />}
-    </>
+    <Section id="updates" title="Updates">
+      <Row
+        title="Version"
+        description={info ? (available ? `${info.current} now, ${updateLabel(info)} is out.` : `${buildLabel(info.build) || info.current}, the newest${info.channel === "edge" ? " on edge" : ""}.`) : update.error ? "Couldn't check for updates." : <Skeleton w={180} h={14} />}
+        control={
+          <ButtonLink to="/settings/update" variant={available ? "primary" : "secondary"}>
+            {available ? "See update" : "Manage"}
+          </ButtonLink>
+        }
+      />
+    </Section>
   );
 }
 
@@ -645,6 +626,13 @@ function useActiveSection(ready: boolean): string {
   return active;
 }
 
+/** Options that open under a switch ease in, but not the ones already open when the page loads. */
+function settleAfterFirstPaint(el: HTMLDivElement | null) {
+  if (!el) return;
+  let id = requestAnimationFrame(() => (id = requestAnimationFrame(() => (el.dataset.live = ""))));
+  return () => cancelAnimationFrame(id);
+}
+
 export default function Settings() {
   const { data: snap, host, error, isLoading } = useHost();
   const location = useLocation();
@@ -681,7 +669,7 @@ export default function Settings() {
     <div>
       <h1 className="sr-only">Settings for {host.host}</h1>
       {snap.hosts.length > 1 && <p className={s.forHost}>For {host.host}</p>}
-      <div className={s.layout}>
+      <div className={s.layout} ref={settleAfterFirstPaint}>
         <Index active={active} />
         <div className={s.sections}>
           <ChatSettings host={host} snap={snap} />

@@ -46,22 +46,62 @@ fn refuse((status, text): Refusal) -> Response {
     with_cors((status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("{text}\n")).into_response())
 }
 
-pub(super) async fn preflight() -> Response {
-    with_cors(
-        (
-            StatusCode::NO_CONTENT,
-            [
-                (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, PUT, OPTIONS"),
-                (header::ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type, Authorization, Range"),
-                (header::ACCESS_CONTROL_MAX_AGE, "86400"),
-            ],
-        )
-            .into_response(),
-    )
+/// CORS preflight for web clients (Converse.js, Movim): any request headers they ask for are
+/// allowed, since the URL's signature is what authorizes an upload.
+pub(super) async fn preflight(headers: HeaderMap) -> Response {
+    let asked = headers
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .filter(|v| v.len() <= 1024 && v.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || b"-_, ".contains(b)))
+        .cloned();
+    let allow = asked.unwrap_or(HeaderValue::from_static("Content-Type, Range"));
+    let mut r = StatusCode::NO_CONTENT.into_response();
+    let h = r.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, HEAD, PUT, OPTIONS"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, allow);
+    h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    with_cors(r)
 }
 
 fn essence(ctype: &str) -> String {
     ctype.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BodyLength {
+    Exact(u64),
+    Chunked,
+    Missing,
+}
+
+/// What a request says about its body's size. hyper has already refused requests whose
+/// `Content-Length` is malformed or contradicts `Transfer-Encoding`.
+fn body_length(headers: &HeaderMap) -> BodyLength {
+    if let Some(n) = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok()) {
+        return BodyLength::Exact(n);
+    }
+    let chunked = headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("chunked"));
+    if chunked {
+        BodyLength::Chunked
+    } else {
+        BodyLength::Missing
+    }
+}
+
+/// A write error as the client should see it: a full disk is the server's lasting problem, not
+/// something a retry fixes right away.
+fn write_failed(e: &std::io::Error, part: &Path) -> Refusal {
+    use std::io::ErrorKind;
+    if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) {
+        tracing::warn!(error = %e, path = %part.display(), "no room left for an upload");
+        return (StatusCode::INSUFFICIENT_STORAGE, "The server is out of space for files.");
+    }
+    tracing::warn!(error = %e, path = %part.display(), "couldn't write an upload");
+    (StatusCode::INTERNAL_SERVER_ERROR, "The server couldn't store the file.")
 }
 
 pub(super) async fn put(
@@ -100,19 +140,23 @@ pub(super) async fn put(
             return refuse((StatusCode::INTERNAL_SERVER_ERROR, "The server couldn't take the file."));
         }
     };
-    let Some(length) = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) else {
-        return refuse((StatusCode::LENGTH_REQUIRED, "The upload needs a Content-Length."));
-    };
-    if length != slot.size {
-        return refuse((StatusCode::BAD_REQUEST, "The upload must be exactly as big as the slot said."));
+    if !srv.host(&slot.host).is_some_and(|h| h.settings().files.on) {
+        return refuse((StatusCode::FORBIDDEN, "File sharing is off on this server."));
     }
-    // A type the client named in its slot request binds the PUT; one we guessed from the file
-    // name doesn't (the client never promised it, and may well send `image/jpg` or none).
-    if let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
-        if slot.ctype_given && essence(ct) != essence(&slot.ctype) && essence(&slot.ctype) != "application/octet-stream" {
-            return refuse((StatusCode::BAD_REQUEST, "The upload's Content-Type doesn't match the slot."));
+    // A proxy that got the body without a length (HTTP/2 or HTTP/3 from the client) forwards it
+    // chunked; the size is then enforced as it streams in.
+    match body_length(&headers) {
+        BodyLength::Exact(n) if n > slot.size => {
+            return refuse((StatusCode::PAYLOAD_TOO_LARGE, "The upload is bigger than the slot said."));
         }
+        BodyLength::Exact(n) if n < slot.size => {
+            return refuse((StatusCode::BAD_REQUEST, "The upload must be exactly as big as the slot said."));
+        }
+        BodyLength::Exact(_) | BodyLength::Chunked => {}
+        BodyLength::Missing => return refuse((StatusCode::LENGTH_REQUIRED, "The upload needs a Content-Length.")),
     }
+    // The PUT's Content-Type isn't held against the slot: the file is always served with the
+    // slot's type, and apps differ (`image/jpg`, another type for an encrypted file, or none).
     match upload::begin_upload(srv, &token).await {
         Ok(Begin::Ok) => {}
         Ok(Begin::Taken) => return refuse((StatusCode::CONFLICT, "This slot is in use or has expired.")),
@@ -209,11 +253,21 @@ fn deadline(size: u64) -> Duration {
 /// Streams the body to `part`, never holding more than a chunk in memory. Returns the bytes
 /// written, which is less than `size` when JPEG metadata was stripped (`strip`).
 async fn receive(body: Body, part: &Path, size: u64, strip: bool) -> Result<u64, Refusal> {
-    let internal = (StatusCode::INTERNAL_SERVER_ERROR, "The server couldn't store the file.");
-    let file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(part).await.map_err(|e| {
-        tracing::warn!(error = %e, path = %part.display(), "couldn't create an upload file");
-        internal
-    })?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let file = match options.open(part).await {
+        // The folder went away while running (a volume remounted, a cleanup script).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match part.parent() {
+            Some(dir) => {
+                tokio::fs::create_dir_all(dir).await.map_err(|e| write_failed(&e, part))?;
+                options.open(part).await
+            }
+            None => Err(e),
+        },
+        r => r,
+    }
+    .map_err(|e| write_failed(&e, part))?;
+    let failed = |e: std::io::Error| write_failed(&e, part);
     let mut w = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, file);
     let mut stream = body.into_data_stream();
     let mut scrubber = strip.then(super::jpeg::Scrubber::new);
@@ -238,7 +292,7 @@ async fn receive(body: Body, part: &Path, size: u64, strip: bool) -> Result<u64,
             }
             None => &chunk,
         };
-        w.write_all(data).await.map_err(|_| internal)?;
+        w.write_all(data).await.map_err(failed)?;
         written += data.len() as u64;
     }
     if got != size {
@@ -248,11 +302,11 @@ async fn receive(body: Body, part: &Path, size: u64, strip: bool) -> Result<u64,
         // Bytes the scrubber held back waiting for more (a cut-off marker, say) still belong.
         scrubbed.clear();
         s.finish(&mut scrubbed);
-        w.write_all(&scrubbed).await.map_err(|_| internal)?;
+        w.write_all(&scrubbed).await.map_err(failed)?;
         written += scrubbed.len() as u64;
     }
-    w.flush().await.map_err(|_| internal)?;
-    w.get_ref().sync_data().await.map_err(|_| internal)?;
+    w.flush().await.map_err(failed)?;
+    w.get_ref().sync_data().await.map_err(failed)?;
     Ok(written)
 }
 
@@ -433,6 +487,33 @@ mod tests {
         assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
         assert_eq!(http_date(784_111_777_000), "Sun, 06 Nov 1994 08:49:37 GMT");
         assert_eq!(http_date(1_709_210_096_000), "Thu, 29 Feb 2024 12:34:56 GMT");
+    }
+
+    #[test]
+    fn body_lengths() {
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(*k, HeaderValue::from_static(v));
+            }
+            m
+        };
+        assert_eq!(body_length(&h(&[("content-length", "42")])), BodyLength::Exact(42));
+        assert_eq!(body_length(&h(&[("transfer-encoding", "chunked")])), BodyLength::Chunked);
+        assert_eq!(body_length(&h(&[("transfer-encoding", "gzip, Chunked")])), BodyLength::Chunked);
+        assert_eq!(body_length(&h(&[("transfer-encoding", "gzip")])), BodyLength::Missing);
+        assert_eq!(body_length(&h(&[])), BodyLength::Missing);
+    }
+
+    #[test]
+    fn a_full_disk_is_told_apart() {
+        let part = Path::new("/x/.t.part");
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert_eq!(write_failed(&full, part).0, StatusCode::INSUFFICIENT_STORAGE);
+        let quota = std::io::Error::from(std::io::ErrorKind::QuotaExceeded);
+        assert_eq!(write_failed(&quota, part).0, StatusCode::INSUFFICIENT_STORAGE);
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(write_failed(&other, part).0, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

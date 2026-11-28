@@ -27,6 +27,8 @@ function watch(page) {
     if (/status of 401/.test(t)) return;
     if (/status of 429/.test(t)) return;
     if (/status of 403/.test(t) && page.__allow403) return;
+    // A restarting server answers 503 (or nothing) by design.
+    if (/status of 503/.test(t) && page.__allow503) return;
     errors.push(t);
   });
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
@@ -113,6 +115,145 @@ await test("a refused setting rolls back and says why", async (page) => {
   await fed.click();
   await page.getByText("Couldn't change chat with other servers").first().waitFor();
   await page.waitForFunction(() => document.querySelector('[aria-label="Chat with other servers"]')?.getAttribute("aria-checked") === "true");
+});
+
+await test("the push server turns on at once, names its gateway gap, and rolls back a refused change", async (page) => {
+  await signIn(page, "luke", "correct horse");
+  await page.goto(`${APP}/settings#push`);
+  const section = page.locator("#push");
+  const on = section.getByRole("switch", { name: "Push server" });
+  await on.waitFor();
+  assert.equal(await on.getAttribute("aria-checked"), "false");
+  assert.equal(await section.getByLabel("Address").count(), 0, "no options while it is off");
+
+  await control(EMBED, "latency", { ms: 500 });
+  await on.click();
+  assert.equal(await on.getAttribute("aria-checked"), "true", "flips at once");
+  assert.equal(await section.getByLabel("Address").inputValue(), "push.chat.example.com");
+  await section.getByText("No push gateway set in the config file.").waitFor({ timeout: 400 });
+  await control(EMBED, "latency", { ms: 0 });
+  await page.getByText(/set \[push_gateway\] in the config file/).first().waitFor();
+
+  const any = section.getByRole("radio", { name: "Any server" });
+  const saved = page.waitForResponse((r) => r.url().endsWith("/api/call") && r.request().postData()?.includes("settings.set"));
+  await any.click();
+  await saved;
+  await control(EMBED, "fail", { cmd: "settings.set", code: "internal" });
+  await section.getByRole("radio", { name: "This server" }).click();
+  await page.getByText("Couldn't change who can register").first().waitFor();
+  await page.waitForFunction(() => document.querySelector('#push [role="radio"][aria-checked="true"]')?.textContent === "Any server");
+
+  const kept = await page.evaluate(async () => {
+    const call = async (cmd, args) => (await (await fetch("/dashboard/api/call", { method: "POST", headers: { "content-type": "application/json", "x-quark-dashboard": "1" }, body: JSON.stringify({ cmd, args }) })).json()).value;
+    const gluon = await call("settings.get", { host: "chat.example.com" });
+    delete gluon.pushServer;
+    await call("settings.set", { host: "chat.example.com", settings: { ...gluon, web: false } });
+    return (await call("snapshot", {})).hosts[0];
+  });
+  assert.deepEqual(kept.settings.pushServer, { on: true, host: "push.chat.example.com", federated: true }, "settings without pushServer keep it");
+  assert.equal(kept.pushHost, "push.chat.example.com");
+
+  await page.getByRole("link", { name: "Overview" }).first().click();
+  const fact = page.locator("dt", { hasText: "Push server" }).locator("xpath=following-sibling::dd");
+  assert.equal(await fact.innerText(), "No push gateway set");
+  await page.evaluate(async () => {
+    const call = (cmd, args) => fetch("/dashboard/api/call", { method: "POST", headers: { "content-type": "application/json", "x-quark-dashboard": "1" }, body: JSON.stringify({ cmd, args }) }).then((r) => r.json());
+    const { value } = await call("config.get", {});
+    await call("config.set", { text: value.text + '\n[push_gateway]\nurl = "https://gw.example.net/xmpp"\nkey_id = "chat"\n' });
+  });
+  await page.waitForFunction(() => [...document.querySelectorAll("dt")].find((d) => d.textContent === "Push server")?.nextElementSibling?.textContent === "No devices yet", null, { timeout: 12_000 });
+});
+
+await test("push devices read the same in settings and on the overview, for each domain", async (page) => {
+  await control(EMBED, "reset", { scenario: "many" });
+  await signIn(page, "luke", "correct horse");
+  const fact = page.locator("dt", { hasText: "Push server" }).locator("xpath=following-sibling::dd");
+  await fact.waitFor();
+  assert.equal(await fact.innerText(), "1,284 devices registered");
+  await page.goto(`${APP}/settings#push`);
+  await page.locator("#push").getByText("1,284 devices registered").waitFor();
+  assert.equal(await page.getByText(/set \[push_gateway\]/).count(), 0);
+
+  await control(EMBED, "reset", { scenario: "multi" });
+  await signIn(page, "luke@chat.example.com", "correct horse");
+  await page.getByRole("heading", { level: 1 }).waitFor();
+  assert.equal(await fact.innerText(), "Off");
+  await page.goto(`${APP}/settings#push`);
+  await page.getByLabel("Domain").first().selectOption("family.example.org");
+  await page.getByRole("heading", { level: 1, name: "Settings for family.example.org" }).waitFor();
+  const section = page.locator("#push");
+  await section.getByText("1 device registered").waitFor();
+  await section.getByText("Other servers are off, so only devices here can register.").waitFor();
+});
+
+await test("passwords have no minimum length until one is set, and the dashboard checks it", async (page) => {
+  await signIn(page, "luke", "correct horse");
+  await page.goto(`${APP}/people`);
+  const addAccount = async (name, password) => {
+    await page.getByRole("button", { name: "Add account" }).first().click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Name").fill(name);
+    await dialog.getByLabel("Password", { exact: true }).fill(password);
+    assert.equal(await dialog.getByRole("button", { name: "Copy password" }).count(), 1, "a password can be copied whatever its length");
+    await dialog.getByRole("button", { name: "Add account" }).click();
+    return dialog;
+  };
+  await addAccount("kit", "k");
+  await page.getByText("Added kit@chat.example.com").waitFor();
+
+  await page.goto(`${APP}/settings#sign-in`);
+  const section = page.locator("#sign-in");
+  const min = section.getByRole("switch", { name: "Minimum password length" });
+  assert.equal(await min.getAttribute("aria-checked"), "false", "off by default");
+  assert.equal(await section.getByLabel("Characters").count(), 0, "no options while it is off");
+  await min.click();
+  assert.equal(await section.getByLabel("Characters").inputValue(), "8", "8 when turned on");
+  await page.getByText("New passwords need at least 8 characters. Passwords already set keep working.").first().waitFor();
+  await section.getByLabel("Characters").fill("200");
+  await section.getByLabel("Characters").press("Enter");
+  await section.getByText("Between 1 and 128 characters.").waitFor();
+  await section.getByLabel("Characters").fill("10");
+  await section.getByLabel("Characters").press("Enter");
+  await section.getByText("Saved", { exact: true }).waitFor();
+
+  await page.goto(`${APP}/people`);
+  const dialog = await addAccount("max", "too short");
+  await dialog.getByText("Use at least 10 characters.").waitFor();
+  await dialog.getByLabel("Password", { exact: true }).fill("long enough");
+  await dialog.getByRole("button", { name: "Add account" }).click();
+  await page.getByText("Added max@chat.example.com").waitFor();
+});
+
+await test("the account lockout is off until turned on, then makes one account wait", async (page) => {
+  /** Signs in outside the browser, so the admin's own session stays. */
+  const attempt = (jid, password) =>
+    fetch(`${EMBED}/dashboard/api/session`, { method: "POST", headers: { "content-type": "application/json", "x-quark-dashboard": "1" }, body: JSON.stringify({ jid, password }) }).then((r) => r.status);
+  await signIn(page, "luke", "correct horse");
+  await page.goto(`${APP}/settings#sign-in`);
+  const section = page.locator("#sign-in");
+  const lockout = section.getByRole("switch", { name: "Account lockout" });
+  assert.equal(await lockout.getAttribute("aria-checked"), "false", "off by default");
+  assert.equal(await section.getByLabel("Tries allowed").count(), 0, "no options while it is off");
+  for (let i = 0; i < 2; i++) assert.equal(await attempt("sam", "wrong"), 401);
+  assert.equal(await attempt("sam", "sam password"), 200, "no wait for the account while it is off");
+
+  await lockout.click();
+  assert.equal(await section.getByLabel("Tries allowed").inputValue(), "10");
+  assert.equal(await section.getByLabel("Longest wait").inputValue(), "5");
+  await section.getByLabel("Tries allowed").fill("0");
+  await section.getByLabel("Tries allowed").press("Enter");
+  await section.getByText("Between 1 and 100 tries.").waitFor();
+  const saved = page.waitForResponse((r) => r.url().endsWith("/api/call") && r.request().postData()?.includes('"tries":1'));
+  await section.getByLabel("Tries allowed").fill("1");
+  await section.getByLabel("Tries allowed").press("Enter");
+  await saved;
+  for (let i = 0; i < 2; i++) assert.equal(await attempt("sam", "wrong"), 401);
+  assert.equal(await attempt("sam", "sam password"), 429, "sam waits, even with the right password");
+  assert.equal(await attempt("luke", "correct horse"), 200, "other accounts and the address don't");
+
+  await lockout.click();
+  await page.getByText("Wrong passwords no longer make one account wait; the limits per address still apply.").first().waitFor();
+  assert.equal(await attempt("sam", "sam password"), 200, "turning it off lifts the wait");
 });
 
 await test("a text setting checks itself before saving", async (page) => {
@@ -276,6 +417,61 @@ await test("an expired session goes to sign-in and comes back", async (page) => 
   await page.getByLabel("Password", { exact: true }).fill("correct horse");
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.waitForURL(/\/groups$/);
+});
+
+await test("an edge update installs, rides out the restart and lands without a reload", async (page) => {
+  page.__allow503 = true;
+  await control(EMBED, "update", { scenario: "edge" });
+  await signIn(page, "luke", "correct horse");
+  await page.getByRole("heading", { level: 1 }).first().waitFor();
+  await page.getByRole("link", { name: "Install update" }).click();
+  await page.getByRole("heading", { level: 1, name: /^Edge [0-9a-f]{7} is ready\.$/ }).waitFor();
+  await page.getByRole("button", { name: "6 commits" }).click();
+  await page.getByText("Group chats: joins answer before history loads").waitFor();
+  await page.evaluate(() => (window.__noReload = true));
+  await page.getByRole("button", { name: "Update now" }).click();
+  await page.getByText(/^Downloading, \d+%$/).waitFor();
+  await page.getByText(/^Restarting/).waitFor({ timeout: 8000 });
+  assert.equal(await page.getByRole("alert").count(), 0, "no error while it restarts");
+  await page.getByText(/^Back online on edge [0-9a-f]{7}\.$/).waitFor({ timeout: 15_000 });
+  await page.getByRole("heading", { level: 1, name: /^Quark edge [0-9a-f]{7} is running\.$/ }).waitFor();
+  assert.equal(await page.evaluate(() => window.__noReload), true, "the page wasn't reloaded");
+});
+
+await test("a failed update says why and offers a retry; a container can't install", async (page) => {
+  await control(EMBED, "update", { scenario: "failing" });
+  await signIn(page, "luke", "correct horse");
+  await page.getByRole("heading", { level: 1 }).first().waitFor();
+  await page.goto(`${APP}/settings/update`);
+  await page.getByRole("button", { name: "Update now" }).click();
+  await page.getByRole("alert").getByText("The download doesn't match its checksum; nothing was changed.").waitFor({ timeout: 8000 });
+  await page.getByRole("button", { name: "Retry" }).waitFor();
+  await control(EMBED, "update", { scenario: "container" });
+  await page.reload();
+  await page.getByText("This container is updated with its image.").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Update now" }).count(), 0);
+  assert.equal(await page.getByRole("radio", { name: "Install" }).isDisabled(), true);
+});
+
+await test("switching tracks applies live and rolls back when refused", async (page) => {
+  await signIn(page, "luke", "correct horse");
+  await page.getByRole("heading", { level: 1 }).first().waitFor();
+  await page.goto(`${APP}/settings/update`);
+  const edge = page.getByRole("radio", { name: /^Edge/ });
+  await edge.click();
+  assert.equal(await edge.getAttribute("aria-checked"), "true", "flips at once");
+  await page.getByRole("heading", { level: 1, name: /^Edge [0-9a-f]{7} is ready\.$/ }).waitFor();
+  await control(EMBED, "fail", { cmd: "config.set", code: "internal" });
+  await page.getByRole("radio", { name: "Stable" }).click();
+  await page.getByText("Couldn't change the track").first().waitFor();
+  await page.waitForFunction(() => document.querySelector('[role="radio"][aria-checked="true"]')?.textContent?.startsWith("Edge"));
+});
+
+await test("members can't open the updater", async (page) => {
+  await signIn(page, "sam", "sam password");
+  await page.getByRole("heading", { level: 1 }).waitFor();
+  await page.goto(`${APP}/settings/update`);
+  await page.waitForURL(/\/account$/);
 });
 
 await test("signing out in one tab signs out the other", async (page, ctx) => {

@@ -1,5 +1,6 @@
 //! `me.*`: what anyone signed in to the dashboard may do, always about their own account.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,10 +21,11 @@ fn args<T: DeserializeOwned>(v: Value) -> Result<T, ApiError> {
     serde_json::from_value(v).map_err(|e| ApiError::invalid(format!("The request's arguments aren't right: {e}.")))
 }
 
-pub(super) async fn run(srv: &Arc<Server>, s: &Session, cmd: &str, a: Value) -> R {
+/// `ip`: the address the request came from, for the limits on wrong current passwords.
+pub(super) async fn run(srv: &Arc<Server>, s: &Session, ip: IpAddr, cmd: &str, a: Value) -> R {
     let r = match cmd {
         "me.get" => get(srv, s).await,
-        "me.password" => password(srv, s, args(a)?).await,
+        "me.password" => password(srv, s, ip, args(a)?).await,
         "me.signout" => sign_out(srv, s, args(a)?),
         "me.sessions" => sessions(srv, s).await,
         "me.sessions.revoke" => revoke(srv, s, args(a)?).await,
@@ -72,6 +74,8 @@ async fn get(srv: &Arc<Server>, s: &Session) -> R {
         "devices": devices,
         "storageMb": storage_mb,
         "canInvite": s.host.settings().sign_up != SignUp::Closed,
+        // Characters a new password needs (the `minPassword` setting); null: any but empty.
+        "minPassword": s.host.settings().min_password.required(),
     }))
 }
 
@@ -81,16 +85,20 @@ struct Password {
     next: String,
 }
 
-async fn password(srv: &Arc<Server>, s: &Session, a: Password) -> R {
+/// Wrong current passwords count like wrong sign-ins: per address, and per account when the
+/// `lockout` setting is on. A stolen session cookie can't guess the password any faster than a
+/// sign-in page could.
+async fn password(srv: &Arc<Server>, s: &Session, ip: IpAddr, a: Password) -> R {
     let limits = srv.ext::<limit::Limits>();
     let account = (s.host.domain.clone(), s.user.clone());
+    let lockout = s.host.settings().lockout.clone();
     let now = Instant::now();
-    if let Some(wait) = limits.by_account.wait(&account, now) {
+    if let Some(wait) = limits.wait(ip, &account, Some(&lockout), now) {
         return Err(ApiError::new("rate_limited", format!("Too many tries. Wait {} seconds, then try again.", wait.as_secs().max(1))));
     }
-    crate::accounts::check_password(&a.next).map_err(|e| ApiError::invalid(e.to_string()))?;
+    register::check_new_password(&s.host, &a.next, crate::accounts::SetBy::Owner).map_err(|e| ApiError::invalid(e.to_string()))?;
     if a.current.len() > 1024 || srv.accounts.check_sign_in(&s.host.domain, &s.user, &a.current).await? != Some(true) {
-        limits.by_account.fail(account, now);
+        limits.fail(ip, account, Some(&lockout), now);
         return Err(ApiError::invalid("The current password isn't right."));
     }
     register::change_password_keeping(srv, &s.host, &s.user, &a.next, None, crate::accounts::SetBy::Owner, Some(&s.id)).await.map_err(

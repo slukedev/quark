@@ -29,6 +29,7 @@ pub mod ping;
 pub mod presence;
 pub mod private;
 pub mod push;
+pub mod push_server;
 pub mod register;
 pub mod roster;
 pub mod time;
@@ -352,6 +353,7 @@ pub fn all() -> Vec<Arc<dyn Module>> {
         Arc::new(pep::Pep::default()),
         Arc::new(muc::Muc::new()),
         Arc::new(upload::Upload),
+        Arc::new(push_server::PushServer),
         Arc::new(crate::http::Web),
         Arc::new(crate::dashboard::Dashboard),
         Arc::new(crate::acme::Acme),

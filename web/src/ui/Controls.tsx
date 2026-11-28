@@ -17,13 +17,14 @@ export function Switch({ checked, onChange, disabled, id, "aria-label": label, "
 export interface Option<V extends string> {
   value: V;
   label: ReactNode;
+  disabled?: boolean;
 }
 
 export function Segmented<V extends string>({ value, onChange, options, disabled, "aria-label": label, size = "md", stretch }: { value: V; onChange: (v: V) => void; options: Option<V>[]; disabled?: boolean; "aria-label": string; size?: "sm" | "md"; stretch?: boolean }) {
   return (
     <RadioGroup className={s.segmented} data-size={size} data-stretch={stretch ? "" : undefined} value={value} onValueChange={(v) => onChange(v as V)} disabled={disabled} aria-label={label}>
       {options.map((o) => (
-        <Radio.Root key={o.value} value={o.value} className={s.segment}>
+        <Radio.Root key={o.value} value={o.value} className={s.segment} disabled={o.disabled}>
           {o.label}
         </Radio.Root>
       ))}

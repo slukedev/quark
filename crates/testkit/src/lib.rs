@@ -28,7 +28,10 @@ use tokio::net::TcpStream;
 pub use quark_core;
 
 mod web;
-pub use web::{http_request, http_request_with_prefix, https_request, BoshClient, HttpResponse, WsClient, VIA_TLS_PROXY};
+pub use web::{
+    http_request, http_request_with_prefix, https_request, https_stream, parse_http_response, BoshClient, HttpResponse, WsClient,
+    VIA_TLS_PROXY,
+};
 pub mod turn;
 
 /// The domain every test server serves.

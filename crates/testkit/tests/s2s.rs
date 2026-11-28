@@ -891,3 +891,32 @@ async fn messages_to_ip_literal_domains_never_reach_loopback() -> anyhow::Result
     assert_eq!(error_text(&err).as_deref(), Some("127.0.0.1 points at an address this server doesn't connect to."));
     Ok(())
 }
+
+#[tokio::test]
+async fn links_to_other_servers_are_capped() -> anyhow::Result<()> {
+    let a = TestServer::start_with(opts(A, "[s2s]\nmax_outgoing = 1\ntimeout_secs = 30\n")).await?;
+    // A server that accepts and then says nothing keeps a link waiting.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let at = silent.local_addr()?.to_string();
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((s, _)) = silent.accept().await {
+            open.push(s);
+        }
+    });
+    a.route("one.test", &at)?;
+    a.route("two.test", &at)?;
+    a.add_user("alice", "password-a").await?;
+    let mut alice = a.online("alice", "password-a", "phone").await?;
+    alice.send(&message("x@one.test", "chat", "first")).await?;
+    alice.expect_silence(Duration::from_millis(300)).await?;
+    alice.send(&message("x@two.test", "chat", "second")).await?;
+    let err = alice.expect(|e| is_message(e) && e.attr("type") == Some("error")).await?;
+    assert_eq!(err.attr("from"), Some("x@two.test"));
+    assert_eq!(error_condition(&err).as_deref(), Some("resource-constraint"));
+    // The link already being set up still takes more.
+    alice.send(&message("y@one.test", "chat", "third")).await?;
+    alice.expect_silence(Duration::from_millis(300)).await?;
+    held.abort();
+    Ok(())
+}

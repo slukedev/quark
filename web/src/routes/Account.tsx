@@ -3,6 +3,7 @@ import { ApiError, call } from "../lib/api";
 import { useCmd } from "../lib/data";
 import { relative } from "../lib/format";
 import { useNow } from "../lib/hooks";
+import { passwordProblem } from "../lib/password";
 import { signOut, transport, useSession } from "../lib/session";
 import type { Invite } from "../lib/types";
 import { describeUa } from "../lib/ua";
@@ -56,7 +57,7 @@ function Devices() {
   );
 }
 
-function Password() {
+function Password({ min }: { min: number | null | undefined }) {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [again, setAgain] = useState("");
@@ -68,7 +69,8 @@ function Password() {
     if (busy) return;
     const v: typeof errors = {};
     if (!current) v.current = "Enter your current password.";
-    if (next.length < 8) v.next = "Use at least 8 characters.";
+    const problem = passwordProblem(next, min);
+    if (problem) v.next = problem;
     else if (next === current) v.next = "Pick a password you haven't used here.";
     if (again !== next) v.again = "The two new passwords don't match.";
     setErrors(v);
@@ -237,7 +239,7 @@ export default function Account() {
           Password
         </h2>
         <div className={s.card}>
-          <Password />
+          <Password min={me.data?.minPassword} />
         </div>
       </section>
 

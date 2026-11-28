@@ -2,12 +2,81 @@
 
 ## Unreleased
 
+### Updates
+
+- The edge track (`[update] channel = "edge"`) now means every commit on main: CI builds each one
+  and publishes it to a rolling `edge` pre-release on GitHub, with a manifest naming the commit.
+  It used to mean tagged pre-releases, which neither track installs now; configs that say
+  `edge` keep working and follow main. Edge is the recommended track for now.
+- Binaries know their commit, its time and their track (`quark build-info`), and compare edge
+  builds by commit, never going back to an older build, whatever the clocks say.
+- The official image updates itself: updates go onto the data volume (`QUARK_INSTALL=volume`,
+  the image's new default) when it is a writable volume, and the entrypoint runs one only while
+  the container uses the image it was installed over, the update isn't older and it passes its
+  check; any other image deployed wins. `QUARK_INSTALL=container` keeps the old report-only
+  behaviour, and is what any other container image counts as.
+- Installs keep only the current and the previous build, check for free space, clear leftovers of
+  cut downloads, fsync before the rename, run one at a time, don't start or finish during a
+  shutdown, follow redirects only to GitHub's download hosts, send ETags and wait as long as
+  GitHub's rate limit says. A stop signal no longer re-executes a freshly installed binary.
+- New admin command `update.status`; `update.check` adds the running and newer builds, commits
+  between them on edge, the track and why an install can't update itself (docs/admin-api.md).
+  Existing fields are unchanged; `mode` can be `"volume"`.
+- The dashboard's Update page (Settings > Updates): the track, automatic updates, the newer
+  build's commits or release notes, and Update now with download progress, the restart and
+  the result, without a page reload.
+- Images and release binaries are stamped with their commit; release archives are built by one
+  shared workflow.
+
+### Passwords and sign-in
+
+- New passwords have no minimum length unless the new `minPassword` setting asks for one (off by
+  default; 1 to 128 characters, 8 when turned on). It applies wherever the 8 character rule did:
+  in-band registration and password changes, `account.create`, `account.update` and the
+  dashboard's own password change. Admins in chat apps (XEP-0133) and imports still choose any
+  password. An empty password is always refused.
+- Dashboard sign-ins no longer make one account wait after wrong passwords unless the new
+  `lockout` setting is on (off by default; after 1 to 100 tries, waits doubling up to 1 to 1440
+  minutes, 10 tries and 5 minutes when turned on). The limits per address stay as they were.
+- Wrong current passwords in the dashboard's password change now count per address too, like
+  failed sign-ins, so a session cookie alone can't guess the password faster.
+- Both are in the dashboard under Settings, Passwords and sign-in. The People and My account
+  pages check new passwords against the minimum before sending them. `me.get` adds `minPassword`. `settings.set` keeps
+  `minPassword` and `lockout` as they were when the settings sent leave them out, like
+  `pushServer`.
+
+### Push app server
+
+- An optional XEP-0357 app server on `push.<domain>` (the `pushServer` setting, off by default).
+  Devices register with the ad-hoc commands `register-push-apns` and `register-push-fcm`
+  (Conversations' p2 wire format) and get a node and a secret; this server or any other then
+  publishes to it. Each publish with the right secret from the registering account's domain
+  becomes an HMAC-SHA256 signed request to the HTTPS gateway in `[push_gateway]` carrying only
+  the device token, topic, environment, priority, the app's account label and the message
+  count.
+- Per-device push and per-account registration rate limits, caps on devices per account, per
+  other server and from other servers in all, expiry of devices unused for `keep_days`, and
+  removal when the gateway answers 410. Only hashes of the secrets are stored, and tokens and
+  secrets never reach the logs.
+- Publishes are answered from their own tasks, never holding up the link they came in on, with
+  bounds on how many run and how many wait for the gateway. One kept-alive HTTPS client, tight
+  timeouts, capped answer reads, one more try for a 502/503/504 or a failed connection, no retry
+  for other 4xx, `Retry-After` honoured, and a growing rest for a gateway that keeps failing.
+- `push_gateway.url` must be `https://`, or plain `http://` to a loopback address only.
+- `pushServer.federated` lets accounts on other servers register too.
+- The admin snapshot adds `pushHost`, `pushDevices` and `pushGateway` (whether `[push_gateway]`
+  is set, never its values). `settings.set` keeps `pushServer` as it was when the settings sent
+  leave it out (Gluon's `ChatSettings` has no such field), and fills in fields it leaves out.
+- New environment override: `QUARK_PUSH_GATEWAY_SECRET`.
+
 ### OMEMO
 
 - `account.omemo` lists an account's OMEMO devices, legacy and OMEMO 2, with labels and identity
   key fingerprints; `account.omemo.remove` takes one out of both device lists and deletes its
   bundles, with the notifications a client would cause (docs/admin-api.md). Admins use them for
-  any account, members in the dashboard for their own.
+  any account, members in the dashboard for their own. Labels lose the characters that hide or
+  reorder text (bidi marks and isolates, zero-width and filler characters, soft hyphens, tag
+  characters), so one device can't be labelled to look like another.
 - Asking a single-item node for item `current` finds its item whatever id the publisher gave it,
   so OMEMO 2 clients read device lists that other clients published without that id.
 - Legacy OMEMO keeps one node per device, so an account whose apps were reinstalled over the
@@ -15,7 +84,11 @@
   only at that limit, the bundle node of a device no longer in the device list that was updated
   longest ago is deleted to make room, with the usual delete notification. The OMEMO 2 bundles
   node does the same when full: the oldest bundle of an unlisted device goes, instead of
-  the new one being refused. Bundles of listed devices are never removed.
+  the new one being refused. Bundles of listed devices are never removed, not even from an
+  OMEMO 2 bundles node a client set to keep fewer bundles than that (it used to push out the
+  oldest, leaving that device unable to receive). A bundle updated in the last ten minutes is
+  left alone too, since apps publish a new device's bundle just before they list the device;
+  and when a device list can't be read, nothing is taken as unlisted.
 
 ### Fixes
 
@@ -26,12 +99,53 @@
   in the dashboard by writing it as `user@other/x@theirs` (to send a message as that user, or to
   destroy a group chat there). Addresses are now read the way the commands read them.
 - A node's delete notification goes to the subscribers it had at the moment it was deleted.
+- Every PEP publish (read markers, bookmarks, avatars, keys) checked the account's storage quota
+  by reading every item the account keeps, megabytes for an account with many OMEMO devices. An
+  index now answers it without touching the payloads.
 - Upload slots and invite links name the port of Quark's own HTTPS listener (`listen.https`, or
   `http.tls`) when clients reach it directly, as the plain-HTTP redirect already did. They used
   to say `https://<domain>` on port 443, so with nothing listening there every upload hung until
   the client timed out. Behind a TCP proxy (`listen.proxy_protocol`, Fly.io) links stay on 443.
 - Without a TLS listener of its own or `http.public_url`, Quark says at startup that links
   assume a TLS proxy on port 443.
+- Uploads through a reverse proxy failed whenever the proxy forwarded the file chunked, as
+  proxies do for HTTP/2 and HTTP/3 clients when they don't know the length up front: every such
+  PUT was refused with 411 Length Required. Chunked uploads are taken now, with the slot's size
+  enforced as they stream to disk.
+- A PUT whose `Content-Type` differs from the one in the slot request is no longer refused. The
+  file is served with the slot's type either way, so refusing only broke apps that label the
+  upload differently (an encrypted file as `application/octet-stream`, `image/jpg`).
+- Turning file sharing off now refuses uploads to slots handed out before; links to files already
+  shared keep working.
+- A full disk answers an upload with 507 instead of 500, and an uploads folder removed while the
+  server runs is made again instead of failing every upload until a restart.
+- The upload preflight allows whatever request headers a browser asks for, so web clients that
+  add one of their own can upload.
+- `http.public_url` is checked at startup (an `http://` or `https://` base address, no query) and
+  can be set with `QUARK_PUBLIC_URL`, for containers that publish the HTTPS listener under
+  another port. When links name a port other than 443, Quark says so at startup.
+- A stanza made of tens of thousands of tiny elements took some forty times its size in
+  memory, so a few connections could exhaust a small server before signing in. Stanzas may
+  now hold one element, attribute or text per 16 bytes of the stanza limit, on every transport
+  and on links between servers, and before signing in a client's elements are limited to
+  32 KB. Ordinary stanzas, large bodies included, are far below both.
+- Links to other servers are capped (`s2s.max_outgoing`, 2000 by default). Each new domain a
+  message names starts one, so an account could open connections until the server ran out of
+  sockets for everyone; past the cap, messages to servers not yet linked bounce with a "try
+  again later" error.
+- A PLAIN sign-in with a username that doesn't exist takes as long to fail as one with a wrong
+  password, so the timing no longer tells which accounts exist. SCRAM and the dashboard already
+  did this.
+- A bug that panicked while using the database no longer leaves every later read or write
+  failing until a restart: the half-done transaction is rolled back and the next one goes on.
+- A session whose task fails on a bug is signed out, so contacts see it leave and new messages
+  go to the account's other devices or offline storage, instead of it staying online and
+  swallowing them until a restart.
+- FAST tokens are kept for at most 64 devices per account, and device ids longer than 256
+  characters get none, so signing in again and again under new device names can't grow the
+  database without end.
+- The container no longer rewrites the owner of every file in its folders at each start, only
+  of those that aren't the quark user's yet, so a server with many uploads starts quickly.
 
 ## 0.3.0 - 2026-11-28
 

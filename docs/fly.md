@@ -71,6 +71,10 @@ fly deploy --ha=false
 fly logs
 ```
 
+This builds the image from the repository on Fly's builders. To skip the build, deploy the
+published image instead: `fly deploy --ha=false --image ghcr.io/slukedev/quark:edge` for the
+newest commit on main (recommended for now), or `:0.3` for the latest stable release.
+
 The first start writes `/var/lib/quark/quark.toml`. Until Let's Encrypt has checked the domain
 Quark uses a self-signed certificate; once DNS points at the app the log says
 `got a certificate from the ACME CA`. If it can't yet (DNS not there), it tries again after 10
@@ -105,10 +109,33 @@ app at `you@chat.example.com`.
 
 ## Updating
 
-```sh
-git pull
-fly deploy --ha=false
+Quark updates itself on Fly: the image keeps updates on the volume, so they survive restarts.
+Open **Settings > Updates** in the dashboard and pick:
+
+- **Track: Edge** (recommended for now): a build of every commit on main, as soon as CI has
+  built it. **Stable** follows tagged releases.
+- **Automatic updates: Install**: Quark checks about every 6 hours and installs a newer build on
+  its own. **Notify** only shows it, for you to install with **Update now**.
+
+The same in `/var/lib/quark/quark.toml`:
+
+```toml
+[update]
+channel = "edge"     # or "stable"
+auto = "install"     # or "notify", "off"
 ```
+
+An install downloads the build for the Machine's CPU (x86_64 or arm64), checks its checksum,
+test-runs it with your config, swaps it in and restarts Quark in place; chat apps reconnect by
+themselves within seconds. If the new build doesn't start, the previous one comes back.
+
+**A deploy still decides.** `fly deploy` of a newer image (from source or with `--image`) always
+runs that image: updates installed over the previous image are set aside. Quark then keeps
+updating from there.
+
+**Rolling back.** Deploy the version you want: `fly deploy --ha=false --image
+ghcr.io/slukedev/quark:0.3.0` (or a tag of an earlier release). Set **Automatic updates** to
+**Notify** or **Off** first if it shouldn't move on again.
 
 ## Good to know
 

@@ -278,6 +278,7 @@ pub fn spawn(s: Start) -> Arc<SessionHandle> {
     if let Some(resume) = s.sm {
         sm = Some(enable_sm(&s.srv, &handle, resume));
     }
+    let (srv, host) = (s.srv.clone(), s.host.clone());
     let actor = Actor {
         srv: s.srv,
         host: s.host,
@@ -295,7 +296,22 @@ pub fn spawn(s: Start) -> Arc<SessionHandle> {
         checking_since: None,
         resume_secs: cfg.limits.resume_secs,
     };
-    tokio::spawn(actor.run(s.prelude));
+    let h = handle.clone();
+    tokio::spawn(async move {
+        use futures_util::FutureExt;
+        if std::panic::AssertUnwindSafe(actor.run(s.prelude)).catch_unwind().await.is_ok() {
+            return;
+        }
+        // A bug ended the actor: without this, the session would stay online for contacts and
+        // take the account's messages into a queue nobody reads, until a restart.
+        tracing::error!(jid = %h.jid, "a session's task failed; signing it out");
+        let replaced = srv.sessions.replaced(&h);
+        srv.sessions.remove(&h);
+        if !replaced {
+            crate::modules::presence::session_ended(&srv, &host, &h).await;
+            srv.emit(&crate::modules::Event::SessionEnded { jid: h.jid.clone() }).await;
+        }
+    });
     handle
 }
 

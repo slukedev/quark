@@ -224,6 +224,7 @@ impl Server {
             let settings = match stored.and_then(|j| serde_json::from_str::<Settings>(&j).ok()) {
                 // Saved before hosts were stored normalized: route by the normalized form.
                 Some(mut s) => {
+                    s.fill_in(&hc.domain);
                     let _ = s.normalize_hosts();
                     s
                 }
@@ -303,13 +304,7 @@ impl Server {
     /// The local domain a component belongs to (`rooms.example.com` → `example.com`'s Host).
     pub fn component_host(&self, domain: &str) -> Option<Arc<Host>> {
         let hosts = self.hosts.read();
-        hosts
-            .values()
-            .find(|h| {
-                let s = h.settings();
-                (s.groups.on && s.groups.host == domain) || (s.files.on && s.files.host == domain)
-            })
-            .cloned()
+        hosts.values().find(|h| h.settings().component_hosts().iter().any(|(_, c)| *c == domain)).cloned()
     }
 
     pub fn resolve(&self, domain: &str) -> Dest {
@@ -336,8 +331,8 @@ impl Server {
                 continue;
             }
             let o = other.settings();
-            for (on, h) in [(s.groups.on, &s.groups.host), (s.files.on, &s.files.host)] {
-                if on && (self.host(h).is_some() || (o.groups.on && &o.groups.host == h) || (o.files.on && &o.files.host == h)) {
+            for (_, h) in s.component_hosts() {
+                if self.host(h).is_some() || o.component_hosts().iter().any(|(_, c)| *c == h) {
                     return Err(format!("{h} is already used by {}.", other.domain));
                 }
             }
@@ -437,7 +432,8 @@ impl Server {
     }
 
     pub fn shut_down(&self) {
-        let _ = self.shutdown.send(true);
+        // Kept even with nobody listening yet, so a later `shutdown_signal` still sees it.
+        self.shutdown.send_replace(true);
     }
 
     pub fn count_in(&self) {

@@ -1,29 +1,27 @@
-import { useState } from "react";
 import { Link } from "react-router";
 import { Mark } from "../brand/Mark";
 import { devicesOnline, findings, type Finding } from "../lib/attention";
 import { refreshSnapshot, traffic, useHost, useTraffic } from "../lib/data";
-import { count, daysLeft, date, plural, rate, span } from "../lib/format";
+import { count, daysLeft, date, plural, pushDevices, rate, span } from "../lib/format";
 import { useNow } from "../lib/hooks";
 import type { HostSnapshot, Snapshot, UpdateInfo } from "../lib/types";
 import { useUpdateInfo, PageHeader } from "../shell/Shell";
 import { CopyButton, Notice, Skeleton, StateLine } from "../ui/bits";
-import { Button } from "../ui/Button";
+import { Button, ButtonLink } from "../ui/Button";
 import { Flow, paceFor } from "../ui/Flow";
 import { TrafficChart } from "../ui/TrafficChart";
-import { UpdateDialog } from "./Update";
 import s from "./Overview.module.css";
 
-function FindingRow({ f, snap, update, onUpdate }: { f: Finding; snap: Snapshot; update: UpdateInfo | undefined; onUpdate: () => void }) {
+function FindingRow({ f, snap, update }: { f: Finding; snap: Snapshot; update: UpdateInfo | undefined }) {
   let text: string;
   let action: React.ReactNode = null;
   switch (f.kind) {
     case "update":
-      text = `Quark ${f.latest} is out.`;
+      text = f.latest.startsWith("edge ") ? `Edge build ${f.latest.slice(5)} is out.` : `Quark ${f.latest} is out.`;
       action = (
-        <Button size="sm" onClick={onUpdate}>
-          {update?.canInstall && update.mode === "binary" ? "Install update" : "See update"}
-        </Button>
+        <ButtonLink size="sm" to="/settings/update">
+          {update?.canInstall ? "Install update" : "See update"}
+        </ButtonLink>
       );
       break;
     case "cert-expiring":
@@ -111,6 +109,14 @@ function Certificate({ host, now }: { host: HostSnapshot; now: number }) {
   return <StateLine state={state} label={`${tls.issuer ?? "Valid"}, until ${date(tls.notAfter)}`} />;
 }
 
+function PushServerState({ host }: { host: HostSnapshot }) {
+  const n = host.pushDevices;
+  if (!host.pushHost) return <StateLine state="off" label="Off" />;
+  if (host.pushGateway === false) return <StateLine state="attention" label="No push gateway set" />;
+  if (typeof n !== "number") return <StateLine state="ok" label="On" />;
+  return <StateLine state="ok" className="num" label={pushDevices(n)} />;
+}
+
 function OverviewSkeleton() {
   return (
     <div className={s.page} aria-busy="true" aria-label="Loading">
@@ -135,7 +141,6 @@ export default function Overview() {
   const { data: snap, error, host, isLoading } = useHost();
   const update = useUpdateInfo(true);
   const now = useNow(30_000);
-  const [updateOpen, setUpdateOpen] = useState(false);
   useTraffic();
 
   if (!snap || !host) {
@@ -178,7 +183,7 @@ export default function Overview() {
         <section aria-label="Needs you" className={s.section}>
           <ul className={s.findings}>
             {list.map((f) => (
-              <FindingRow key={f.id} f={f} snap={snap} update={update.data} onUpdate={() => setUpdateOpen(true)} />
+              <FindingRow key={f.id} f={f} snap={snap} update={update.data} />
             ))}
           </ul>
         </section>
@@ -252,6 +257,14 @@ export default function Overview() {
                 )}
               </dd>
             </div>
+            {host.settings.pushServer && (
+              <div>
+                <dt>Push server</dt>
+                <dd>
+                  <PushServerState host={host} />
+                </dd>
+              </div>
+            )}
             <div>
               <dt>Encryption</dt>
               <dd>
@@ -285,7 +298,6 @@ export default function Overview() {
         </p>
       </section>
 
-      {update.data && update.data.latest && <UpdateDialog info={update.data} open={updateOpen} onOpenChange={setUpdateOpen} onDone={() => void (refreshSnapshot(), update.mutate())} />}
     </div>
   );
 }

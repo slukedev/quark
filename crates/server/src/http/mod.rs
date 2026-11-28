@@ -279,10 +279,17 @@ pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Vec<std::net::SocketAddr
         tracing::info!(addr = %bound, tls = tls.is_some(), "listening for web clients");
         tokio::spawn(accept_loop(state.clone(), listener, app.clone(), tls, limit.clone()));
     }
-    if cfg.http.public_url.is_none() && cfg.listen.https.is_empty() && !cfg.http.tls {
-        tracing::info!(
-            "upload and invite links use https://<domain> (port 443): a TLS proxy there has to forward to the web listener, or set http.public_url"
-        );
+    if cfg.http.public_url.is_none() {
+        match srv.ext::<OwnTlsPort>().0.get() {
+            None => tracing::info!(
+                "upload and invite links use https://<domain> (port 443): a TLS proxy there has to forward to the web listener, or set http.public_url"
+            ),
+            Some(&port) if port != 443 && cfg.listen.proxy_protocol.is_empty() => tracing::info!(
+                port,
+                "upload and invite links name this HTTPS port: if clients reach it on another (a container published as 443:{port}), set http.public_url"
+            ),
+            Some(_) => {}
+        }
     }
     bosh::spawn_reaper(state);
     Ok(out)
