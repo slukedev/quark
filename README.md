@@ -29,9 +29,10 @@ echo '{"cmd":"account.create","args":{"host":"chat.example.com","user":"you","pa
 ```
 
 Or download a binary for x86_64 or aarch64 Linux from the
-[releases](https://github.com/slukedev/quark/releases), or build one (Rust 1.89 or newer):
+[releases](https://github.com/slukedev/quark/releases), or build one (Rust 1.89 or newer; Node.js LTS for the dashboard UI, optional):
 
 ```sh
+(cd web && npm ci && npm run build)   # optional: embeds the dashboard
 cargo build --release
 ./target/release/quark --config quark.toml
 ```
@@ -51,6 +52,30 @@ account, publishes the chat domain through Caddy, copies the certificate in, and
 screens for accounts, devices, invites with QR codes, group chats, settings and calls. It talks to
 Quark with `quark ctl` inside the container; see [docs/admin-api.md](docs/admin-api.md) and
 [docs/gluon-contract.md](docs/gluon-contract.md).
+
+## Dashboard
+
+Quark has a web dashboard at `https://<your chat domain>/dashboard`. Sign in with a chat account
+and its password, the same ones your chat app uses. Admins see how the server is doing and manage
+people, invites, group chats, every chat setting (applied live), updates and the config file.
+Members see their own devices, dashboard sessions and password, and can invite friends when
+sign-up allows it. See [docs/dashboard.md](docs/dashboard.md) for how sign-in and sessions work.
+
+It is built into the binary and the image. You can also host it yourself on Vercel:
+
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/slukedev/quark&root-directory=web&env=VITE_QUARK_URL&envDescription=Your%20Quark%20server%27s%20address%2C%20like%20https%3A%2F%2Fchat.example.com&project-name=quark-dashboard)
+
+Set `VITE_QUARK_URL` to your server's address (or leave it empty and type the address on the
+sign-in screen), then allow the site in `quark.toml`:
+
+```toml
+[dashboard]
+origins = ["https://quark-dashboard.vercel.app"]
+```
+
+The hosted dashboard keeps its sign-in token in the browser tab only and talks to nothing but
+your server. To work on it: `cd web && npm ci && npm run dev` runs it against a built-in mock
+server; `npm test`, `npm run typecheck`, `npm run lint` and `npm run e2e` check it.
 
 ## What it supports
 
@@ -96,6 +121,9 @@ administration (XEP-0050/0133), ping, time, version, last activity, account expo
 - Every chat setting applies live; nothing needs a restart. Certificates hot-reload from a folder.
 - One typed JSON admin API (Unix socket, `quark ctl`, optional HTTP) and an MCP server
   (`quark mcp`) so AI assistants can manage the server with the same tools.
+- A web dashboard at `/dashboard`: sign in with your chat account; admins manage everything,
+  members their own devices and password ([docs/dashboard.md](docs/dashboard.md)).
+- Update checks, and self-updates for binary installs with checksum checks and rollback.
 - Built-in call relay, so calls work across networks without a separate coturn.
 - No passwords stored, only SCRAM keys; usernames can't be probed through SCRAM.
 - Write batching per connection, CSI batching on phones, backpressure on slow clients and fast

@@ -9,13 +9,22 @@
 # its bridge address, which phones can't reach, so calls through the relay fail without it.
 # A reverse proxy in another container must be listed in [http] trusted_proxies (docs/config.md).
 
-FROM rust:1-slim-bookworm AS build
+# The dashboard UI, embedded into the binary by crates/server/build.rs.
+FROM node:24-trixie-slim AS web
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
+FROM rust:1-slim-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml clippy.toml ./
 COPY crates crates
+COPY --from=web /src/web/dist web/dist
 RUN cargo build --release --locked -p quark --bin quark
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates util-linux \
     && rm -rf /var/lib/apt/lists/* \
@@ -26,6 +35,8 @@ RUN apt-get update \
 COPY --from=build /src/target/release/quark /usr/local/bin/quark
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 ENV QUARK_CONFIG=/etc/quark/quark.toml
+# Tells the updater not to replace the binary: the image is updated instead.
+ENV QUARK_INSTALL=container
 VOLUME ["/etc/quark", "/var/lib/quark"]
 # 5222 clients (STARTTLS), 5223 clients (direct TLS), 5269/5270 servers, 5280 web, 3478 calls relay.
 EXPOSE 5222 5223 5269 5270 5280 3478 3478/udp 49160-49200/udp

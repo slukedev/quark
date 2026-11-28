@@ -256,7 +256,7 @@ pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Vec<std::net::SocketAddr
     let tls = cfg.http.tls.then(|| srv.certs.server_config(&[b"http/1.1"]));
     let mut out = Vec::new();
     for addr in cfg.listen.http.iter().copied() {
-        let listener = TcpListener::bind(addr).await.with_context(|| format!("listening on {addr}"))?;
+        let listener = crate::transport::listen_tcp(addr).await.with_context(|| format!("listening on {addr}"))?;
         let bound = listener.local_addr()?;
         out.push(bound);
         tracing::info!(addr = %bound, tls = tls.is_some(), "listening for web clients");
@@ -280,6 +280,7 @@ fn router(srv: &Arc<Server>, state: Arc<WebState>) -> Router {
         .with_state(state);
     web.merge(crate::modules::invites::router(srv))
         .merge(crate::admin::http_router(srv))
+        .merge(crate::dashboard::router(srv))
         .fallback(|| async { (StatusCode::NOT_FOUND, "Nothing here.\n") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }

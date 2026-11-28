@@ -8,7 +8,10 @@ Quark is managed through one JSON protocol, reachable two ways:
   reached). This is what Gluon uses: `docker exec -i <container> quark ctl`, so no port is opened
   and secrets never show up in a process list.
 - **HTTP** `POST /admin/api` on the web listener, with `Authorization: Bearer <admin token>`. The
-  token lives in `<data_dir>/admin.token` (created on first start). Off unless `admin_http = true`.
+  token lives in `<data_dir>/admin.token` (created on first start). Off unless `admin_api = true` in `[http]`.
+- **The dashboard** `POST /dashboard/api/call` with a signed-in admin's session
+  ([dashboard.md](dashboard.md)). Same commands and answers; members get only `status` and the
+  `me.*` commands below.
 
 ## Envelope
 
@@ -26,7 +29,12 @@ Response:
 ```
 
 `error` is a plain sentence meant to be shown to a person as is. `code` is stable and machine
-readable: `invalid`, `not_found`, `exists`, `not_enabled`, `config`, `internal`.
+readable: `invalid`, `not_found`, `exists`, `not_enabled`, `config`, `internal`, and
+`unavailable` (GitHub can't be reached for an update). The dashboard adds `unauthorized` (HTTP
+401), `forbidden` (403) and `rate_limited` (429, with `Retry-After` in seconds).
+
+Changes are written to the audit log (log target `quark::audit`) with `via` (socket, http,
+dashboard) and, from the dashboard, the signed-in JID as `actor`.
 
 All times are **milliseconds since the Unix epoch**. All JIDs are normalized (lowercase local and
 domain parts).
@@ -174,3 +182,21 @@ Accounts move between servers in the Portable Import/Export Format, which Prosod
 - `message.send` `{ from: string /* bare or full JID on this server, or the domain */, to: string,
   body: string, subject?: string }` → `true`. For server notifications (Gluon alerts) without
   signing in as a client.
+
+### Updates
+- `update.check` `{}` → `{ current: string, latest: string | null, notes: string | null, url: string | null,
+  published: number | null, mode: "binary" | "container", canInstall: boolean, auto: "off" | "notify" | "install",
+  checkedAt: number }`. Asks GitHub unless it did in the last five minutes. `latest` is the newest release
+  above `current` on `[update] channel`, or null.
+- `update.install` `{}` → `{ started: true }`. Binary installs only (`invalid` in a container, when
+  nothing is newer, or when the binary's folder isn't writable). Downloads, checks and swaps in the
+  release in the background, then restarts (see [dashboard.md](dashboard.md#updates)).
+
+### Your own account (dashboard only)
+Always about the signed-in account; arguments can't name another one.
+- `me.get` `{}` → `{ jid, role, created, passwordChanged, lastActive, devices: [{ resource, client, ip, since,
+  current }], storageMb, canInvite }`.
+- `me.password` `{ current, next }` → `{}`. Ends the account's other dashboard sessions.
+- `me.signout` `{ resource }` → `{}`. Signs that device out.
+- `me.sessions` `{}` → `[{ id, created, lastSeen, ua, current }]`; `me.sessions.revoke` `{ id }` → `{}`.
+- `me.invite` `{}` → `Invite` for a friend (a week, one use). `forbidden` while sign-up is closed.

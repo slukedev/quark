@@ -224,7 +224,7 @@ mod tests {
         let ca_cert = ca.self_signed(&ca_key).unwrap();
         let leaf = rcgen::CertificateParams::new(names.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
         let leaf_key = rcgen::KeyPair::generate().unwrap();
-        let leaf_cert = leaf.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+        let leaf_cert = leaf.signed_by(&leaf_key, &rcgen::Issuer::from_params(&ca, &ca_key)).unwrap();
         (ca_cert.pem(), vec![leaf_cert.der().clone()])
     }
 

@@ -102,12 +102,23 @@ impl Db {
     {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
-            let slot = if inner.readers.is_empty() {
-                &inner.writer
-            } else {
-                &inner.readers[inner.next.fetch_add(1, Ordering::Relaxed) % inner.readers.len()]
+            if inner.readers.is_empty() {
+                let c = inner.writer.lock().map_err(|_| DbError::Poisoned)?;
+                return f(&c).map_err(DbError::from);
+            }
+            // A free reader if there is one, so one slow query doesn't hold up the reads queued
+            // behind it; otherwise wait for the next in turn.
+            let n = inner.readers.len();
+            let start = inner.next.fetch_add(1, Ordering::Relaxed);
+            let free = (0..n).find_map(|i| match inner.readers[(start + i) % n].try_lock() {
+                Ok(c) => Some(Ok(c)),
+                Err(std::sync::TryLockError::Poisoned(_)) => Some(Err(DbError::Poisoned)),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            });
+            let c = match free {
+                Some(c) => c?,
+                None => inner.readers[start % n].lock().map_err(|_| DbError::Poisoned)?,
             };
-            let c = slot.lock().map_err(|_| DbError::Poisoned)?;
             f(&c).map_err(DbError::from)
         })
         .await
@@ -156,6 +167,29 @@ mod tests {
         db.write(|t| t.execute("INSERT INTO a (x, y) VALUES (1, 'z')", [])).await.unwrap();
         let y: String = db.read(|c| c.query_row("SELECT y FROM a", [], |r| r.get(0))).await.unwrap();
         assert_eq!(y, "z");
+    }
+
+    #[tokio::test]
+    async fn a_slow_read_doesnt_hold_up_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("q.db")).unwrap();
+        db.migrate(&[&M]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let d = db.clone();
+        let slow = tokio::spawn(async move {
+            d.read(move |_| {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        for _ in 0..READERS * 2 {
+            let quick = db.read(|c| c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)));
+            assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), quick).await.unwrap().unwrap(), 1);
+        }
+        tx.send(()).unwrap();
+        slow.await.unwrap().unwrap();
     }
 
     #[tokio::test]

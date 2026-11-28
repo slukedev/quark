@@ -231,7 +231,7 @@ pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Vec<std::net::SocketAddr
     let mut bound = Vec::new();
     for (addrs, direct) in [(&cfg.listen.s2s, false), (&cfg.listen.s2s_tls, true)] {
         for addr in addrs.iter().copied() {
-            let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("listening on {addr}"))?;
+            let listener = crate::transport::listen_tcp(addr).await.with_context(|| format!("listening on {addr}"))?;
             let local = listener.local_addr()?;
             bound.push(local);
             tokio::spawn(incoming::accept_loop(s2s.clone(), srv.clone(), listener, direct));

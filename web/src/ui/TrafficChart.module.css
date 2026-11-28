@@ -1,0 +1,80 @@
+.chart {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  touch-action: pan-y;
+}
+
+.svg {
+  display: block;
+  overflow: visible;
+}
+
+.grid {
+  stroke: var(--line);
+  stroke-width: 1;
+  stroke-dasharray: 2 4;
+}
+
+.base {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+}
+
+.tick {
+  fill: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.area {
+  fill: var(--charge);
+  opacity: 0.08;
+}
+
+.line {
+  fill: none;
+  stroke: var(--charge);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.now {
+  fill: var(--charge);
+  stroke: var(--panel);
+  stroke-width: 2;
+}
+
+.cross {
+  stroke: var(--ink-2);
+  stroke-width: 1;
+}
+
+.dot {
+  fill: var(--charge);
+  stroke: var(--panel);
+  stroke-width: 2;
+}
+
+.readout {
+  position: absolute;
+  top: -6px;
+  left: 0;
+  display: grid;
+  width: 120px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  box-shadow: var(--shadow-pop);
+  font-size: var(--text-xs);
+  color: var(--muted);
+  pointer-events: none;
+  text-align: center;
+}
+
+.readout strong {
+  color: var(--ink);
+  font-size: var(--text-sm);
+}

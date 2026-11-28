@@ -1,0 +1,426 @@
+//! The web dashboard (docs/dashboard.md): signing in with the chat account, sessions, the
+//! cookie and CSRF rule, CORS, what members may do, and update checks.
+
+use crate::common;
+
+use common::*;
+use quark::accounts::{Imported, Role};
+use quark_testkit::{http_request, HttpResponse, Options, TestServer};
+use serde_json::{json, Value};
+
+const CSRF: (&str, &str) = ("X-Quark-Dashboard", "1");
+const JSON: (&str, &str) = ("Content-Type", "application/json");
+
+fn body(r: &HttpResponse) -> Value {
+    serde_json::from_slice(&r.body).unwrap_or(Value::Null)
+}
+
+async fn post(s: &TestServer, path: &str, headers: &[(&str, &str)], v: &Value) -> HttpResponse {
+    let mut h = vec![JSON];
+    h.extend_from_slice(headers);
+    http_request(s.http().expect("web listener"), "POST", path, &h, v.to_string().as_bytes()).await.expect("an HTTP answer")
+}
+
+async fn sign_in_as(s: &TestServer, jid: &str, password: &str) -> HttpResponse {
+    post(s, "/dashboard/api/session", &[CSRF], &json!({ "jid": jid, "password": password })).await
+}
+
+/// A signed-in session: (token, cookie header value).
+async fn session(s: &TestServer, jid: &str, password: &str) -> (String, String) {
+    let r = sign_in_as(s, jid, password).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let token = body(&r)["value"]["token"].as_str().expect("a token").to_string();
+    let cookie = r.header("set-cookie").expect("a cookie").split(';').next().unwrap_or_default().to_string();
+    assert_eq!(cookie, format!("quark_dash={token}"));
+    (token, cookie)
+}
+
+async fn call_bearer(s: &TestServer, token: &str, cmd: &str, args: Value) -> HttpResponse {
+    let auth = format!("Bearer {token}");
+    post(s, "/dashboard/api/call", &[("Authorization", &auth)], &json!({ "cmd": cmd, "args": args })).await
+}
+
+async fn whoami(s: &TestServer, token: &str) -> u16 {
+    let auth = format!("Bearer {token}");
+    http_request(s.http().expect("web listener"), "GET", "/dashboard/api/session", &[("Authorization", &auth)], b"")
+        .await
+        .expect("an HTTP answer")
+        .status
+}
+
+async fn preflight(addr: std::net::SocketAddr, origin: &str) -> anyhow::Result<HttpResponse> {
+    let headers =
+        [("Origin", origin), ("Access-Control-Request-Method", "POST"), ("Access-Control-Request-Headers", "authorization,content-type")];
+    http_request(addr, "OPTIONS", "/dashboard/api/call", &headers, b"").await
+}
+
+fn with_origins() -> Options {
+    Options { extra_config: "[dashboard]\norigins = [\"https://dash.example\"]\n".into(), ..Default::default() }
+}
+
+#[tokio::test]
+async fn meta_answers_without_signing_in() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    let r = http_request(s.http().unwrap(), "GET", "/dashboard/api/meta", &[], b"").await?;
+    assert_eq!(r.status, 200);
+    let v = body(&r);
+    assert_eq!((v["value"]["server"].clone(), v["value"]["hosts"].clone()), (json!("quark"), json!([s.domain()])));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_chat_password_signs_in_and_a_wrong_one_does_not() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("sam", "correct horse").await?;
+    let ok = sign_in_as(&s, "Sam@quark.test", "correct horse").await;
+    assert_eq!(ok.status, 200, "{}", ok.text());
+    let v = body(&ok)["value"].clone();
+    assert_eq!(v["user"], json!({ "jid": "sam@quark.test", "host": "quark.test", "role": "member" }));
+    assert!(v["expires"].as_i64().unwrap() > quark_testkit::quark_core::time::now_ms());
+    let cookie = ok.header("set-cookie").unwrap();
+    for part in ["HttpOnly", "Secure", "SameSite=Strict", "Path=/dashboard"] {
+        assert!(cookie.contains(part), "{cookie}");
+    }
+    // One domain: the bare name works too.
+    assert_eq!(sign_in_as(&s, "sam", "correct horse").await.status, 200);
+
+    let wrong = sign_in_as(&s, "sam@quark.test", "wrong horse").await;
+    let nobody = sign_in_as(&s, "nobody@quark.test", "correct horse").await;
+    let elsewhere = sign_in_as(&s, "sam@other.test", "correct horse").await;
+    for r in [&wrong, &nobody, &elsewhere] {
+        assert_eq!(r.status, 401);
+        assert_eq!(body(r)["error"], "That name and password don't match.", "no hint which part was wrong");
+        assert!(r.header("set-cookie").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn accounts_with_keys_for_only_one_scram_hash_sign_in() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    let facts = Imported { role: Role::Member, enabled: true, created: None };
+    for (i, user) in ["sha1", "sha256", "sha512"].into_iter().enumerate() {
+        let mut k = quark::accounts::keys_for(&format!("{user} password"));
+        for (j, slot) in k.keys.iter_mut().enumerate() {
+            if j != i {
+                *slot = None;
+            }
+        }
+        s.srv.accounts.create_with_keys(s.domain(), user, &k, &facts).await?;
+        assert_eq!(sign_in_as(&s, user, "wrong password").await.status, 401, "{user}");
+        let r = sign_in_as(&s, user, &format!("{user} password")).await;
+        assert_eq!(r.status, 200, "{user}: {}", r.text());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turned_off_account_is_told_only_with_the_right_password() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("sam", "correct horse").await?;
+    let (token, _) = session(&s, "sam", "correct horse").await;
+    s.set_enabled("sam", false).await?;
+    assert_eq!(whoami(&s, &token).await, 401, "turning the account off ends its sessions");
+    assert_eq!(sign_in_as(&s, "sam", "wrong horse").await.status, 401);
+    let r = sign_in_as(&s, "sam", "correct horse").await;
+    assert_eq!((r.status, body(&r)["code"].clone()), (403, json!("forbidden")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_failures_are_slowed_down() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("sam", "correct horse").await?;
+    for i in 0..6 {
+        assert_eq!(sign_in_as(&s, &format!("guess{i}"), "nope nope").await.status, 401);
+    }
+    let r = sign_in_as(&s, "sam", "correct horse").await;
+    assert_eq!(r.status, 429, "the address has to wait, even with the right password");
+    assert_eq!(body(&r)["code"], "rate_limited");
+    let secs: u64 = r.header("retry-after").expect("Retry-After").parse()?;
+    assert!((1..=2).contains(&secs), "{secs}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_cookie_needs_the_dashboard_header_to_change_anything() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_admin("root", "correct horse").await?;
+    let (_, cookie) = session(&s, "root", "correct horse").await;
+    let cookie_h = ("Cookie", cookie.as_str());
+    let addr = s.http().unwrap();
+
+    let r = http_request(addr, "GET", "/dashboard/api/session", &[cookie_h], b"").await?;
+    assert_eq!((r.status, body(&r)["value"]["role"].clone()), (200, json!("admin")));
+
+    let req = json!({ "cmd": "status", "args": {} });
+    let r = post(&s, "/dashboard/api/call", &[cookie_h], &req).await;
+    assert_eq!((r.status, body(&r)["code"].clone()), (403, json!("forbidden")));
+    let r = post(&s, "/dashboard/api/call", &[cookie_h, ("X-Quark-Dashboard", "yes")], &req).await;
+    assert_eq!(r.status, 403, "only the exact value counts");
+    let r = post(&s, "/dashboard/api/call", &[cookie_h, CSRF], &req).await;
+    assert_eq!((r.status, body(&r)["value"]["server"].clone()), (200, json!("quark")));
+
+    // Signing in itself needs the header too, so no other site can sign a browser in.
+    let r = post(&s, "/dashboard/api/session", &[], &json!({ "jid": "root", "password": "correct horse" })).await;
+    assert_eq!(r.status, 403);
+
+    // Signing out without the header is refused; with it, the session ends and the cookie goes.
+    assert_eq!(http_request(addr, "DELETE", "/dashboard/api/session", &[cookie_h], b"").await?.status, 403);
+    let r = http_request(addr, "DELETE", "/dashboard/api/session", &[cookie_h, CSRF], b"").await?;
+    assert_eq!(r.status, 200);
+    assert!(r.header("set-cookie").is_some_and(|c| c.contains("Max-Age=0")));
+    assert_eq!(http_request(addr, "GET", "/dashboard/api/session", &[cookie_h], b"").await?.status, 401);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bearer_tokens_work_cross_origin_for_listed_origins_only() -> anyhow::Result<()> {
+    let s = TestServer::start_with(with_origins()).await?;
+    s.add_admin("root", "correct horse").await?;
+    let addr = s.http().unwrap();
+    let ok = preflight(addr, "https://dash.example").await?;
+    assert_eq!(ok.status, 204);
+    assert_eq!(ok.header("access-control-allow-origin"), Some("https://dash.example"));
+    assert!(ok.header("access-control-allow-headers").unwrap().contains("authorization"));
+    assert!(ok.header("access-control-allow-credentials").is_none(), "no credentials cross-origin");
+    let evil = preflight(addr, "https://evil.example").await?;
+    assert_eq!(evil.status, 403);
+    assert!(evil.header("access-control-allow-origin").is_none());
+
+    let (token, _) = session(&s, "root", "correct horse").await;
+    let auth = format!("Bearer {token}");
+    let req = json!({ "cmd": "status", "args": {} });
+    let r = post(&s, "/dashboard/api/call", &[("Authorization", &auth), ("Origin", "https://dash.example")], &req).await;
+    assert_eq!(r.status, 200, "bearer requests don't need the CSRF header");
+    assert_eq!(r.header("access-control-allow-origin"), Some("https://dash.example"));
+    let r = post(&s, "/dashboard/api/call", &[("Authorization", &auth), ("Origin", "https://evil.example")], &req).await;
+    assert!(r.header("access-control-allow-origin").is_none(), "the browser keeps the answer from other sites");
+    assert_eq!(whoami(&s, "x".repeat(43).as_str()).await, 401);
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_only_reach_their_own_account() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("sam", "correct horse").await?;
+    s.add_user("kim", "battery staple").await?;
+    let (sam, _) = session(&s, "sam", "correct horse").await;
+    let (kim, _) = session(&s, "kim", "battery staple").await;
+    let host = s.domain();
+
+    for (cmd, args) in [
+        ("snapshot", json!({})),
+        ("account.update", json!({ "host": host, "user": "kim", "password": "taken over" })),
+        ("account.delete", json!({ "host": host, "user": "kim" })),
+        ("config.get", json!({})),
+        ("update.check", json!({})),
+        ("update.install", json!({})),
+    ] {
+        let r = call_bearer(&s, &sam, cmd, args).await;
+        assert_eq!((r.status, body(&r)["code"].clone()), (403, json!("forbidden")), "{cmd}");
+    }
+    assert!(can_sign_in(&s, "kim", "battery staple").await, "kim's account is untouched");
+
+    let me = body(&call_bearer(&s, &sam, "me.get", json!({ "jid": "kim@quark.test" })).await)["value"].clone();
+    assert_eq!((me["jid"].clone(), me["role"].clone()), (json!("sam@quark.test"), json!("member")), "arguments can't name someone else");
+    assert_eq!(body(&call_bearer(&s, &sam, "status", json!({})).await)["ok"], true);
+
+    // Kim's dashboard session can't be ended from Sam's.
+    let kims = body(&call_bearer(&s, &kim, "me.sessions", json!({})).await)["value"][0]["id"].as_str().unwrap().to_string();
+    let r = body(&call_bearer(&s, &sam, "me.sessions.revoke", json!({ "id": kims })).await);
+    assert_eq!(r["code"], "not_found");
+    assert_eq!(whoami(&s, &kim).await, 200);
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_sign_out_their_own_devices() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("sam", "correct horse").await?;
+    s.add_user("kim", "battery staple").await?;
+    let mut phone = s.login("sam", "correct horse").await?;
+    let mut kims = s.login("kim", "battery staple").await?;
+    let (sam, _) = session(&s, "sam", "correct horse").await;
+    let me = body(&call_bearer(&s, &sam, "me.get", json!({})).await)["value"].clone();
+    let devices = me["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    let resource = devices[0]["resource"].as_str().unwrap().to_string();
+
+    let kim_res = kims.jid.clone().unwrap().split('/').nth(1).unwrap().to_string();
+    if kim_res != resource {
+        let r = body(&call_bearer(&s, &sam, "me.signout", json!({ "resource": kim_res })).await);
+        assert_eq!(r["code"], "not_found", "another account's device isn't Sam's to end");
+    }
+    assert_eq!(body(&call_bearer(&s, &sam, "me.signout", json!({ "resource": resource })).await)["ok"], true);
+    assert_eq!(stream_error(&mut phone).await, "reset");
+    kims.send_raw("<presence/>").await?;
+    assert!(s.srv.sessions.is_online(&quark_testkit::quark_core::Jid::parse("kim@quark.test")?));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_password_ends_the_other_dashboard_sessions() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("sam", "correct horse").await?;
+    let (here, _) = session(&s, "sam", "correct horse").await;
+    let (laptop, _) = session(&s, "sam", "correct horse").await;
+
+    let r = body(&call_bearer(&s, &here, "me.password", json!({ "current": "wrong horse", "next": "battery staple" })).await);
+    assert_eq!(r["code"], "invalid");
+    let r = body(&call_bearer(&s, &here, "me.password", json!({ "current": "correct horse", "next": "short" })).await);
+    assert_eq!(r["code"], "invalid", "the usual length rule");
+    let r = body(&call_bearer(&s, &here, "me.password", json!({ "current": "correct horse", "next": "battery staple" })).await);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(whoami(&s, &laptop).await, 401);
+    assert_eq!(whoami(&s, &here).await, 200, "the session it was changed from stays");
+    assert!(can_sign_in(&s, "sam", "battery staple").await);
+    assert_eq!(sign_in_as(&s, "sam", "correct horse").await.status, 401);
+
+    // An admin resetting it ends every session, this one too.
+    admin_ok(&s, json!({ "cmd": "account.update", "args": { "host": s.domain(), "user": "sam", "password": "staple battery" } })).await;
+    assert_eq!(whoami(&s, &here).await, 401);
+    Ok(())
+}
+
+#[tokio::test]
+async fn role_changes_and_deletion_end_sessions() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_admin("root", "correct horse").await?;
+    s.add_user("sam", "battery staple").await?;
+    let (root, _) = session(&s, "root", "correct horse").await;
+    let (sam, _) = session(&s, "sam", "battery staple").await;
+    let host = s.domain();
+
+    // Setting the role it already has changes nothing.
+    let r = call_bearer(&s, &root, "account.update", json!({ "host": host, "user": "sam", "role": "member" })).await;
+    assert_eq!(body(&r)["ok"], true);
+    assert_eq!(whoami(&s, &sam).await, 200);
+    call_bearer(&s, &root, "account.update", json!({ "host": host, "user": "sam", "role": "admin" })).await;
+    assert_eq!(whoami(&s, &sam).await, 401);
+
+    let (sam, _) = session(&s, "sam", "battery staple").await;
+    let snapshot = call_bearer(&s, &sam, "snapshot", json!({})).await;
+    assert_eq!(snapshot.status, 200, "an admin now");
+    assert_eq!(body(&call_bearer(&s, &root, "account.delete", json!({ "host": host, "user": "sam" })).await)["ok"], true);
+    assert_eq!(whoami(&s, &sam).await, 401);
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_invite_friends_only_when_sign_up_allows_it() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("sam", "correct horse").await?;
+    let (sam, _) = session(&s, "sam", "correct horse").await;
+    let inv = body(&call_bearer(&s, &sam, "me.invite", json!({})).await)["value"].clone();
+    assert_eq!((inv["inviter"].clone(), inv["role"].clone()), (json!("sam@quark.test"), json!("member")));
+
+    let mut settings = s.srv.host(s.domain()).unwrap().settings().as_ref().clone();
+    settings.sign_up = quark::settings::SignUp::Closed;
+    s.srv.set_settings(s.domain(), settings).await.map_err(anyhow::Error::msg)?;
+    let r = call_bearer(&s, &sam, "me.invite", json!({})).await;
+    assert_eq!((r.status, body(&r)["code"].clone()), (403, json!("forbidden")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_calls_answer_like_the_admin_api() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_admin("root", "correct horse").await?;
+    let (root, _) = session(&s, "root", "correct horse").await;
+    let r =
+        call_bearer(&s, &root, "account.create", json!({ "host": s.domain(), "user": "new", "password": "pw for new", "role": "member" }))
+            .await;
+    assert_eq!(body(&r), json!({ "ok": true, "value": true }));
+    let r = call_bearer(&s, &root, "account.create", json!({ "host": s.domain(), "user": "new", "password": "pw for new" })).await;
+    assert_eq!((r.status, body(&r)["code"].clone()), (200, json!("exists")));
+    let r = call_bearer(&s, &root, "no.such", json!({})).await;
+    assert_eq!(body(&r)["code"], "invalid");
+    let snap = body(&call_bearer(&s, &root, "snapshot", json!({})).await);
+    assert!(snap["value"]["hosts"][0]["accounts"].as_array().unwrap().iter().any(|a| a["user"] == "new"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_ui_is_served_with_strict_headers_and_api_typos_are_json() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    let addr = s.http().unwrap();
+    for path in ["/dashboard", "/dashboard/", "/dashboard/accounts/sam"] {
+        let r = http_request(addr, "GET", path, &[], b"").await?;
+        assert_eq!(r.status, 200, "{path}");
+        assert!(r.header("content-type").unwrap().starts_with("text/html"), "{path}");
+        let csp = r.header("content-security-policy").unwrap();
+        assert!(csp.contains("default-src 'self'") && csp.contains("frame-ancestors 'none'"), "{csp}");
+        assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(r.header("referrer-policy"), Some("no-referrer"));
+        assert_eq!(r.header("cache-control"), Some("no-cache"));
+    }
+    let r = http_request(addr, "GET", "/dashboard/api/nope", &[], b"").await?;
+    assert_eq!((r.status, body(&r)["code"].clone()), (404, json!("not_found")));
+    if quark::dashboard::assets::built() {
+        let r = http_request(addr, "GET", "/dashboard/assets/missing-file.js", &[], b"").await?;
+        assert_eq!(r.status, 404);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_dashboard_can_be_turned_off() -> anyhow::Result<()> {
+    let s = TestServer::start_with(Options { extra_config: "[dashboard]\nenabled = false\n".into(), ..Default::default() }).await?;
+    s.add_user("sam", "correct horse").await?;
+    let addr = s.http().unwrap();
+    assert_eq!(http_request(addr, "GET", "/dashboard", &[], b"").await?.status, 404);
+    assert_eq!(http_request(addr, "GET", "/dashboard/api/meta", &[], b"").await?.status, 404);
+    assert_eq!(sign_in_as(&s, "sam", "correct horse").await.status, 404);
+    Ok(())
+}
+
+/// A stand-in for the GitHub releases API.
+async fn fake_github(releases: Value) -> anyhow::Result<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = axum::Router::new().route("/releases", axum::routing::get(move || async move { axum::Json(releases.clone()) }));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok(format!("http://127.0.0.1:{}/releases", addr.port()))
+}
+
+#[tokio::test]
+async fn update_checks_report_the_newest_release_for_the_channel() -> anyhow::Result<()> {
+    let url = fake_github(json!([
+        { "tag_name": "v99.0.0-rc.1", "prerelease": true, "html_url": "https://example.test/rc", "body": "rc", "published_at": "2026-05-02T00:00:00Z", "assets": [] },
+        { "tag_name": "v98.1.0", "prerelease": false, "html_url": "https://example.test/98", "body": "Fixes", "published_at": "2026-05-01T00:00:00Z", "assets": [] },
+        { "tag_name": "v0.0.1", "prerelease": false, "assets": [] }
+    ]))
+    .await?;
+    let cfg = format!("[update]\nauto = \"off\"\nreleases_url = \"{url}\"\n");
+    let s = TestServer::start_with(Options { extra_config: cfg, ..Default::default() }).await?;
+    s.add_admin("root", "correct horse").await?;
+    let (root, _) = session(&s, "root", "correct horse").await;
+    let v = body(&call_bearer(&s, &root, "update.check", json!({})).await)["value"].clone();
+    assert_eq!(v["current"], env!("CARGO_PKG_VERSION"));
+    assert_eq!((v["latest"].clone(), v["notes"].clone()), (json!("98.1.0"), json!("Fixes")), "stable skips the release candidate");
+    assert_eq!(v["auto"], "off");
+    assert_eq!(v["mode"], json!(quark::update::mode()));
+    assert!(v["checkedAt"].as_i64().is_some());
+    if quark::update::mode() == quark::update::Mode::Container {
+        assert_eq!(v["canInstall"], false);
+    }
+
+    s.change_config(|c| c.update.channel = quark::config::UpdateChannel::Edge)?;
+    // A check moments ago is reused until it goes stale; the admin socket asks again the same way.
+    let cached = admin_ok(&s, json!({ "cmd": "update.check" })).await;
+    assert_eq!(cached["latest"], "98.1.0");
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_install_refuses_when_there_is_nothing_newer() -> anyhow::Result<()> {
+    let url = fake_github(json!([{ "tag_name": "v0.0.1", "prerelease": false, "assets": [] }])).await?;
+    let cfg = format!("[update]\nauto = \"off\"\nreleases_url = \"{url}\"\n");
+    let s = TestServer::start_with(Options { extra_config: cfg, ..Default::default() }).await?;
+    let r = admin(&s, json!({ "cmd": "update.install" })).await;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["code"], "invalid", "{r}");
+    Ok(())
+}

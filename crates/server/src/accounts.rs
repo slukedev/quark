@@ -547,7 +547,9 @@ impl Accounts {
         let Some((k, enabled)) = self.stored_keys(host, user).await? else {
             return Ok(None);
         };
-        let Some((h, stored_key)) = [1, 2, 0].into_iter().find_map(|i| k.keys[i].as_ref().map(|(st, _)| (HASHES[i], st.clone()))) else {
+        let Some((h, stored_key, server_key)) =
+            [1, 2, 0].into_iter().find_map(|i| k.keys[i].as_ref().map(|(st, sv)| (HASHES[i], st.clone(), sv.clone())))
+        else {
             return Ok(None);
         };
         // Keys stored before imports were checked could carry any count; hashing an absurd one
@@ -560,14 +562,29 @@ impl Accounts {
         let (salt, iterations) = (k.salt.clone(), k.iterations);
         let ok = self
             .hashing(move || {
-                let (stored, _) = h.keys(&h.salted_password(saslprep(&pw).as_bytes(), &salt, iterations));
-                bool::from(stored.ct_eq(&stored_key))
+                let (stored, server) = h.keys(&h.salted_password(saslprep(&pw).as_bytes(), &salt, iterations));
+                bool::from(stored.ct_eq(&stored_key) & server.ct_eq(&server_key))
             })
             .await?;
         if ok && k.keys.iter().any(Option::is_none) {
             self.complete_keys(host, user, password).await?;
         }
         Ok(ok.then_some(enabled))
+    }
+
+    /// [`Accounts::password_state`] that takes as long for an account that doesn't exist as for
+    /// a wrong password, so timing doesn't tell which names are taken (the dashboard sign-in).
+    pub async fn check_sign_in(&self, host: &str, user: &str, password: &str) -> Result<Option<bool>, DbError> {
+        if valid_username(user) && self.exists(host, user).await? {
+            return self.password_state(host, user, password).await;
+        }
+        let pw = password.to_string();
+        self.hashing(move || {
+            let h = ScramHash::Sha256;
+            let _ = h.keys(&h.salted_password(saslprep(&pw).as_bytes(), b"quark-no-such-account", ITERATIONS));
+        })
+        .await?;
+        Ok(None)
     }
 
     pub async fn set_password(&self, host: &str, user: &str, password: &str) -> Result<(), AccountError> {

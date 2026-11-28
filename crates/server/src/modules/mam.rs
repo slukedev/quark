@@ -136,12 +136,14 @@ impl Archiver {
     /// The next id: now, or just after the last one when the clock hasn't moved on.
     fn next_id(&self) -> i64 {
         let floor = id_floor(quark_core::time::now_ms());
-        let mut id = floor;
-        let _ = self.last.fetch_update(Ordering::AcqRel, Ordering::Acquire, |l| {
-            id = floor.max(l.saturating_add(1));
-            Some(id)
-        });
-        id
+        let mut last = self.last.load(Ordering::Acquire);
+        loop {
+            let id = floor.max(last.saturating_add(1));
+            match self.last.compare_exchange_weak(last, id, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return id,
+                Err(now) => last = now,
+            }
+        }
     }
 }
 

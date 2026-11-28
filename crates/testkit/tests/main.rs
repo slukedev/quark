@@ -37,6 +37,7 @@ mod blocking;
 mod bosh;
 mod carbons;
 mod conformance;
+mod dashboard;
 mod delivery;
 mod extdisco;
 mod hardening;

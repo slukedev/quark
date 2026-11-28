@@ -1,0 +1,29 @@
+.boot {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  color: var(--faint);
+}
+
+.mark {
+  opacity: 0;
+  animation: in 300ms var(--ease-out) 300ms forwards;
+}
+
+@keyframes in {
+  to {
+    opacity: 1;
+  }
+}
+
+.page {
+  display: grid;
+  gap: 14px;
+  padding-top: 8px;
+}
+
+.rows {
+  display: grid;
+  gap: 8px;
+  margin-top: 24px;
+}

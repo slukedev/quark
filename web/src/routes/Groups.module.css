@@ -1,0 +1,128 @@
+.headSkeleton {
+  margin-bottom: 28px;
+}
+
+.skeletonRow {
+  margin-bottom: 6px;
+}
+
+.toolbar {
+  max-width: 420px;
+  margin-bottom: 12px;
+}
+
+.rooms {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.room {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 150px 80px auto;
+  align-items: center;
+  gap: 14px;
+  min-height: 64px;
+  padding: 10px 8px 10px 18px;
+  border-radius: var(--radius-panel);
+  background: var(--panel);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.roomText {
+  display: grid;
+  min-width: 0;
+}
+
+.roomName {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.roomJid {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.roomDesc {
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.roomKind,
+.occupants {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.occupants {
+  color: var(--ink-2);
+}
+
+.roomActions {
+  display: flex;
+  gap: 2px;
+}
+
+@media (max-width: 760px) {
+  .room {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .roomKind {
+    display: none;
+  }
+  .occupants {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .roomActions {
+    grid-column: 3;
+    grid-row: 1 / span 2;
+  }
+}
+
+.form {
+  display: grid;
+  gap: 16px;
+}
+
+.toggles {
+  display: grid;
+  gap: 6px;
+}
+
+.fine {
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
+.linkButton {
+  display: inline-flex;
+  align-items: center;
+  height: var(--control);
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 560;
+  text-decoration: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .linkButton:hover {
+    background: var(--panel-2);
+  }
+}

@@ -32,6 +32,10 @@ pub struct Config {
     pub s2s: S2sSection,
     #[serde(default)]
     pub turn: TurnSection,
+    #[serde(default)]
+    pub dashboard: DashboardSection,
+    #[serde(default)]
+    pub update: UpdateSection,
     /// Where this config was read from (not part of the file).
     #[serde(skip)]
     pub path: PathBuf,
@@ -388,6 +392,101 @@ impl Default for TurnSection {
     }
 }
 
+/// The web dashboard at `/dashboard` on the web listener (docs/dashboard.md).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardSection {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Browser origins besides the server's own that may call the dashboard API with a bearer
+    /// token, e.g. `"https://my-quark.vercel.app"`.
+    #[serde(default)]
+    pub origins: Vec<String>,
+    /// Hours a dashboard session lasts without being used. Sessions end after a week whatever.
+    #[serde(default = "default_session_hours")]
+    pub session_hours: u32,
+}
+
+impl Default for DashboardSection {
+    fn default() -> Self {
+        DashboardSection { enabled: true, origins: Vec::new(), session_hours: default_session_hours() }
+    }
+}
+
+/// Longest a dashboard session lives, used or not.
+pub const DASHBOARD_MAX_HOURS: u32 = 24 * 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoUpdate {
+    Off,
+    Notify,
+    Install,
+}
+
+impl AutoUpdate {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AutoUpdate::Off => "off",
+            AutoUpdate::Notify => "notify",
+            AutoUpdate::Install => "install",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    Stable,
+    /// Prereleases too.
+    Edge,
+}
+
+/// Checking for new releases, and installing them for binary installs (docs/dashboard.md).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSection {
+    #[serde(default = "default_auto_update")]
+    pub auto: AutoUpdate,
+    #[serde(default = "default_channel")]
+    pub channel: UpdateChannel,
+    /// The GitHub releases API to read (a mirror, or a test server).
+    #[serde(default = "default_releases_url")]
+    pub releases_url: String,
+}
+
+impl Default for UpdateSection {
+    fn default() -> Self {
+        UpdateSection { auto: default_auto_update(), channel: default_channel(), releases_url: default_releases_url() }
+    }
+}
+
+pub const RELEASES_URL: &str = "https://api.github.com/repos/slukedev/quark/releases";
+
+fn default_session_hours() -> u32 {
+    12
+}
+fn default_auto_update() -> AutoUpdate {
+    AutoUpdate::Notify
+}
+fn default_channel() -> UpdateChannel {
+    UpdateChannel::Stable
+}
+fn default_releases_url() -> String {
+    RELEASES_URL.into()
+}
+
+/// `scheme://host[:port]` in lowercase, the form browsers send in `Origin`.
+fn normalize_origin(o: &str) -> Option<String> {
+    let o = o.trim().trim_end_matches('/').to_ascii_lowercase();
+    let (scheme, rest) = o.split_once("://")?;
+    let ok = matches!(scheme, "http" | "https")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        && !rest.starts_with([':', '.', '-']);
+    ok.then_some(o)
+}
+
 fn yes() -> bool {
     true
 }
@@ -565,6 +664,21 @@ impl Config {
         if self.turn.quota.max_lifetime_secs < 600 {
             return Err(ConfigError::Invalid("turn.quota.max_lifetime_secs must be at least 600.".into()));
         }
+        if self.dashboard.session_hours == 0 || self.dashboard.session_hours > DASHBOARD_MAX_HOURS {
+            return Err(ConfigError::Invalid(format!("dashboard.session_hours must be between 1 and {DASHBOARD_MAX_HOURS}.")));
+        }
+        let origins = std::mem::take(&mut self.dashboard.origins);
+        for o in origins {
+            let n = normalize_origin(&o).ok_or_else(|| {
+                ConfigError::Invalid(format!("dashboard.origins: \"{o}\" isn't an origin like \"https://dash.example.com\"."))
+            })?;
+            if !self.dashboard.origins.contains(&n) {
+                self.dashboard.origins.push(n);
+            }
+        }
+        if !self.update.releases_url.starts_with("https://") && !self.update.releases_url.starts_with("http://127.0.0.1") {
+            return Err(ConfigError::Invalid("update.releases_url must be an https:// address.".into()));
+        }
         Ok(())
     }
 
@@ -718,6 +832,32 @@ mod tests {
         let c = Config::parse("[s2s.routes]\n\"B.Test\" = \"127.0.0.1:5269\"\n", Path::new("x")).unwrap();
         assert_eq!(c.s2s.routes.get("b.test").map(String::as_str), Some("127.0.0.1:5269"));
         assert!(Config::parse("[s2s.routes]\n\"b.test\" = \"nowhere\"\n", Path::new("x")).is_err());
+    }
+
+    #[test]
+    fn dashboard_origins_are_normalized_and_checked() {
+        let c = Config::parse("[dashboard]\norigins = [\"HTTPS://Dash.Example.com/\", \"https://dash.example.com\"]\n", Path::new("x"))
+            .unwrap();
+        assert_eq!(c.dashboard.origins, vec!["https://dash.example.com".to_string()]);
+        for bad in ["dash.example.com", "ftp://x.test", "https://", "https://x.test/path", "https://*.x.test"] {
+            assert!(Config::parse(&format!("[dashboard]\norigins = [{bad:?}]\n"), Path::new("x")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn dashboard_session_hours_are_capped_at_a_week() {
+        assert!(Config::parse("[dashboard]\nsession_hours = 169\n", Path::new("x")).is_err());
+        assert!(Config::parse("[dashboard]\nsession_hours = 0\n", Path::new("x")).is_err());
+        assert_eq!(Config::parse("[dashboard]\nsession_hours = 168\n", Path::new("x")).unwrap().dashboard.session_hours, 168);
+    }
+
+    #[test]
+    fn update_section_parses() {
+        let c = Config::parse("[update]\nauto = \"install\"\nchannel = \"edge\"\n", Path::new("x")).unwrap();
+        assert_eq!((c.update.auto, c.update.channel), (AutoUpdate::Install, UpdateChannel::Edge));
+        assert_eq!(Config::parse("", Path::new("x")).unwrap().update.auto, AutoUpdate::Notify);
+        assert!(Config::parse("[update]\nauto = \"sometimes\"\n", Path::new("x")).is_err());
+        assert!(Config::parse("[update]\nreleases_url = \"http://evil.test/\"\n", Path::new("x")).is_err());
     }
 
     #[test]

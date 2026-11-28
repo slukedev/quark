@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Dashboard and updates
+
+- A web dashboard at `/dashboard`, signed in with the chat account (docs/dashboard.md). Admins
+  get every admin command; members their own devices, sessions, password and friend invites.
+- Update checks against GitHub releases (`[update]`), and self-updates for binary installs:
+  SHA256SUMS check, a test run of the new binary, an atomic swap keeping `quark.old`, re-exec in
+  place and rollback when the new binary doesn't start. Containers only report.
+- New admin commands `update.check` and `update.install`.
+
+### Hardening
+
+- Failed client sign-ins are counted per IPv6 /64 in a fixed-size table.
+- `POST /admin/api` checks the token before reading the body; request bodies must arrive within
+  60 seconds.
+- Database reads use a free reader connection when one is free.
+- Dependencies updated; images build on Debian trixie.
+
 ## 0.2.0 - 2026-11-12
 
 Quark is now free software under the GNU GPL, version 3 or later, and targets Linux.
