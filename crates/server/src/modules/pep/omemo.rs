@@ -45,7 +45,22 @@ pub struct Device {
 /// Whether a label character is kept: no control characters, and none of the invisible ones
 /// that reorder or hide text, so a label can't pass for another device's in the dashboard.
 fn shown(c: char) -> bool {
-    !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
 }
 
 fn device_id(d: &Element) -> Option<u32> {
@@ -432,6 +447,8 @@ mod tests {
     fn labels_lose_characters_that_hide_or_reorder_text() {
         let d = el("<devices xmlns='urn:xmpp:omemo:2'><device id='1' label=' \u{200B} Pho\u{202E}ne\u{2066}\u{FEFF} '/><device id='2' label='\u{200F}\u{2060}'/></devices>");
         assert_eq!(listed(&d), vec![(1, Some("Phone".into())), (2, None)]);
+        let d = el("<devices xmlns='urn:xmpp:omemo:2'><device id='1' label='\u{061C}Lap\u{00AD}top\u{E0041}\u{E0042}\u{2028}\u{3164}'/><device id='2' label='\u{115F}\u{180E}\u{FFA0}\u{034F}'/></devices>");
+        assert_eq!(listed(&d), vec![(1, Some("Laptop".into())), (2, None)], "Arabic marks, soft hyphens, tags and fillers too");
         let long = format!("<devices xmlns='urn:xmpp:omemo:2'><device id='1' label='{}'/></devices>", "\u{200B}a".repeat(1000));
         assert_eq!(listed(&el(&long))[0].1.as_deref().map(|l| l.chars().count()), Some(MAX_LABEL));
     }

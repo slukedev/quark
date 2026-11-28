@@ -31,7 +31,9 @@
 - `account.omemo` lists an account's OMEMO devices, legacy and OMEMO 2, with labels and identity
   key fingerprints; `account.omemo.remove` takes one out of both device lists and deletes its
   bundles, with the notifications a client would cause (docs/admin-api.md). Admins use them for
-  any account, members in the dashboard for their own.
+  any account, members in the dashboard for their own. Labels lose the characters that hide or
+  reorder text (bidi marks and isolates, zero-width and filler characters, soft hyphens, tag
+  characters), so one device can't be labelled to look like another.
 - Asking a single-item node for item `current` finds its item whatever id the publisher gave it,
   so OMEMO 2 clients read device lists that other clients published without that id.
 - Legacy OMEMO keeps one node per device, so an account whose apps were reinstalled over the
