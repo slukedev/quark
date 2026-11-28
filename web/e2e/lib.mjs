@@ -38,12 +38,19 @@ async function waitFor(url, ms = 20_000) {
 
 const children = [];
 export function stopAll() {
-  for (const c of children) c.kill("SIGTERM");
+  for (const c of children) {
+    try {
+      process.kill(-c.pid, "SIGTERM");
+    } catch {
+      /* already gone */
+    }
+  }
 }
 process.on("exit", stopAll);
+for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => process.exit(130));
 
 export async function preview({ port, outDir = "dist", env = {} }) {
-  const c = spawn("npx", ["vite", "preview", "--port", String(port), "--strictPort", "--bypass-lock", "--outDir", outDir], { cwd: WEB, env: { ...process.env, ...env }, stdio: "ignore" });
+  const c = spawn("npx", ["vite", "preview", "--port", String(port), "--strictPort", "--bypass-lock", "--outDir", outDir], { cwd: WEB, env: { ...process.env, ...env }, stdio: "ignore", detached: true });
   children.push(c);
   await waitFor(`http://localhost:${port}/`);
   return c;
