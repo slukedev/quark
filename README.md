@@ -1,35 +1,68 @@
-# Quark
+<p align="center">
+  <img src="docs/images/quark.svg" width="72" height="72" alt="">
+</p>
 
-XMPP in a box. One Rust binary (or one small container) that is a complete, modern chat server:
-accounts and invites, group chats, history on every device, photos and files, push to phones,
-calls with a built-in relay, federation, and web chat. Settings change live, certificates reload
+<h1 align="center">Quark</h1>
+
+<p align="center">
+  XMPP in a box. One Rust binary, or one small container, that is a complete, modern chat server.
+</p>
+
+<p align="center">
+  <a href="https://github.com/slukedev/quark/actions/workflows/ci.yml"><img src="https://github.com/slukedev/quark/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later"></a>
+</p>
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.webp">
+    <img src="docs/images/overview-light.webp" alt="The dashboard's overview: two things that need attention, devices and server links flowing through the server, live traffic, and counts of people, groups and invites.">
+  </picture>
+</p>
+
+Accounts and invites, group chats, history on every device, photos and files, push to phones,
+calls with a built-in relay, federation and web chat. Settings change live, certificates reload
 themselves, and everything is managed through one JSON admin API, which is how
 [Gluon](https://github.com/reallukedev/gluon) runs it.
 
-Works with the apps people use: Conversations, Monal, Siskin, Gajim, Dino, Cheogram, Movim,
+It works with the apps people use: Conversations, Monal, Siskin, Gajim, Dino, Cheogram, Movim,
 Converse.js, Profanity, Poezio and the rest. Compatibility is checked against real client code,
 not just Quark's own test client (see [Tested with](#tested-with)).
 
 Quark runs on Linux. It is free software under the GNU GPL, version 3 or later.
 
+## At a glance
+
+- **Everything in one process:** chat, group chats, uploads, push, a STUN/TURN call relay,
+  WebSocket and BOSH web chat, invite pages with QR codes.
+- **Live settings:** every chat setting applies at once, nothing needs a restart, and certificates
+  hot-reload from a folder or come from Let's Encrypt.
+- **A dashboard** at `/dashboard` for admins and members, signed in with a chat account.
+- **Self-updates** for the binary and the Docker image, with checksum checks, a test run and
+  rollback.
+- **One admin API:** typed JSON over a Unix socket, `quark ctl`, optional HTTP, and an MCP server
+  (`quark mcp`) so AI assistants can manage it with the same tools.
+- **Made for phones:** SASL2, Bind2 and FAST for quick reconnects, stream management, CSI
+  batching and push with the priority hints Monal and Siskin use.
+
 ## Run it
 
-With Docker:
+With the image, `:0.4` for the latest release or `:edge` for the newest commit on main:
 
 ```sh
-docker build -t quark .
 docker run -d --name quark \
   -e QUARK_DOMAIN=chat.example.com -e QUARK_ADMINS=you@chat.example.com \
   -v quark-config:/etc/quark -v quark-data:/var/lib/quark \
   -p 5222:5222 -p 5223:5223 -p 5269:5269 -p 5280:5280 \
   -p 3478:3478 -p 3478:3478/udp -p 49160-49200:49160-49200/udp \
-  quark
+  ghcr.io/slukedev/quark:0.4
 echo '{"cmd":"account.create","args":{"host":"chat.example.com","user":"you","password":"a long password","role":"admin"}}' \
   | docker exec -i quark quark ctl
 ```
 
-Or download a binary for x86_64 or aarch64 Linux from the
-[releases](https://github.com/slukedev/quark/releases), or build one (Rust 1.89 or newer; Node.js LTS for the dashboard UI, optional):
+`docker build -t quark .` builds the same image from a checkout. Or download a binary for x86_64
+or aarch64 Linux from the [releases](https://github.com/slukedev/quark/releases), or build one
+(Rust 1.89 or newer; Node.js LTS for the dashboard UI, optional):
 
 ```sh
 (cd web && npm ci && npm run build)   # optional: embeds the dashboard
@@ -37,21 +70,21 @@ cargo build --release
 ./target/release/quark --config quark.toml
 ```
 
-Or skip the build: `ghcr.io/slukedev/quark:edge` is the newest commit on main, `:0.4` the latest
-release.
+On first start without a config, Quark writes a starter one from `QUARK_DOMAIN` and
+`QUARK_ADMINS`. Put a real certificate in `/etc/quark/certs/<domain>.crt` and `.key` (Gluon copies
+Caddy's for you), or let Quark get one from Let's Encrypt with `[acme]`
+([docs/config.md](docs/config.md)); until then it uses a self-signed one.
 
-Quark updates itself, in the image too (it keeps updates on the `quark-data` volume): in the
-dashboard, **Settings > Updates**, pick a track (Edge, every commit on main, is recommended for
-now) and turn on automatic updates. Pulling a newer image still wins.
-
-On first start without a config, Quark writes a starter one from `QUARK_DOMAIN`/`QUARK_ADMINS`.
-Put a real certificate in `/etc/quark/certs/<domain>.crt` + `.key` (Gluon copies Caddy's for
-you), or let Quark get one from Let's Encrypt with `[acme]` ([docs/config.md](docs/config.md));
-until then it uses a self-signed one.
-
-Point DNS (and ideally SRV records `_xmpp-client._tcp`, `_xmpps-client._tcp`,
+Point DNS (and ideally the SRV records `_xmpp-client._tcp`, `_xmpps-client._tcp` and
 `_xmpp-server._tcp`) at the box, and a TLS proxy such as Caddy at port 5280 for web chat, uploads
 and invite pages.
+
+### Updates
+
+Quark updates itself, in the image too (it keeps updates on the `quark-data` volume). In the
+dashboard, open **Settings > Updates**, pick a track, Stable for tagged releases or Edge for every
+commit on main (recommended for now), and turn on automatic updates. Pulling a newer image still
+wins.
 
 ## Host it on Fly.io
 
@@ -63,7 +96,7 @@ fly launch --from https://github.com/slukedev/quark --into quark --copy-config -
 ```
 
 Then follow [docs/fly.md](docs/fly.md): a dedicated IPv4 for calls, the domain, DNS records and
-the first admin account. It updates itself from the dashboard (Edge recommended for now).
+the first admin account.
 
 ## With Gluon
 
@@ -75,15 +108,42 @@ Quark with `quark ctl` inside the container; see [docs/admin-api.md](docs/admin-
 
 ## Dashboard
 
-Quark has a web dashboard at `https://<your chat domain>/dashboard`. Sign in with a chat account
-and its password, the same ones your chat app uses. Admins see how the server is doing and manage
-people, invites, group chats, every chat setting (applied live), updates and the config file.
-Members see their own devices, dashboard sessions and password, and can invite friends when
-sign-up allows it. See [docs/dashboard.md](docs/dashboard.md) for how sign-in and sessions work.
+The dashboard lives at `https://<your chat domain>/dashboard`. Sign in with a chat account and its
+password, the same ones your chat app uses. Admins see how the server is doing and manage people,
+invites, group chats, every chat setting (applied live), updates and the config file. Members see
+their own devices, dashboard sessions and password, and can invite friends when sign-up allows it.
 
-It is built into the binary and the image, and served only by Quark itself. To work on it:
-`cd web && npm ci && npm run dev` runs it against a built-in mock server; `npm test`,
-`npm run typecheck`, `npm run lint` and `npm run e2e` check it.
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/people-dark.webp">
+    <img src="docs/images/people-light.webp" width="49%" alt="People: every account with its role, devices online and when it was last active.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.webp">
+    <img src="docs/images/settings-light.webp" width="49%" alt="Settings: who can sign up, passwords, message history and group chats.">
+  </picture>
+</p>
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/update-dark.webp">
+    <img src="docs/images/update-light.webp" width="49%" alt="Updates: the running build, the Edge build that is ready with its commits, and the track and automatic update settings.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/sign-in-dark.webp">
+    <img src="docs/images/sign-in-light.webp" width="49%" alt="Signing in with a chat address and password.">
+  </picture>
+</p>
+
+It is built into the binary and the image, and served only by Quark itself.
+[docs/dashboard.md](docs/dashboard.md) explains how sign-in, sessions and updates work. To work on
+it:
+
+```sh
+cd web && npm ci
+npm run dev   # against a built-in mock server
+npm test && npm run typecheck && npm run lint && npm run e2e
+```
 
 ## What it supports
 
@@ -175,18 +235,14 @@ Quark does.
 
 ## Beyond other servers
 
-- Every chat setting applies live; nothing needs a restart. Certificates hot-reload from a folder.
-- One typed JSON admin API (Unix socket, `quark ctl`, optional HTTP) and an MCP server
-  (`quark mcp`) so AI assistants can manage the server with the same tools.
-- A web dashboard at `/dashboard`: sign in with your chat account; admins manage everything,
-  members their own devices and password ([docs/dashboard.md](docs/dashboard.md)).
-- Self-updates from the dashboard for binaries and the Docker image, from tagged releases or every
-  commit on main, with checksum checks, a test run and rollback.
-- Built-in call relay, so calls work across networks without a separate coturn.
+On top of what's under [At a glance](#at-a-glance):
+
+- A built-in call relay, so calls work across networks without a separate coturn.
 - No passwords stored, only SCRAM keys; usernames can't be probed through SCRAM.
 - Write batching per connection, CSI batching on phones, backpressure on slow clients and fast
   ones, bounded queues everywhere, compressed archives with SQLite FTS5 search.
-- Uploads can strip location and camera data from photos as they stream in (`http.strip_photo_metadata`).
+- Uploads can strip location and camera data from photos as they stream in
+  (`http.strip_photo_metadata`).
 - Stranger filter: link-carrying messages from unknown remote senders are rate-limited and never
   wake phones.
 
@@ -212,10 +268,14 @@ its version.
 
 ## Layout
 
-`crates/core` (XML, JIDs, stanzas), `crates/server` (the server and `quark` binary),
-`crates/mcp` (MCP tools), `crates/testkit` (a real server on random ports plus a raw client;
-the protocol test suite lives in `crates/testkit/tests`). See
-[docs/architecture.md](docs/architecture.md), [docs/config.md](docs/config.md),
+| Crate | What's in it |
+|---|---|
+| `crates/core` | XML, JIDs, stanzas |
+| `crates/server` | the server and the `quark` binary |
+| `crates/mcp` | MCP tools |
+| `crates/testkit` | a real server on random ports plus a raw client; the protocol test suite lives in `crates/testkit/tests` |
+
+More in [docs/architecture.md](docs/architecture.md), [docs/config.md](docs/config.md) and
 [docs/testing.md](docs/testing.md).
 
 ```sh
