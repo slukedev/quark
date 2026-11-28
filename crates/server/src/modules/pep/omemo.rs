@@ -106,10 +106,12 @@ fn fingerprint(it: Option<&Item>, f: fn(&Element) -> Option<String>) -> Option<S
     f(&it?.payload()?)
 }
 
-/// The device ids listed in `node`'s last item.
-fn listed_ids(c: &Connection, o: &Owner, node: &str) -> rusqlite::Result<HashSet<u32>> {
-    let list = store::last_item(c, o, node)?.and_then(|it| it.payload());
-    Ok(list.as_ref().map(listed).unwrap_or_default().into_iter().map(|(id, _)| id).collect())
+/// The device ids listed in `node`'s last item (none without one). None when that item isn't a
+/// device list: then no device can be told to be unlisted, and nothing is evicted.
+fn listed_ids(c: &Connection, o: &Owner, node: &str) -> rusqlite::Result<Option<HashSet<u32>>> {
+    let Some(it) = store::last_item(c, o, node)? else { return Ok(Some(HashSet::new())) };
+    let Some(list) = it.payload().filter(|l| l.is("list", ns::OMEMO) || l.is("devices", V2)) else { return Ok(None) };
+    Ok(Some(listed(&list).into_iter().map(|(id, _)| id).collect()))
 }
 
 /// The newest item of each node whose name is `prefix` and then one of `suffixes`, by suffix.
@@ -220,32 +222,61 @@ fn in_list(listed: &HashSet<u32>, id: &str) -> bool {
     id.parse::<u32>().is_ok_and(|id| listed.contains(&id))
 }
 
+/// How long a bundle of an unlisted device is safe from eviction: clients publish the bundle
+/// first and then add the device to the list, and a bundle evicted in between leaves the
+/// device listed without keys.
+const FRESH_MS: i64 = 10 * 60 * 1000;
+
+/// Whether a bundle last updated `at` may make room: its device isn't listed, and not recently.
+fn stale(listed: &HashSet<u32>, id: &str, at: i64, now: i64) -> bool {
+    !in_list(listed, id) && at <= now - FRESH_MS
+}
+
 /// Makes room for a new node at the node limit: deletes the legacy bundle node updated longest
 /// ago whose device the legacy device list no longer names (left behind by a reinstalled app,
 /// since legacy OMEMO has one node per device). None when every one is in use.
 pub fn evict_legacy_bundle(c: &Connection, o: &Owner) -> rusqlite::Result<Option<Deleted>> {
-    let listed = listed_ids(c, o, LEGACY_DEVICES)?;
+    let Some(listed) = listed_ids(c, o, LEGACY_DEVICES)? else { return Ok(None) };
     // Every name with the prefix sorts between it and the prefix with its last byte (':') + 1.
     let end = format!("{};", LEGACY_BUNDLES.trim_end_matches(':'));
     let mut st = c.prepare_cached(
-        "SELECT n.node FROM pep_nodes n WHERE n.host = ?1 AND n.user = ?2 AND n.node > ?3 AND n.node < ?4
-         ORDER BY COALESCE((SELECT MAX(updated) FROM pep_items i WHERE i.host = n.host AND i.user = n.user AND i.node = n.node), n.created),
-            n.node",
+        "SELECT node, at FROM (
+            SELECT n.node, COALESCE((SELECT MAX(updated) FROM pep_items i WHERE i.host = n.host AND i.user = n.user AND i.node = n.node),
+                n.created) AS at
+            FROM pep_nodes n WHERE n.host = ?1 AND n.user = ?2 AND n.node > ?3 AND n.node < ?4)
+         ORDER BY at, node",
     )?;
-    let nodes: Vec<String> = st.query_map(params![o.host, o.user, LEGACY_BUNDLES, end], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    let Some(stale) = nodes.into_iter().find(|n| n.strip_prefix(LEGACY_BUNDLES).is_some_and(|id| !in_list(&listed, id))) else {
-        return Ok(None);
-    };
-    store::delete_noting(c, o, &stale)
+    let nodes = st.query_map(params![o.host, o.user, LEGACY_BUNDLES, end], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    let now = quark_core::time::now_ms();
+    let mut found = None;
+    for n in nodes {
+        let (node, at) = n?;
+        if node.strip_prefix(LEGACY_BUNDLES).is_some_and(|id| stale(&listed, id, at, now)) {
+            found = Some(node);
+            break;
+        }
+    }
+    let Some(node) = found else { return Ok(None) };
+    store::delete_noting(c, o, &node)
 }
 
 /// Makes room in the full OMEMO 2 bundles node: retracts its oldest item whose device the
 /// OMEMO 2 device list no longer names. None when every one is in use.
 pub fn evict_v2_bundle(c: &Connection, o: &Owner) -> rusqlite::Result<Option<String>> {
-    let listed = listed_ids(c, o, V2_DEVICES)?;
-    let Some(stale) = store::item_ids(c, o, V2_BUNDLES)?.into_iter().find(|id| !in_list(&listed, id)) else { return Ok(None) };
-    store::retract(c, o, V2_BUNDLES, &stale)?;
-    Ok(Some(stale))
+    let Some(listed) = listed_ids(c, o, V2_DEVICES)? else { return Ok(None) };
+    let mut st = c.prepare_cached("SELECT id, updated FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 ORDER BY seq")?;
+    let now = quark_core::time::now_ms();
+    let mut found = None;
+    for r in st.query_map(params![o.host, o.user, V2_BUNDLES], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (id, at) = r?;
+        if stale(&listed, &id, at, now) {
+            found = Some(id);
+            break;
+        }
+    }
+    let Some(id) = found else { return Ok(None) };
+    store::retract(c, o, V2_BUNDLES, &id)?;
+    Ok(Some(id))
 }
 
 #[cfg(test)]
@@ -476,6 +507,49 @@ mod tests {
             assert_eq!(evict_v2_bundle(t, &o)?.as_deref(), Some("4"));
             assert_eq!(evict_v2_bundle(t, &o)?, None);
             assert_eq!(store::item_ids(t, &o, V2_BUNDLES)?, ["1", "3"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_bundle_published_moments_ago_waits_for_its_device_to_be_listed() {
+        let (db, o) = db();
+        let now = quark_core::time::now_ms();
+        db.write_blocking(|t| {
+            put(t, &o, V2_DEVICES, "current", "<devices xmlns='urn:xmpp:omemo:2'><device id='1'/></devices>", 1);
+            put(t, &o, V2_BUNDLES, "1", "<bundle xmlns='urn:xmpp:omemo:2'/>", 1);
+            put(t, &o, V2_BUNDLES, "2", "<bundle xmlns='urn:xmpp:omemo:2'/>", now - 1000);
+            put(t, &o, V2_BUNDLES, "3", "<bundle xmlns='urn:xmpp:omemo:2'/>", now - FRESH_MS - 1);
+            assert_eq!(evict_v2_bundle(t, &o)?.as_deref(), Some("3"), "2 is older in the node but was just republished");
+            assert_eq!(evict_v2_bundle(t, &o)?, None);
+
+            put(t, &o, LEGACY_DEVICES, "current", "<list xmlns='eu.siacs.conversations.axolotl'/>", 1);
+            put(t, &o, &legacy_bundle_node(7), "current", "<bundle xmlns='eu.siacs.conversations.axolotl'/>", now - 5);
+            assert!(evict_legacy_bundle(t, &o)?.is_none());
+            put(t, &o, &legacy_bundle_node(8), "current", "<bundle xmlns='eu.siacs.conversations.axolotl'/>", now - FRESH_MS);
+            assert_eq!(evict_legacy_bundle(t, &o)?.map(|d| d.node), Some(legacy_bundle_node(8)));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn nothing_is_evicted_when_the_device_list_is_unreadable() {
+        let (db, o) = db();
+        db.write_blocking(|t| {
+            put(t, &o, V2_DEVICES, "current", "<junk xmlns='urn:example'/>", 1);
+            put(t, &o, V2_BUNDLES, "1", "<bundle xmlns='urn:xmpp:omemo:2'/>", 1);
+            put(t, &o, LEGACY_DEVICES, "current", "<list xmlns='urn:xmpp:omemo:2'><device id='2'/></list>", 1);
+            put(t, &o, &legacy_bundle_node(1), "current", "<bundle xmlns='eu.siacs.conversations.axolotl'/>", 1);
+            assert_eq!(evict_v2_bundle(t, &o)?, None);
+            assert!(evict_legacy_bundle(t, &o)?.is_none());
+
+            // Without any device list at all, every bundle is left over.
+            store::delete(t, &o, V2_DEVICES)?;
+            store::delete(t, &o, LEGACY_DEVICES)?;
+            assert_eq!(evict_v2_bundle(t, &o)?.as_deref(), Some("1"));
+            assert_eq!(evict_legacy_bundle(t, &o)?.map(|d| d.node), Some(legacy_bundle_node(1)));
             Ok(())
         })
         .unwrap();

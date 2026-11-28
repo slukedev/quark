@@ -821,6 +821,8 @@ async fn at_the_node_limit_an_abandoned_legacy_bundle_makes_room() -> anyhow::Re
     }
     ok(&bob.iq_set(Some(&jid("alice")), subscribe(&legacy_bundles(2), &jid("bob"))).await?)?;
     bob.pump(SETTLE).await?;
+    // Published long ago, by apps since reinstalled.
+    s.srv.db.write(|t| t.execute("UPDATE pep_items SET updated = updated - 86400000 WHERE user = 'alice'", [])).await?;
     filler_nodes(&s, "alice", 512 - 4).await?;
 
     ok(&alice.iq_set(None, publish("urn:example:notes", Some("1"), Element::new("note", "urn:example"), &[])).await?)?;
@@ -889,5 +891,74 @@ async fn a_full_omemo_2_bundles_node_lets_go_of_unlisted_devices_first() -> anyh
     ok(&alice.iq_set(None, publish(V2_DEVICES, Some("current"), v2_list(&every), &OPEN)).await?)?;
     let full = alice.iq_set(None, publish(V2_BUNDLES, Some("6"), v2_bundle(6), &BUNDLE_OPTIONS)).await?;
     assert_eq!(error_of(&full).0, "resource-constraint", "every bundle belongs to a listed device");
+    Ok(())
+}
+
+/// Clients publish a new device's bundle before listing the device. A bundle published moments
+/// ago is not taken for an abandoned one, even when it is the only unlisted bundle left.
+#[tokio::test]
+async fn a_new_devices_bundle_survives_until_it_is_listed() -> anyhow::Result<()> {
+    let s = server(&["alice"]).await?;
+    let mut alice = online(&s, "alice", "phone", &[]).await?;
+    publish_legacy(&mut alice, 1, &[1]).await?;
+    ok(&alice.iq_set(None, publish(&legacy_bundles(2), Some("current"), legacy_bundle(2), &OPEN)).await?)?;
+    s.srv.db.write(|t| t.execute("UPDATE pep_items SET updated = 0 WHERE user = 'alice' AND node LIKE '%bundles:2'", [])).await?;
+    filler_nodes(&s, "alice", 512 - 3).await?;
+
+    // Device 5 starts: its bundle takes the abandoned device 2's place.
+    ok(&alice.iq_set(None, publish(&legacy_bundles(5), Some("current"), legacy_bundle(5), &OPEN)).await?)?;
+    let gone = alice.iq_get(None, items(&legacy_bundles(2), &[], None)).await?;
+    assert_eq!(error_of(&gone).0, "item-not-found");
+
+    // Before it lists itself, another node can't push its bundle out.
+    let full = alice.iq_set(None, create("urn:example:notes")).await?;
+    assert_eq!(error_of(&full), ("not-allowed".into(), "max-nodes-exceeded".into()));
+    ok(&alice.iq_set(None, publish(LEGACY_DEVICES, Some("current"), legacy_list(&[1, 5]), &OPEN)).await?)?;
+    assert_eq!(result_items(&alice.iq_get(None, items(&legacy_bundles(5), &[], None)).await?)?.len(), 1);
+    Ok(())
+}
+
+/// An OMEMO 2 bundles node set to keep fewer bundles than the server allows still never drops
+/// a listed device's bundle for a new one: the publish is refused until a device leaves the
+/// list, and then the bundle it left behind makes room, with a retraction.
+#[tokio::test]
+async fn a_small_bundles_node_never_pushes_out_a_listed_device() -> anyhow::Result<()> {
+    const TWO: [(&str, &str); 2] = [("pubsub#access_model", "open"), ("pubsub#max_items", "2")];
+    let s = server(&["alice", "bob"]).await?;
+    s.make_contacts("alice", "bob").await?;
+    let mut alice = online(&s, "alice", "phone", &[]).await?;
+    let mut bob = online(&s, "bob", "desk", &[]).await?;
+    for id in [1u32, 2] {
+        ok(&alice.iq_set(None, publish(V2_BUNDLES, Some(&id.to_string()), v2_bundle(id as u8), &TWO)).await?)?;
+    }
+    ok(&alice.iq_set(None, publish(V2_DEVICES, Some("current"), v2_list(&[(1, None), (2, None)]), &OPEN)).await?)?;
+    ok(&bob.iq_set(Some(&jid("alice")), subscribe(V2_BUNDLES, &jid("bob"))).await?)?;
+    bob.pump(SETTLE).await?;
+
+    let bundle_ids = |r: &Element| -> anyhow::Result<Vec<String>> {
+        Ok(result_items(r)?.iter().filter_map(|i| i.attr("id")).map(String::from).collect())
+    };
+    let full = alice.iq_set(None, publish(V2_BUNDLES, Some("3"), v2_bundle(3), &TWO)).await?;
+    assert_eq!(error_of(&full).0, "resource-constraint", "both bundles belong to listed devices");
+    assert_eq!(bundle_ids(&bob.iq_get(Some(&jid("alice")), items(V2_BUNDLES, &[], None)).await?)?, ["1", "2"]);
+
+    // Device 2 leaves the list. Its bundle was updated moments ago, so it still waits.
+    ok(&alice.iq_set(None, publish(V2_DEVICES, Some("current"), v2_list(&[(1, None)]), &OPEN)).await?)?;
+    let full = alice.iq_set(None, publish(V2_BUNDLES, Some("3"), v2_bundle(3), &TWO)).await?;
+    assert_eq!(error_of(&full).0, "resource-constraint");
+
+    s.srv.db.write(|t| t.execute("UPDATE pep_items SET updated = 0 WHERE user = 'alice' AND id = '2'", [])).await?;
+    ok(&alice.iq_set(None, publish(V2_BUNDLES, Some("3"), v2_bundle(3), &TWO)).await?)?;
+    let retract = |e: &Element| {
+        e.get_child("event", ns::PUBSUB_EVENT)
+            .and_then(|ev| ev.get_child("items", ns::PUBSUB_EVENT))
+            .filter(|i| i.attr("node") == Some(V2_BUNDLES))
+            .and_then(|i| i.get_child("retract", ns::PUBSUB_EVENT))
+            .and_then(|r| r.attr("id"))
+            .map(String::from)
+    };
+    let m = bob.expect(|e| retract(e).is_some()).await?;
+    assert_eq!(retract(&m).as_deref(), Some("2"));
+    assert_eq!(bundle_ids(&bob.iq_get(Some(&jid("alice")), items(V2_BUNDLES, &[], None)).await?)?, ["1", "3"]);
     Ok(())
 }

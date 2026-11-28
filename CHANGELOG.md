@@ -39,7 +39,11 @@
   only at that limit, the bundle node of a device no longer in the device list that was updated
   longest ago is deleted to make room, with the usual delete notification. The OMEMO 2 bundles
   node does the same when full: the oldest bundle of an unlisted device goes, instead of
-  the new one being refused. Bundles of listed devices are never removed.
+  the new one being refused. Bundles of listed devices are never removed, not even from an
+  OMEMO 2 bundles node a client set to keep fewer bundles than that (it used to push out the
+  oldest, leaving that device unable to receive). A bundle updated in the last ten minutes is
+  left alone too, since apps publish a new device's bundle just before they list the device;
+  and when a device list can't be read, nothing is taken as unlisted.
 
 ### Fixes
 
