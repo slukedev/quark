@@ -10,7 +10,8 @@ use crate::db::{params, Migration, OptionalExtension};
 
 pub static MIGRATION: Migration = Migration {
     module: "pep",
-    steps: &["CREATE TABLE pep_nodes (
+    steps: &[
+        "CREATE TABLE pep_nodes (
         host TEXT NOT NULL,
         user TEXT NOT NULL,
         node TEXT NOT NULL,
@@ -51,7 +52,11 @@ pub static MIGRATION: Migration = Migration {
         jid TEXT NOT NULL,
         PRIMARY KEY (host, user, node, jid),
         FOREIGN KEY (host, user, node) REFERENCES pep_nodes(host, user, node) ON DELETE CASCADE
-    ) WITHOUT ROWID;"],
+    ) WITHOUT ROWID;",
+        // Each publish checks the account's total; summed from this index, without reading
+        // every payload the account keeps.
+        "CREATE INDEX pep_items_bytes ON pep_items (host, user, LENGTH(CAST(xml AS BLOB)));",
+    ],
 };
 
 /// The account a PEP service belongs to.
@@ -357,7 +362,9 @@ pub fn item_ids(c: &Connection, o: &Owner, node: &str) -> rusqlite::Result<Vec<S
 /// (Bytes, as Rust measures them: SQLite's LENGTH of text counts characters.)
 pub fn usage(c: &Connection, o: &Owner, node: &str, id: &str) -> rusqlite::Result<(i64, i64)> {
     let total: i64 = c
-        .prepare_cached("SELECT COALESCE(SUM(LENGTH(CAST(xml AS BLOB))), 0) FROM pep_items WHERE host = ?1 AND user = ?2")?
+        .prepare_cached(
+            "SELECT COALESCE(SUM(LENGTH(CAST(xml AS BLOB))), 0) FROM pep_items INDEXED BY pep_items_bytes WHERE host = ?1 AND user = ?2",
+        )?
         .query_row(params![o.host, o.user], |r| r.get(0))?;
     let this: i64 = c
         .prepare_cached(
@@ -526,6 +533,43 @@ mod tests {
             assert_eq!(total, this);
             assert_eq!(total, it.xml.len() as i64);
             assert_eq!(usage(t, &o, "n", "zz")?.1, 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn usage_reads_an_index_not_the_payloads_and_counts_items_stored_before_it() {
+        static FIRST: Migration = Migration { module: "pep", steps: MIGRATION.steps.split_at(1).0 };
+        let db = Db::memory().unwrap();
+        db.write_blocking(|t| {
+            t.execute_batch("CREATE TABLE accounts (host TEXT NOT NULL, user TEXT NOT NULL, PRIMARY KEY (host, user)); INSERT INTO accounts VALUES ('h', 'u'), ('h', 'v');")
+        })
+        .unwrap();
+        db.migrate(&[&FIRST]).unwrap();
+        let (o, other) = (Owner { host: "h".into(), user: "u".into() }, Owner { host: "h".into(), user: "v".into() });
+        let old = Item { xml: format!("<x xmlns='urn:t'>{}</x>", "é".repeat(50)), ..item("old") };
+        db.write_blocking(|t| {
+            create(t, &o, "n", &NodeConfig::default())?;
+            t.execute(
+                "INSERT INTO pep_items (host, user, node, id, seq, publisher, xml, updated) VALUES ('h', 'u', 'n', 'old', 1, NULL, ?1, 1)",
+                [&old.xml],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.migrate(&[&MIGRATION]).unwrap();
+        db.write_blocking(|t| {
+            create(t, &o, "m", &NodeConfig::default())?;
+            create(t, &other, "n", &NodeConfig::default())?;
+            put_item(t, &o, "m", &item("new"), 5)?;
+            put_item(t, &other, "n", &item("elsewhere"), 5)?;
+            assert_eq!(usage(t, &o, "n", "old")?, ((old.xml.len() + item("new").xml.len()) as i64, old.xml.len() as i64));
+            let plan: Vec<String> = t
+                .prepare("EXPLAIN QUERY PLAN SELECT COALESCE(SUM(LENGTH(CAST(xml AS BLOB))), 0) FROM pep_items INDEXED BY pep_items_bytes WHERE host = 'h' AND user = 'u'")?
+                .query_map([], |r| r.get(3))?
+                .collect::<Result<_, _>>()?;
+            assert!(plan.iter().any(|p| p.contains("COVERING INDEX pep_items_bytes")), "{plan:?}");
             Ok(())
         })
         .unwrap();

@@ -54,6 +54,9 @@
   in the dashboard by writing it as `user@other/x@theirs` (to send a message as that user, or to
   destroy a group chat there). Addresses are now read the way the commands read them.
 - A node's delete notification goes to the subscribers it had at the moment it was deleted.
+- Every PEP publish (read markers, bookmarks, avatars, keys) checked the account's storage quota
+  by reading every item the account keeps, megabytes for an account with many OMEMO devices. An
+  index now answers it without touching the payloads.
 - Upload slots and invite links name the port of Quark's own HTTPS listener (`listen.https`, or
   `http.tls`) when clients reach it directly, as the plain-HTTP redirect already did. They used
   to say `https://<domain>` on port 443, so with nothing listening there every upload hung until
