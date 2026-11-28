@@ -83,6 +83,7 @@ messages between clients.
   container's limit instead.
 - **One run per test.** Each throughput test ran 30 seconds after a 3-second warm-up.
 
-Raw data: `final.jsonl` (one JSON line per test) and `final-table.txt` (every metric). The code,
-server configs and exact image versions are in the main [README](../README.md); `setup.sh` then
-`run.sh` reproduces everything.
+Raw data: [`final.jsonl`](xmpp-bench/results/final.jsonl) (one JSON line per test) and
+[`final-table.txt`](xmpp-bench/results/final-table.txt) (every metric). The code, server configs
+and exact image versions are in the [benchmark README](xmpp-bench/README.md); `setup.sh` then
+`run.sh` in `xmpp-bench/` reproduces everything.
