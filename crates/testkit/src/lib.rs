@@ -818,7 +818,7 @@ impl ScramClient {
     }
 
     fn hmac(&self, key: &[u8], data: &[u8]) -> Vec<u8> {
-        use hmac::{KeyInit, Mac};
+        use hmac::Mac;
         macro_rules! m {
             ($h:ty) => {{
                 let mut m = <hmac::Hmac<$h>>::new_from_slice(key).expect("any key length");

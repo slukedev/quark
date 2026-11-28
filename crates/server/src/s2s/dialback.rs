@@ -2,7 +2,7 @@
 //! receiving domain, originating domain and stream id under a hash of our secret, so any node
 //! holding the secret can verify a key without keeping state.
 
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::{Hmac, Mac};
 use quark_core::{ns, Element};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
