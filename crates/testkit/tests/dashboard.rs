@@ -426,13 +426,13 @@ async fn update_install_refuses_when_there_is_nothing_newer() -> anyhow::Result<
 #[tokio::test]
 async fn domain_admins_cannot_reach_another_domain_through_a_resource() -> anyhow::Result<()> {
     let s = TestServer::start_with(Options { extra_config: "[[host]]\ndomain = \"other.test\"\n".into(), ..Default::default() }).await?;
-    s.add_user("sam", "correct horse").await?;
-    s.srv.accounts.create("other.test", "dee", "battery staple", Role::Admin).await?;
+    s.add_user("sam", password()).await?;
+    s.srv.accounts.create("other.test", "dee", password(), Role::Admin).await?;
     if let Some(h) = s.srv.host("other.test") {
         h.set_role_cache("dee", Role::Admin);
     }
-    let dee = session(&s, "dee@other.test", "battery staple").await;
-    let mut phone = s.login("sam", "correct horse").await?;
+    let dee = session(&s, "dee@other.test", password()).await;
+    let mut phone = s.login("sam", password()).await?;
     for (cmd, args) in [
         ("message.send", json!({ "from": "sam@quark.test/x@other.test", "to": "sam@quark.test", "body": "not from sam" })),
         ("message.send", json!({ "from": "dee@other.test", "to": "sam@quark.test", "body": "hi", "jid": "sam@quark.test/@other.test" })),
