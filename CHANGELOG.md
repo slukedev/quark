@@ -12,7 +12,9 @@
   the device token, topic, environment, priority, the app's account label and the message
   count.
 - Per-device rate limits, a cap on devices per account and per other server, expiry of devices
-  unused for `keep_days`, and removal when the gateway answers 410. Only hashes of the secrets
+  unused for `keep_days`, and removal when the gateway answers 410 or another 4xx about the
+  device (not 401, 403, 404, 405, 408, 409, 415 or 429, which are about this server's setup or
+  the moment). Only hashes of the secrets
   are stored, and tokens and secrets never reach the logs.
 - `pushServer.federated` lets accounts on other servers register too.
 - The admin snapshot adds `pushHost` and `pushDevices`. `settings.set` keeps `pushServer` as it

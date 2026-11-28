@@ -10,7 +10,8 @@
 //! A publish counts when it comes from the registering account's domain and carries the secret.
 //! What reaches the gateway is the token, the app's topic and environment, the priority, the
 //! account label the app chose and the message count: no sender, no text. The request is signed
-//! with HMAC-SHA256, and a gateway answer of 410 (the token is dead) removes the node.
+//! with HMAC-SHA256, and a gateway answer of 410 (the token is dead), or another 4xx about the
+//! device, removes the node.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -278,9 +279,27 @@ enum Outcome {
     Delivered,
     /// 410: the token will never work again.
     Unregistered,
+    /// Another 4xx about the device (its token, its platform): the wake-up can never work.
+    Refused,
     /// 429: slow down.
     Busy,
     Failed,
+}
+
+/// What a gateway status means for the device. A 4xx says the wake-up can never work, so the node
+/// goes as for a 410, except the ones about this server rather than the device: a wrong secret or
+/// clock (401), a firewall (403), a wrong URL (404, 405), a timeout (408), a replay (409), a body
+/// the gateway doesn't take (415) and slow down (429). Removing nodes over those would remove every
+/// device for one setup mistake.
+fn outcome(status: reqwest::StatusCode) -> Outcome {
+    match status.as_u16() {
+        200..=299 => Outcome::Delivered,
+        410 => Outcome::Unregistered,
+        429 => Outcome::Busy,
+        401 | 403 | 404 | 405 | 408 | 409 | 415 => Outcome::Failed,
+        400..=499 => Outcome::Refused,
+        _ => Outcome::Failed,
+    }
 }
 
 /// Per-node token buckets: (tokens left, when last counted).
@@ -352,12 +371,15 @@ async fn send(srv: &Server, gw: &PushGatewaySection, wake: &Wake) -> Outcome {
         .send()
         .await;
     match r {
-        Ok(r) if r.status().is_success() => Outcome::Delivered,
-        Ok(r) if r.status() == reqwest::StatusCode::GONE => Outcome::Unregistered,
-        Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => Outcome::Busy,
         Ok(r) => {
-            tracing::warn!(status = %r.status(), platform = wake.device.platform.as_str(), "the push gateway refused a wake-up");
-            Outcome::Failed
+            let o = outcome(r.status());
+            let platform = wake.device.platform.as_str();
+            match o {
+                Outcome::Refused => tracing::warn!(status = %r.status(), platform, "the push gateway refused a device for good"),
+                Outcome::Failed => tracing::warn!(status = %r.status(), platform, "the push gateway refused a wake-up"),
+                _ => {}
+            }
+            o
         }
         Err(e) => {
             tracing::warn!(error = %e.without_url(), "couldn't reach the push gateway");
@@ -773,8 +795,8 @@ async fn publish(srv: &Arc<Server>, service: &str, host: &Host, from: &Jid, pubs
             }
             Ok(())
         }
-        Outcome::Unregistered => {
-            tracing::info!(owner_domain = %t.owner_domain, "the push gateway says a device token is dead; removing its node");
+        Outcome::Unregistered | Outcome::Refused => {
+            tracing::info!(owner_domain = %t.owner_domain, "the push gateway says a device can't be woken; removing its node");
             srv.db
                 .write(move |tx| tx.execute("DELETE FROM push_server_nodes WHERE service = ?1 AND node = ?2", params![s, n]))
                 .await
@@ -909,6 +931,21 @@ mod tests {
         let mut other = w.clone();
         other.high = false;
         assert_ne!(signature("s", &w.signed_text("k1")), signature("s", &other.signed_text("k1")));
+    }
+
+    #[test]
+    fn gateway_answers_about_the_device_remove_it_and_the_rest_are_retried() {
+        let o = |s: u16| outcome(reqwest::StatusCode::from_u16(s).unwrap());
+        assert_eq!(o(200), Outcome::Delivered);
+        assert_eq!(o(204), Outcome::Delivered);
+        assert_eq!(o(410), Outcome::Unregistered);
+        for s in [400, 413, 422] {
+            assert_eq!(o(s), Outcome::Refused, "{s}");
+        }
+        assert_eq!(o(429), Outcome::Busy);
+        for s in [401, 403, 404, 405, 408, 409, 415, 500, 502, 503, 504] {
+            assert_eq!(o(s), Outcome::Failed, "{s} is about this server or the moment, not the device");
+        }
     }
 
     #[test]

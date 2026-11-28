@@ -286,8 +286,8 @@ or its domain, carries the secret in its publish options (compared through hashe
 time), and the device's push allowance isn't used up. Only `message-count` from the summary form
 and the `tigase:push:priority:0` priority are read; without a priority the push goes out as
 `high`. Senders and bodies some servers include are dropped. Answers: a result once the gateway
-took it; `item-not-found` (cancel) for an unknown node, another domain's publish, or a token the
-gateway called dead, so the user's server drops its registration; `forbidden` for a wrong or
+took it; `item-not-found` (cancel) for an unknown node, another domain's publish, or a device the
+gateway called dead or refused for good, so the user's server drops its registration; `forbidden` for a wrong or
 missing secret; `resource-constraint` or `internal-server-error` with type `wait` when the
 device is over its rate, the gateway is busy or can't be reached, so the registration is kept.
 
@@ -304,8 +304,13 @@ v1=<hex>` is HMAC-SHA256 with the secret over these lines joined by `\n`: `quark
 `key`, `id`, `ts`, `platform`, `token`, `topic`, `environment`, `priority`, `account` and
 `count`, with null as an empty line. No value can hold a line break, so the gateway can check the
 signature however its framework parses the body. It should refuse a `ts` outside a few minutes
-and an `id` it has seen. Any 2xx means delivered, 410 means the token is dead (the node is
-removed), 429 means slow down; anything else counts as a failure to retry later. Redirects
-aren't followed, and the request times out after 10 seconds.
+and an `id` it has seen. Any 2xx means delivered, 410 means the token is dead and 429 means slow
+down. Another 4xx means the device can never be woken this way (a token or platform the gateway
+won't serve), so its node is removed as for a 410 and the publishing server is told
+`item-not-found`; the exceptions are 401, 403, 404, 405, 408, 409 and 415, which are about this
+server's setup (its secret, clock or URL, a firewall) rather than the device, and count with 5xx
+and network errors as failures to retry later. Redirects aren't followed, and the request times
+out after 10 seconds. `v` is not covered by the signature, so a gateway must take a new version
+before a server sends it.
 
 Check a file without starting: `quark check-config /path/to/quark.toml` (errors carry the line).
