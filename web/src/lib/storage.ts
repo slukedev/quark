@@ -20,10 +20,7 @@ function wrap(get: () => Storage) {
 }
 
 export const local = wrap(() => window.localStorage);
-export const tab = wrap(() => window.sessionStorage);
 
 export const KEYS = {
-  server: "quark.server",
-  token: "quark.token",
   host: "quark.host",
 } as const;

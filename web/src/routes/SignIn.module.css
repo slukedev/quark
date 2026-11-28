@@ -100,51 +100,13 @@
   font-size: var(--text-base);
 }
 
-.server {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 44px;
-  padding: 0 6px 0 14px;
-  border-radius: var(--radius-control);
-  background: var(--sunk);
-  font-size: var(--text-sm);
-}
-
-.serverName {
-  overflow: hidden;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.change {
-  height: 34px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--charge);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  cursor: pointer;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .change:hover {
-    background: color-mix(in oklab, var(--charge) 10%, transparent);
-  }
-}
-
 .problem {
   display: grid;
   gap: 12px;
   justify-items: start;
 }
 
-.problem > :first-child,
-.problem > :nth-child(2) {
+.problem > :first-child {
   justify-self: stretch;
 }
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Dashboard
+
+- The dashboard is same-origin only. The Vercel deploy and the hosted build of the UI are gone,
+  and so are `[dashboard] origins`, CORS on `/dashboard/api` and bearer tokens for dashboard
+  sessions: the session cookie is the only way in, and sign-in no longer returns the token. An
+  `origins` line left in `quark.toml` is ignored with a warning. The admin token on
+  `/admin/api` is unchanged.
+
 ## 0.3.0 - 2026-11-28
 
 ### Dashboard and updates

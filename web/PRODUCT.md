@@ -10,7 +10,7 @@ web
 
 ## Stack
 
-Decided by Luke: a static SPA (Vite, React 19, TypeScript, Base UI, CSS modules with tokens) embedded in the Quark binary at `/dashboard/` and deployable unchanged to Vercel.
+Decided by Luke: a static SPA (Vite, React 19, TypeScript, Base UI, CSS modules with tokens) embedded in the Quark binary at `/dashboard/` and served only from there, same-origin with the API.
 
 ## Users
 
@@ -27,7 +27,7 @@ Same login as the chat account, no separate admin password. Everything applies l
 
 ## Operating Context
 
-Phone and laptop, often on the go after a family member says "my messages are not arriving". Also hosted on Vercel against a server elsewhere.
+Phone and laptop, often on the go after a family member says "my messages are not arriving".
 
 ## Capabilities and Constraints
 

@@ -1,31 +1,18 @@
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { WEB, build, control, mockServer, playwright, preview, stopAll } from "./lib.mjs";
+import { WEB, build, control, playwright, preview, stopAll } from "./lib.mjs";
 
 const EMBED = "http://localhost:4174";
 const APP = `${EMBED}/dashboard`;
-const HOSTED_PORT = 4175;
-const HOSTED = `http://localhost:${HOSTED_PORT}`;
-const API = "http://127.0.0.1:5281";
-const API_CLOSED = "http://127.0.0.1:5282";
-const OPEN = "http://localhost:4176";
 const REPORT = path.join(WEB, "e2e", "report");
 
 rmSync(REPORT, { recursive: true, force: true });
 mkdirSync(REPORT, { recursive: true });
 
-process.stdout.write("building embedded and hosted dashboards\n");
-build({ QUARK_DASHBOARD_MODE: "embedded", VITE_QUARK_URL: "" }, "dist");
-build({ VITE_QUARK_URL: API }, "dist-e2e-hosted");
-build({ QUARK_DASHBOARD_MODE: "hosted", VITE_QUARK_URL: "" }, "dist-e2e-open");
-await Promise.all([
-  preview({ port: 4174, env: { QUARK_MOCK: "1", VITE_QUARK_URL: "" } }),
-  preview({ port: HOSTED_PORT, outDir: "dist-e2e-hosted", env: { QUARK_MOCK: "0", VITE_QUARK_URL: API } }),
-  preview({ port: 4176, outDir: "dist-e2e-open", env: { QUARK_MOCK: "0", QUARK_DASHBOARD_MODE: "hosted", VITE_QUARK_URL: "" } }),
-  mockServer({ port: 5281, origins: [HOSTED, OPEN] }),
-  mockServer({ port: 5282, origins: [] }),
-]);
+process.stdout.write("building the dashboard\n");
+build({}, "dist");
+await preview({ port: 4174, env: { QUARK_MOCK: "1" } });
 
 const { chromium } = playwright();
 const browser = await chromium.launch();
@@ -40,7 +27,6 @@ function watch(page) {
     if (/status of 401/.test(t)) return;
     if (/status of 429/.test(t)) return;
     if (/status of 403/.test(t) && page.__allow403) return;
-    if (/ERR_FAILED|ERR_CONNECTION_REFUSED|Access-Control|CORS/.test(t) && page.__allowCors) return;
     errors.push(t);
   });
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
@@ -227,52 +213,20 @@ await test("phone: the menu opens, navigates and closes", async (page) => {
   assert.equal(overflow, 0);
 }, { width: 320 });
 
-await test("hosted: signs in to another server with a bearer token", async (page) => {
-  await page.goto(`${HOSTED}/`);
-  await page.waitForURL(/\/sign-in$/);
-  await page.getByText("127.0.0.1:5281").waitFor();
-  await page.getByLabel("Chat address").fill("luke");
-  await page.getByLabel("Password", { exact: true }).fill("correct horse");
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await page.getByRole("heading", { level: 1, name: /need you|working/ }).waitFor();
-  const token = await page.evaluate(() => sessionStorage.getItem("quark.token"));
-  assert.match(token, /^[\w-]{40,}$/);
-  const csp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
-  assert.match(csp, /connect-src 'self' http:\/\/127\.0\.0\.1:5281;/);
-  await page.getByRole("button", { name: "Sign out" }).click();
-  await page.waitForURL(/\/sign-in$/);
-  assert.equal(await page.evaluate(() => sessionStorage.getItem("quark.token")), null);
-});
-
-await test("hosted: asks for the server, explains a refused origin and an unreachable one", async (page) => {
-  page.__allowCors = true;
-  await page.goto(`${OPEN}/`);
-  await page.waitForURL(/\/sign-in$/);
-  const field = page.getByLabel("Server");
-  await field.fill("not a server");
-  await page.getByRole("button", { name: "Continue" }).click();
-  await page.getByText(/doesn't look like an address/).waitFor();
-  await field.fill(API_CLOSED);
-  await page.getByRole("button", { name: "Continue" }).click();
-  await page.getByText("127.0.0.1:5282 doesn't allow this site yet. Add this to its quark.toml, then try again.").waitFor();
-  assert.equal(await page.getByLabel("Config to add").textContent(), `[dashboard]\norigins = ["${OPEN}"]`);
-  await page.getByRole("button", { name: "Change" }).click();
-  await page.getByLabel("Server").fill("http://127.0.0.1:5299");
-  await page.getByRole("button", { name: "Continue" }).click();
-  await page.getByText("Couldn't reach 127.0.0.1:5299. Check the address and that the server is online.").waitFor();
-  await page.getByRole("button", { name: "Change" }).click();
-  await page.getByLabel("Server").fill(API);
-  await page.getByRole("button", { name: "Continue" }).click();
-  await page.getByLabel("Chat address").fill("luke");
-  await page.getByLabel("Password", { exact: true }).fill("correct horse");
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await page.getByRole("heading", { level: 1, name: /need you|working/ }).waitFor();
-  assert.equal(await page.evaluate(() => localStorage.getItem("quark.server")), API);
+await test("the session lives in an HttpOnly cookie and never reaches page scripts", async (page) => {
+  const answer = page.waitForResponse((r) => r.url().endsWith("/dashboard/api/session") && r.request().method() === "POST");
+  await signIn(page, "luke", "correct horse");
+  const body = await (await answer).json();
+  assert.equal(body.ok, true);
+  assert.equal("token" in body.value, false);
+  const seen = await page.evaluate(() => ({ cookie: document.cookie, local: Object.keys(localStorage), tab: Object.keys(sessionStorage) }));
+  assert.doesNotMatch(seen.cookie, /quark_dash/);
+  assert.deepEqual(seen.tab, []);
+  assert.ok(seen.local.every((k) => !/token/i.test(k)), seen.local.join(", "));
 });
 
 await browser.close();
 stopAll();
-for (const d of ["dist-e2e-hosted", "dist-e2e-open"]) rmSync(path.join(WEB, d), { recursive: true, force: true });
 
 const failed = results.filter((r) => !r.ok);
 writeFileSync(path.join(REPORT, "results.json"), JSON.stringify(results, null, 2));

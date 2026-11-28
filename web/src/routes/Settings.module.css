@@ -217,44 +217,6 @@
   padding: 0 20px 16px;
 }
 
-.origins {
-  display: grid;
-  gap: 4px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.origin {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 44px;
-  padding: 4px 4px 4px 12px;
-  border-radius: var(--radius-control);
-  background: var(--panel-2);
-}
-
-.originText {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  font-size: 0.8125rem;
-}
-
-.thisSite {
-  color: var(--muted);
-  font-size: var(--text-xs);
-  white-space: nowrap;
-}
-
-.addOrigin {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
-  gap: 8px;
-}
-
 .editorWrap {
   padding-top: 8px;
 }

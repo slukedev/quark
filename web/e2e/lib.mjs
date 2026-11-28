@@ -49,13 +49,6 @@ export async function preview({ port, outDir = "dist", env = {} }) {
   return c;
 }
 
-export async function mockServer({ port, origins }) {
-  const c = spawn(process.execPath, ["mock/serve.ts", String(port), ...origins], { cwd: WEB, stdio: "ignore" });
-  children.push(c);
-  await waitFor(`http://127.0.0.1:${port}/dashboard/api/meta`);
-  return c;
-}
-
 export async function control(origin, what, body = {}) {
   const r = await fetch(`${origin}/__mock/${what}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   if (!r.ok) throw new Error(`mock ${what} failed`);

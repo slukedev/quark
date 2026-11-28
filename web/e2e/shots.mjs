@@ -1,21 +1,15 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { WEB, build, control, mockServer, playwright, preview, stopAll } from "./lib.mjs";
+import { build, control, playwright, preview, stopAll } from "./lib.mjs";
 
 /** Every screen at phone and desktop width, light and dark, at 2x: node e2e/shots.mjs [out dir]. */
 const OUT = process.argv[2] ?? "/home/user/quark-shots";
 const EMBED = "http://localhost:4174";
 const APP = `${EMBED}/dashboard`;
-const OPEN = "http://localhost:4176";
 mkdirSync(OUT, { recursive: true });
 
-build({ QUARK_DASHBOARD_MODE: "embedded", VITE_QUARK_URL: "" }, "dist");
-build({ QUARK_DASHBOARD_MODE: "hosted", VITE_QUARK_URL: "" }, "dist-e2e-open");
-await Promise.all([
-  preview({ port: 4174, env: { QUARK_MOCK: "1", VITE_QUARK_URL: "" } }),
-  preview({ port: 4176, outDir: "dist-e2e-open", env: { QUARK_MOCK: "0", QUARK_DASHBOARD_MODE: "hosted", VITE_QUARK_URL: "" } }),
-  mockServer({ port: 5282, origins: [] }),
-]);
+build({}, "dist");
+await preview({ port: 4174, env: { QUARK_MOCK: "1" } });
 
 const { chromium } = playwright();
 const browser = await chromium.launch();
@@ -120,14 +114,6 @@ for (const width of [390, 1440]) {
     await signIn(page, "sam", "sam password");
     await shot("20-account-member");
 
-    await page.goto(`${OPEN}/sign-in`);
-    await page.getByLabel("Server").waitFor();
-    await page.waitForTimeout(900);
-    await shot("21-hosted-server", false);
-    await page.getByLabel("Server").fill("http://127.0.0.1:5282");
-    await page.getByRole("button", { name: "Continue" }).click();
-    await page.getByText(/doesn't allow this site yet/).waitFor();
-    await shot("22-hosted-blocked", false);
     await ctx.close();
     process.stdout.write(`${width} ${scheme} done\n`);
   }
@@ -135,4 +121,3 @@ for (const width of [390, 1440]) {
 
 await browser.close();
 stopAll();
-rmSync(path.join(WEB, "dist-e2e-open"), { recursive: true, force: true });
