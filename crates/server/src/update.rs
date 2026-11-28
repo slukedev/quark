@@ -806,6 +806,54 @@ mod tests {
         assert!(!previous_path(&exe).exists());
     }
 
+    /// Serves `files` over HTTP on loopback; returns the base URL.
+    async fn serve(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut app = axum::Router::new();
+        for (name, data) in files {
+            app = app.route(&format!("/{name}"), axum::routing::get(move || async move { data.clone() }));
+        }
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{addr}")
+    }
+
+    fn with_assets(base: &str, tag: &str, target: &str) -> Release {
+        let mut r = release(tag, false);
+        let name = archive_name(tag, target);
+        r.assets = vec![
+            Asset { url: format!("{base}/{name}"), name, size: 0 },
+            Asset { name: "SHA256SUMS".into(), url: format!("{base}/SHA256SUMS"), size: 0 },
+        ];
+        r
+    }
+
+    #[tokio::test]
+    async fn downloads_are_checked_against_sha256sums_before_anything_is_unpacked() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let d = tempfile::tempdir().unwrap();
+        let tgz = std::fs::read(archive(d.path(), &[("quark-v9.0.0-t/quark", b"new binary")])).unwrap();
+        let name = archive_name("v9.0.0", "t");
+        let good = format!("{}  {name}\n", hex::encode(Sha256::digest(&tgz)));
+        let mut tampered = tgz.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        let c = reqwest::Client::builder().build().unwrap();
+
+        let base = serve(vec![("quark-v9.0.0-t.tar.gz", tgz.clone()), ("SHA256SUMS", good.clone().into_bytes())]).await;
+        let out = download(&c, &with_assets(&base, "v9.0.0", "t"), "t", d.path()).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"new binary");
+
+        let base = serve(vec![("quark-v9.0.0-t.tar.gz", tampered), ("SHA256SUMS", good.into_bytes())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let e = download(&c, &with_assets(&base, "v9.0.0", "t"), "t", dir.path()).await.unwrap_err();
+        assert!(matches!(e, UpdateError::Refused(_)), "{e}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing is left behind");
+
+        let e = download(&c, &with_assets(&base, "v9.0.0", "t"), "other-target", dir.path()).await.unwrap_err();
+        assert!(e.to_string().contains("no build for other-target"), "{e}");
+    }
+
     #[tokio::test]
     async fn a_binary_that_lies_about_its_version_is_refused() {
         use std::os::unix::fs::PermissionsExt;
