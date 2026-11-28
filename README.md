@@ -39,11 +39,24 @@ cargo build --release
 
 On first start without a config, Quark writes a starter one from `QUARK_DOMAIN`/`QUARK_ADMINS`.
 Put a real certificate in `/etc/quark/certs/<domain>.crt` + `.key` (Gluon copies Caddy's for
-you); until then Quark uses a self-signed one.
+you), or let Quark get one from Let's Encrypt with `[acme]` ([docs/config.md](docs/config.md));
+until then it uses a self-signed one.
 
 Point DNS (and ideally SRV records `_xmpp-client._tcp`, `_xmpps-client._tcp`,
 `_xmpp-server._tcp`) at the box, and a TLS proxy such as Caddy at port 5280 for web chat, uploads
 and invite pages.
+
+## Host it on Fly.io
+
+The repository's `fly.toml` runs everything on one Fly.io Machine: chat apps, federation, calls,
+web chat and the dashboard, with Let's Encrypt certificates Quark renews itself.
+
+```sh
+fly launch --from https://github.com/slukedev/quark --into quark --copy-config --no-deploy --ha=false
+```
+
+Then follow [docs/fly.md](docs/fly.md): a dedicated IPv4 for calls, the domain, DNS records and
+the first admin account.
 
 ## With Gluon
 

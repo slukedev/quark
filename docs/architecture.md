@@ -19,6 +19,8 @@ Quark is a Cargo workspace:
 | `accounts.rs` | Accounts, SCRAM keys (no passwords stored), roles. |
 | `sasl.rs` | PLAIN, SCRAM-SHA-1/256/512(-PLUS), FAST. |
 | `tls.rs` | Cert store: SNI, wildcards, hot reload, self-signed fallback, channel binding data. |
+| `acme.rs` | Certificates from an ACME CA in the background: HTTP-01 answers, storage in the cert folder, renewal and backoff. |
+| `proxy.rs` | PROXY protocol v2 headers from pass-through TCP proxies (Fly.io), read on every TCP listener. |
 | `transport.rs` | `Transport` (negotiation) and `StanzaReader`/`StanzaWriter` (sessions). TCP here; WebSocket implements the same traits. |
 | `c2s/` | Listeners, negotiation (STARTTLS, SASL, SASL2 + Bind2, FAST, resume), and the session actor (`session.rs`: XEP-0198, CSI buffering, write batching, backpressure). |
 | `sessions.rs` | Registry of sessions by bare JID; `SessionHandle::send(el)` queues a stanza. |

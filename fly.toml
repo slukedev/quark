@@ -1,0 +1,236 @@
+# Quark on Fly.io: one Machine with one volume, every port passed straight through to Quark,
+# which terminates TLS itself with certificates from Let's Encrypt. Steps: docs/fly.md.
+#
+# Set before the first deploy (fly secrets set --stage ...):
+#   QUARK_DOMAIN            your chat domain, e.g. chat.example.com
+#   QUARK_TURN_EXTERNAL_IP  the app's dedicated IPv4 (fly ips allocate-v4), for calls
+#   QUARK_ADMINS            optional: who is admin, e.g. you@chat.example.com
+#   QUARK_ACME_EMAIL        optional: a contact address for Let's Encrypt
+
+kill_signal = "SIGTERM"
+kill_timeout = 30
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  # One volume per Machine on Fly, so the config and certificates live with the data.
+  QUARK_CONFIG = "/var/lib/quark/quark.toml"
+  QUARK_CERT_DIR = "/var/lib/quark/certs"
+  # Fly's proxy connects from 172.16.0.0/16 and puts the client's address in a PROXY v2 header.
+  QUARK_PROXY_PROTOCOL = "172.16.0.0/16"
+  QUARK_LISTEN_HTTPS = "[::]:5443"
+  QUARK_ACME = "letsencrypt"
+  # Fly only delivers UDP to the fly-global-services address. Relayed ports must match the
+  # UDP services below one for one: Fly keeps the port number of every packet.
+  QUARK_TURN_UDP_BIND = "fly-global-services"
+  QUARK_TURN_RELAY_MIN = "49160"
+  QUARK_TURN_RELAY_MAX = "49175"
+
+[[mounts]]
+  source = "quark_data"
+  destination = "/var/lib/quark"
+  initial_size = "3gb"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+[checks.web]
+  type = "http"
+  port = 5280
+  path = "/health"
+  method = "GET"
+  interval = "30s"
+  timeout = "5s"
+  grace_period = "30s"
+
+# Web, dashboard, uploads, WebSocket and BOSH over HTTPS (Quark's own TLS).
+[[services]]
+  protocol = "tcp"
+  internal_port = 5443
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 443
+    handlers = ["proxy_proto"]
+    proxy_proto_options = { version = "v2" }
+
+# Plain HTTP: Let's Encrypt challenges, everything else is sent to https.
+[[services]]
+  protocol = "tcp"
+  internal_port = 5280
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 80
+    handlers = ["proxy_proto"]
+    proxy_proto_options = { version = "v2" }
+
+# Chat apps, STARTTLS.
+[[services]]
+  protocol = "tcp"
+  internal_port = 5222
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 5222
+    handlers = ["proxy_proto"]
+    proxy_proto_options = { version = "v2" }
+
+# Chat apps, TLS from the first byte (XEP-0368).
+[[services]]
+  protocol = "tcp"
+  internal_port = 5223
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 5223
+    handlers = ["proxy_proto"]
+    proxy_proto_options = { version = "v2" }
+
+# Other servers, STARTTLS.
+[[services]]
+  protocol = "tcp"
+  internal_port = 5269
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 5269
+    handlers = ["proxy_proto"]
+    proxy_proto_options = { version = "v2" }
+
+# Other servers, TLS from the first byte.
+[[services]]
+  protocol = "tcp"
+  internal_port = 5270
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 5270
+    handlers = ["proxy_proto"]
+    proxy_proto_options = { version = "v2" }
+
+# Call relay (STUN/TURN) over TCP.
+[[services]]
+  protocol = "tcp"
+  internal_port = 3478
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 3478
+    handlers = ["proxy_proto"]
+    proxy_proto_options = { version = "v2" }
+
+# Call relay over UDP, and the relayed ports (a dedicated IPv4 is needed for UDP on Fly).
+[[services]]
+  protocol = "udp"
+  internal_port = 3478
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 3478
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49160
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49160
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49161
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49161
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49162
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49162
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49163
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49163
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49164
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49164
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49165
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49165
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49166
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49166
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49167
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49167
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49168
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49168
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49169
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49169
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49170
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49170
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49171
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49171
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49172
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49172
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49173
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49173
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49174
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49174
+
+[[services]]
+  protocol = "udp"
+  internal_port = 49175
+  auto_stop_machines = "off"
+  [[services.ports]]
+    port = 49175
