@@ -467,12 +467,13 @@ impl AutoUpdate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
+    /// Tagged releases.
     Stable,
-    /// Prereleases too.
+    /// A build of every commit on main (the `edge` pre-release CI keeps up to date).
     Edge,
 }
 
-/// Checking for new releases, and installing them for binary installs (docs/dashboard.md).
+/// Checking for new builds, and installing them (docs/dashboard.md#updates).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSection {

@@ -383,7 +383,8 @@ fn own_account(s: &Session, args: &Value) -> Result<(), Refusal> {
 }
 
 /// Commands about the whole server rather than one domain.
-const SERVER_WIDE: &[&str] = &["config.get", "config.check", "config.set", "reload", "turn.set", "update.check", "update.install"];
+const SERVER_WIDE: &[&str] =
+    &["config.get", "config.check", "config.set", "reload", "turn.set", "update.check", "update.install", "update.status"];
 
 /// Whether an admin of `host` may run `cmd` with `args`. On a server with one domain, always.
 /// With several, a domain's admins manage that domain; server-wide commands are for admins of

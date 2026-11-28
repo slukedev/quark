@@ -432,7 +432,8 @@ impl Server {
     }
 
     pub fn shut_down(&self) {
-        let _ = self.shutdown.send(true);
+        // Kept even with nobody listening yet, so a later `shutdown_signal` still sees it.
+        self.shutdown.send_replace(true);
     }
 
     pub fn count_in(&self) {

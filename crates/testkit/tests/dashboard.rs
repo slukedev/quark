@@ -214,6 +214,7 @@ async fn members_only_reach_their_own_account() -> anyhow::Result<()> {
         ("config.get", json!({})),
         ("update.check", json!({})),
         ("update.install", json!({})),
+        ("update.status", json!({})),
     ] {
         let r = call(&s, &sam, cmd, args).await;
         assert_eq!((r.status, body(&r)["code"].clone()), (403, json!("forbidden")), "{cmd}");

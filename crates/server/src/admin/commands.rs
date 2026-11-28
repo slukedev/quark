@@ -30,6 +30,7 @@ pub fn mutates(cmd: &str) -> bool {
             | "account.export"
             | "account.omemo"
             | "update.check"
+            | "update.status"
     )
 }
 
@@ -71,6 +72,7 @@ fn host(srv: &Server, domain: &str) -> Result<Arc<Host>, ApiError> {
 fn update_error(e: crate::update::UpdateError) -> ApiError {
     match e {
         crate::update::UpdateError::Network(m) => ApiError::new("unavailable", m),
+        crate::update::UpdateError::NotFound => ApiError::new("unavailable", "GitHub doesn't list Quark's releases."),
         e => ApiError::invalid(e.to_string()),
     }
 }
@@ -118,6 +120,7 @@ pub async fn run(srv: &Arc<Server>, cmd: &str, a: Value) -> R {
             crate::update::check(srv, false).await.map_err(update_error).and_then(|s| serde_json::to_value(s).map_err(ApiError::internal))
         }
         "update.install" => crate::update::start_install(srv).await.map_err(update_error).map(|()| json!({ "started": true })),
+        "update.status" => update_status(srv),
         _ => Err(ApiError::invalid(format!("There's no command called \"{}\".", cmd.chars().take(64).collect::<String>()))),
     }
 }
@@ -131,6 +134,15 @@ fn status(srv: &Server) -> Value {
         "configFile": c.path.display().to_string(),
         "dataDir": c.server.data_dir.display().to_string(),
     })
+}
+
+fn update_status(srv: &Server) -> R {
+    let mut v = serde_json::to_value(crate::update::progress(srv)).map_err(ApiError::internal)?;
+    if let Some(o) = v.as_object_mut() {
+        o.insert("startedAt".into(), json!(srv.started_at));
+        o.insert("build".into(), json!(crate::update::BuildView::from(crate::update::stamp::this())));
+    }
+    Ok(v)
 }
 
 #[derive(Deserialize)]

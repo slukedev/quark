@@ -55,5 +55,6 @@ mod register;
 mod s2s;
 mod smoke;
 mod turn;
+mod update;
 mod upload;
 mod websocket;

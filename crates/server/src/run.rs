@@ -105,8 +105,9 @@ pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Listening> {
 
 /// Runs until SIGINT/SIGTERM, then closes every session cleanly. An installed update ends it
 /// the same way and then re-executes the new binary in this process (same PID, same arguments),
-/// so systemd, a shell script or a container runtime see one long-running server. If this
-/// binary fails to start right after an update, the previous one is put back and run instead.
+/// so systemd, a shell script or a container runtime see one long-running server, and nothing
+/// outside has to restart it. If this binary fails to start right after an update, the one
+/// before it is put back and run instead.
 pub async fn run(config: PathBuf) -> anyhow::Result<()> {
     let srv = match boot(&config).await {
         Ok(s) => s,
@@ -122,8 +123,10 @@ pub async fn run(config: PathBuf) -> anyhow::Result<()> {
     };
     tracing::info!(restart = restart.is_some(), "shutting down");
     shut_down(&srv).await;
-    if let Some(exe) = restart.or_else(|| crate::update::pending_restart(&srv)) {
+    // A stop signal stops, even with an update in place: it runs at the next start.
+    if let Some(exe) = restart {
         crate::update::reexec(&exe);
+        // Exiting with an error leaves it to a supervisor (systemd, Fly, Docker's restart policy).
         anyhow::bail!("couldn't start the updated binary {}", exe.display());
     }
     Ok(())
