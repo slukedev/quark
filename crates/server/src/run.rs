@@ -81,7 +81,7 @@ pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Listening> {
     let mut out = Listening::default();
     for (addrs, tls) in [(&cfg.listen.c2s, false), (&cfg.listen.c2s_tls, true)] {
         for addr in addrs.iter().copied() {
-            let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("listening on {addr}"))?;
+            let listener = crate::transport::listen_tcp(addr).await.with_context(|| format!("listening on {addr}"))?;
             let bound = listener.local_addr()?;
             if tls {
                 out.c2s_tls.push(bound)

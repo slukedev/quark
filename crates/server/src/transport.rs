@@ -541,3 +541,20 @@ async fn skip_whitespace(tcp: &tokio::net::TcpStream) -> io::Result<()> {
         }
     }
 }
+/// Binds a TCP listener. The default `[::]` falls back to `0.0.0.0` on hosts with IPv6 turned
+/// off (common for containers), where binding it fails outright.
+pub async fn listen_tcp(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind(addr).await {
+        Err(e) if addr.ip() == std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) && no_ipv6(&e) => {
+            let v4 = std::net::SocketAddr::from(([0, 0, 0, 0], addr.port()));
+            tracing::warn!(%addr, fallback = %v4, "IPv6 is off on this host; listening on IPv4 only");
+            tokio::net::TcpListener::bind(v4).await
+        }
+        r => r,
+    }
+}
+
+fn no_ipv6(e: &std::io::Error) -> bool {
+    // EAFNOSUPPORT, or EADDRNOTAVAIL when the family exists but has no addresses.
+    matches!(e.raw_os_error(), Some(97) | Some(99)) || e.kind() == std::io::ErrorKind::AddrNotAvailable
+}

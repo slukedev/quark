@@ -257,7 +257,7 @@ async fn body_limited(
         return Err(UpdateError::Refused(format!("The download is larger than {} MB.", max >> 20)));
     }
     let mut n = 0u64;
-    while let Some(chunk) = r.chunk().await.map_err(|e| UpdateError::Network(e.to_string()))? {
+    while let Some(chunk) = r.chunk().await.map_err(|e| UpdateError::Network(chain(&e)))? {
         n += chunk.len() as u64;
         if n > max {
             return Err(UpdateError::Refused(format!("The download is larger than {} MB.", max >> 20)));
@@ -267,6 +267,18 @@ async fn body_limited(
     Ok(n)
 }
 
+/// An error with its causes ("error sending request: ... invalid peer certificate").
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        out.push_str(": ");
+        out.push_str(&c.to_string());
+        cur = c.source();
+    }
+    out
+}
+
 async fn get(c: &reqwest::Client, url: &str, timeout: Duration) -> Result<reqwest::Response, UpdateError> {
     let r = c
         .get(url)
@@ -274,7 +286,7 @@ async fn get(c: &reqwest::Client, url: &str, timeout: Duration) -> Result<reqwes
         .timeout(timeout)
         .send()
         .await
-        .map_err(|e| UpdateError::Network(e.without_url().to_string()))?;
+        .map_err(|e| UpdateError::Network(chain(&e.without_url())))?;
     if !r.status().is_success() {
         return Err(UpdateError::Network(format!("{url} answered {}", r.status())));
     }
@@ -439,7 +451,7 @@ pub async fn download(c: &reqwest::Client, release: &Release, target: &str, dir:
                 return Err(UpdateError::Refused(format!("The download is larger than {} MB.", ARCHIVE_MAX >> 20)));
             }
             let mut n = 0u64;
-            while let Some(chunk) = r.chunk().await.map_err(|e| UpdateError::Network(e.to_string()))? {
+            while let Some(chunk) = r.chunk().await.map_err(|e| UpdateError::Network(chain(&e)))? {
                 n += chunk.len() as u64;
                 if n > ARCHIVE_MAX {
                     return Err(UpdateError::Refused(format!("The download is larger than {} MB.", ARCHIVE_MAX >> 20)));
