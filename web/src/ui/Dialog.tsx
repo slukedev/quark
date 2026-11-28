@@ -1,5 +1,5 @@
 import { Dialog as Base } from "@base-ui/react/dialog";
-import { useState, type ReactNode } from "react";
+import { useState, type ComponentProps, type ReactNode } from "react";
 import { ApiError } from "../lib/api";
 import { Button } from "./Button";
 import { HoldButton } from "./HoldButton";
@@ -7,13 +7,15 @@ import { Icon } from "./Icon";
 import { Notice } from "./bits";
 import s from "./Dialog.module.css";
 
-export function Dialog({ open, onOpenChange, title, children, footer, wide }: { open: boolean; onOpenChange: (open: boolean) => void; title: ReactNode; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
+type FinalFocus = ComponentProps<typeof Base.Popup>["finalFocus"];
+
+export function Dialog({ open, onOpenChange, title, children, footer, wide, finalFocus }: { open: boolean; onOpenChange: (open: boolean) => void; title: ReactNode; children: ReactNode; footer?: ReactNode; wide?: boolean; finalFocus?: FinalFocus }) {
   return (
     <Base.Root open={open} onOpenChange={(o) => onOpenChange(o)}>
       <Base.Portal>
         <Base.Backdrop className={s.backdrop} />
         <Base.Viewport className={s.viewport}>
-          <Base.Popup className={s.popup} data-wide={wide ? "" : undefined}>
+          <Base.Popup className={s.popup} data-wide={wide ? "" : undefined} finalFocus={finalFocus}>
             <div className={s.head}>
               <Base.Title className={s.title}>{title}</Base.Title>
               <Base.Close className={s.close} aria-label="Close">
@@ -29,7 +31,7 @@ export function Dialog({ open, onOpenChange, title, children, footer, wide }: { 
   );
 }
 
-export function ConfirmDialog({ open, onOpenChange, title, consequences, confirmLabel, onConfirm, danger, hold, children }: { open: boolean; onOpenChange: (o: boolean) => void; title: string; consequences?: ReactNode[]; confirmLabel: string; onConfirm: () => Promise<unknown>; danger?: boolean; hold?: boolean; children?: ReactNode }) {
+export function ConfirmDialog({ open, onOpenChange, title, consequences, confirmLabel, onConfirm, danger, hold, children, finalFocus }: { open: boolean; onOpenChange: (o: boolean) => void; title: string; consequences?: ReactNode[]; confirmLabel: string; onConfirm: () => Promise<unknown>; danger?: boolean; hold?: boolean; children?: ReactNode; finalFocus?: FinalFocus }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   async function run() {
@@ -53,6 +55,7 @@ export function ConfirmDialog({ open, onOpenChange, title, consequences, confirm
         onOpenChange(o);
       }}
       title={title}
+      finalFocus={finalFocus}
       footer={
         <>
           <Base.Close render={<Button variant="ghost" />}>Cancel</Base.Close>

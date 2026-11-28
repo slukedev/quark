@@ -25,7 +25,7 @@ use axum::Extension;
 use parking_lot::Mutex;
 use quark_core::xml::{escape, Node, StreamEvent, XmlError};
 use quark_core::{ns, Element};
-use rand::RngCore;
+use rand::Rng;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant;
 
@@ -205,7 +205,7 @@ async fn create(st: &Arc<WebState>, conn: &Conn, headers: &HeaderMap, el: Elemen
     let wait = el.attr("wait").and_then(|w| w.parse::<u64>().ok()).unwrap_or(MAX_WAIT).min(MAX_WAIT);
     let hold = el.attr("hold").and_then(|h| h.parse::<u64>().ok()).unwrap_or(1).min(1);
     let mut raw = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut raw);
+    rand::rng().fill_bytes(&mut raw);
     let sid = hex::encode(raw);
     let (tx, rx) = mpsc::channel(INBOUND_QUEUE);
     let session = Arc::new(Session {

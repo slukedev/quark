@@ -1,8 +1,8 @@
 import { act, render, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { saveSettings, useSnapshot } from "./data";
-import type { Settings, Snapshot } from "./types";
+import { saveSettings, useOmemo, useSnapshot } from "./data";
+import type { OmemoDevice, Settings, Snapshot } from "./types";
 
 const base: Settings = { signUp: "invite", history: "3m", groups: { on: true, host: "rooms.a", whoCreates: "everyone" }, files: { on: true, host: "up.a", maxMb: 100, keepDays: 30 }, push: true, federation: true, web: true, calls: { on: true, host: "turn.a" }, welcome: null, contact: null };
 
@@ -95,5 +95,80 @@ describe("live settings", () => {
       await c.catch(() => {});
     });
     await waitFor(() => expect(seen.current?.hosts[0]?.settings.signUp).toBe("invite"));
+  });
+});
+
+describe("encryption keys", () => {
+  const dev = (id: number): OmemoDevice => ({ id, label: null, versions: ["legacy"], fingerprint: "a".repeat(64), updated: "2026-11-01T00:00:00Z" });
+
+  function keyServer() {
+    let devices = [dev(1), dev(2), dev(3)];
+    const gates: ((answer: "ok" | "fail" | "gone") => void)[] = [];
+    const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+      const { cmd, args } = JSON.parse(init.body as string);
+      expect(args.jid).toBe("sam@a");
+      if (cmd === "account.omemo") return Response.json({ ok: true, value: { devices } });
+      if (cmd === "account.omemo.remove") {
+        const answer = await new Promise<"ok" | "fail" | "gone">((r) => gates.push(r));
+        if (answer === "fail") return Response.json({ ok: false, code: "internal", error: "Quark couldn't do that right now. Try again." });
+        devices = devices.filter((d) => d.id !== args.id);
+        if (answer === "gone") return Response.json({ ok: false, code: "not_found", error: "That device isn't there any more." });
+        return Response.json({ ok: true, value: { removed: true } });
+      }
+      throw new Error(cmd);
+    });
+    return { fetch, answer: (a: "ok" | "fail" | "gone") => gates.shift()?.(a), waiting: () => gates.length };
+  }
+
+  const seenKeys: { current: ReturnType<typeof useOmemo> | undefined } = { current: undefined };
+  function Keys() {
+    const keys = useOmemo("sam@a");
+    useEffect(() => {
+      seenKeys.current = keys;
+    });
+    return null;
+  }
+  const hook = { remove: (id: number) => seenKeys.current!.remove(id) };
+  const ids = () => seenKeys.current?.devices?.map((d) => d.id);
+
+  it("hides a device at once, keeps it gone when the server agrees or already lost it, and brings it back when it refuses", async () => {
+    const server = keyServer();
+    vi.stubGlobal("fetch", server.fetch);
+    render(<Keys />);
+    await waitFor(() => expect(ids()).toEqual([1, 2, 3]));
+
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    act(() => {
+      first = hook.remove(2);
+      second = hook.remove(3);
+    });
+    expect(ids()).toEqual([1]);
+    await waitFor(() => expect(server.waiting()).toBe(2));
+
+    await act(async () => {
+      server.answer("fail");
+      await first.catch(() => {});
+    });
+    await expect(first).rejects.toThrow("Try again.");
+    expect(ids()).toEqual([1, 2]);
+
+    await act(async () => {
+      server.answer("gone");
+      await second;
+    });
+    await waitFor(() => expect(ids()).toEqual([1, 2]));
+
+    let third!: Promise<void>;
+    act(() => {
+      third = hook.remove(1);
+    });
+    expect(ids()).toEqual([2]);
+    await waitFor(() => expect(server.waiting()).toBe(1));
+    await act(async () => {
+      server.answer("ok");
+      await third;
+    });
+    await waitFor(() => expect(ids()).toEqual([2]));
   });
 });

@@ -7,7 +7,7 @@ pub mod admin;
 
 use std::path::PathBuf;
 
-use rand::Rng;
+use rand::RngExt;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
@@ -30,13 +30,13 @@ pub async fn serve_stdio(socket: PathBuf) -> Result<(), Box<dyn std::error::Erro
 /// A readable password: four groups of four from an alphabet without look-alikes (about 79 bits).
 pub fn readable_password() -> String {
     const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
     let mut s = String::with_capacity(19);
     for i in 0..16 {
         if i > 0 && i % 4 == 0 {
             s.push('-');
         }
-        s.push(char::from(ALPHABET[rng.gen_range(0..ALPHABET.len())]));
+        s.push(char::from(ALPHABET[rng.random_range(0..ALPHABET.len())]));
     }
     s
 }

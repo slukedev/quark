@@ -428,3 +428,36 @@ async fn upload_preflight_allows_web_clients() -> anyhow::Result<()> {
     assert!(r.header("access-control-allow-methods").is_some_and(|m| m.contains("PUT")));
     Ok(())
 }
+
+/// Upload slots point where Quark's own HTTPS listener actually is. Without a proxy in front
+/// that maps it to 443, that means naming its port, as the plain-HTTP redirect already does;
+/// a URL on 443 with nothing there leaves every upload hanging until the client gives up.
+#[tokio::test]
+async fn slots_name_the_https_port_when_nothing_maps_it_to_443() -> anyhow::Result<()> {
+    let s = TestServer::start_with(Options { listen_extra: "https = [\"127.0.0.1:0\"]".into(), ..Default::default() }).await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let r = alice.iq_get(Some(SERVICE), slot_request("a.txt", 3, Some("text/plain"))).await?;
+    let slot = r.get_child("slot", ns::HTTP_UPLOAD).expect("a slot");
+    let put = slot.get_child("put", ns::HTTP_UPLOAD).and_then(|p| p.attr("url")).expect("a put url");
+    let get = slot.get_child("get", ns::HTTP_UPLOAD).and_then(|p| p.attr("url")).expect("a get url");
+    let base = format!("https://quark.test:{}/upload/", s.web_ports()[1].port());
+    assert!(put.starts_with(&base), "{put} should start with {base}");
+    assert!(get.starts_with(&base), "{get} should start with {base}");
+    Ok(())
+}
+
+/// Behind a TCP proxy (Fly.io), the public port is 443 whatever the listener's own number.
+#[tokio::test]
+async fn slots_behind_a_tcp_proxy_stay_on_443() -> anyhow::Result<()> {
+    let s = TestServer::start_with(Options {
+        listen_extra: "proxy_protocol = [\"192.0.2.0/24\"]\nhttps = [\"127.0.0.1:0\"]".into(),
+        ..Default::default()
+    })
+    .await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    let (put, _) = slot(&mut alice, "a.txt", 3, Some("text/plain")).await?;
+    assert!(put.starts_with("/upload/"), "{put}");
+    Ok(())
+}

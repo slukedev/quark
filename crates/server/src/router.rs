@@ -90,7 +90,8 @@ pub fn route(srv: &Arc<Server>, el: Element) -> Pin<Box<dyn Future<Output = ()> 
                 }
             }
             _ => {
-                tracing::debug!(stanza = %el, "dropping stanza without valid addresses");
+                // Only the name: the stanza may carry message text or encrypted payloads.
+                tracing::debug!(stanza = el.name(), "dropping stanza without valid addresses");
                 return;
             }
         };

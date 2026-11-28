@@ -102,8 +102,9 @@ stanza ids (XEP-0359), retention that follows the history setting.
 moderation (XEP-0425), room avatars, persistent rooms, direct and mediated invites.
 
 **Personal eventing:** PEP/PubSub (XEP-0163/0060) with entity caps (XEP-0115), publish-options
-and access models: OMEMO keys, avatars (XEP-0084, synced with vCard XEP-0398), nicknames,
-bookmarks 2 (XEP-0402, synced with legacy XEP-0048/0411), vCard4.
+and access models: OMEMO keys (legacy and OMEMO 2, listed and removed per device by admins),
+avatars (XEP-0084, synced with vCard XEP-0398), nicknames, bookmarks 2 (XEP-0402, synced with
+legacy XEP-0048/0411), vCard4.
 
 **Files and web:** HTTP file upload (XEP-0363) with quotas and optional photo metadata stripping,
 WebSocket (RFC 7395), BOSH (XEP-0206), host-meta (XEP-0156), invite landing pages with QR codes.

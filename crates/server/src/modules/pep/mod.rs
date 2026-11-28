@@ -29,10 +29,12 @@ mod caps;
 mod config;
 mod deliver;
 mod iq;
+mod omemo;
 mod pie;
 mod store;
 
 use caps::{bounded, Bounded, Caps, CapsCache};
+pub use omemo::Device as OmemoDevice;
 
 /// Largest item payload, in bytes of XML.
 const MAX_ITEM_BYTES: usize = 256 * 1024;
@@ -216,6 +218,10 @@ impl Module for Pep {
         "pep"
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn migrations(&self) -> Vec<&'static Migration> {
         vec![&store::MIGRATION]
     }
@@ -329,6 +335,38 @@ impl Module for Pep {
             _ => {}
         }
     }
+}
+
+/// This server's PEP state.
+fn state(srv: &Server) -> Option<Arc<State>> {
+    srv.modules.iter().find_map(|m| m.as_any()?.downcast_ref::<Pep>()).map(|p| p.st.clone())
+}
+
+/// The account's OMEMO devices, newest first (admin API `account.omemo`).
+pub async fn omemo_devices(srv: &Arc<Server>, host: &str, user: &str) -> Result<Vec<OmemoDevice>, crate::db::DbError> {
+    let o = store::Owner { host: host.to_string(), user: user.to_string() };
+    srv.db.read(move |c| omemo::devices(c, &o)).await
+}
+
+/// Removes OMEMO device `id` from the account the way one of its clients would, notifications
+/// included (admin API `account.omemo.remove`). False when the account had nothing of it.
+pub async fn remove_omemo_device(srv: &Arc<Server>, host: &str, user: &str, id: u32) -> Result<bool, crate::db::DbError> {
+    let o = store::Owner { host: host.to_string(), user: user.to_string() };
+    let oo = o.clone();
+    let r = srv.db.write(move |t| omemo::remove(t, &oo, id)).await?;
+    let changed = r.changed();
+    if let Some(st) = state(srv) {
+        for p in &r.lists {
+            st.after_publish(srv, &o, p, Origin::Sync).await;
+        }
+        if let Some(cfg) = &r.v2_bundle {
+            st.after_retract(srv, &o, omemo::V2_BUNDLES, cfg, &[id.to_string()], None).await;
+        }
+        if let Some(d) = r.legacy_bundle {
+            st.node_deleted(srv, &o, d).await;
+        }
+    }
+    Ok(changed)
 }
 
 impl State {

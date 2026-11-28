@@ -28,7 +28,7 @@ anyhow = "1"
 arc-swap = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", features = ["sink"] }
@@ -47,9 +47,9 @@ dashmap = "6"
 miniz_oxide = "0.8"
 parking_lot = "0.12"
 pbkdf2 = "0.12"
-rand = "0.8"
+rand = "0.10"
 rcgen = "0.14"
-rusqlite = { version = "0.42", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # The effective user id, to check who owns the admin socket (no unsafe libc calls).
 rustix = { version = "1", features = ["process"] }
@@ -72,7 +72,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 x509-parser = "0.18"
 webpki-roots = "1"
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 httpdate = "1"
 http = "1"
 http-body-util = "0.1"

@@ -16,6 +16,7 @@ import { Field, Input, PasswordInput, SearchInput } from "../ui/Field";
 import { Menu } from "../ui/Menu";
 import { toast } from "../ui/toast";
 import { inviteLink, InviteResult, NewInviteDialog } from "./invite";
+import { EncryptionKeys } from "./keys";
 import s from "./People.module.css";
 
 type Filter = "all" | "admins" | "online" | "off";
@@ -186,6 +187,7 @@ function AccountRow({ host, a, now, me, expanded, onToggle, onReset, onDelete }:
             {a.created ? `Joined ${relative(a.created, now)}` : null}
             {a.passwordChanged ? ` · password changed ${relative(a.passwordChanged, now)}` : null}
           </p>
+          <EncryptionKeys jid={jid} surface="panel" className={s.keys} />
         </div>
       )}
     </div>
