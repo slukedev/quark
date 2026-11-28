@@ -488,11 +488,24 @@ async fn post(c: &reqwest::Client, url: &str, key_id: &str, secret: &str, wake: 
             tracing::warn!(status = %s, "the push gateway failed");
             Outcome::Down { again: matches!(s, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT) }
         }
+        s if refuses_the_device(s) => {
+            tracing::warn!(status = %s, "the push gateway refused a device for good");
+            Outcome::Unregistered
+        }
         s => {
             tracing::warn!(status = %s, "the push gateway refused a wake-up");
             Outcome::Refused
         }
     }
+}
+
+/// A 4xx about the device (its token, its platform) means its wake-ups can never work, so its node
+/// goes as for a 410. Not the ones about this server rather than the device: a wrong secret or
+/// clock (401), a firewall (403), a wrong URL (404, 405), a timeout (408), a replay (409), a body
+/// the gateway doesn't take (415), a version it doesn't speak (501 is a 5xx anyway) and slow down
+/// (429). Removing nodes over those would remove every device for one setup mistake.
+fn refuses_the_device(status: StatusCode) -> bool {
+    status.is_client_error() && !matches!(status.as_u16(), 401 | 403 | 404 | 405 | 408 | 409 | 415 | 429)
 }
 
 /// Sends a wake-up for `device`, trying once more after a moment when that may help. The second

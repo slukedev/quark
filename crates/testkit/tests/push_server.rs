@@ -599,6 +599,32 @@ async fn a_dead_token_removes_the_node_and_the_users_registration() -> anyhow::R
 }
 
 #[tokio::test]
+async fn a_gateway_refusing_the_device_removes_its_node_but_not_over_this_servers_setup() -> anyhow::Result<()> {
+    let (gw, url) = Gateway::start().await?;
+    let s = server(DOMAIN, &url, "", false).await?;
+    let service = format!("push.{DOMAIN}");
+    s.add_user("bob", "password-b").await?;
+    let mut bob = s.login_as("bob", "password-b", "phone").await?;
+    let (node, secret) = register(&mut bob, &service, "d1", TOKEN).await?;
+    let push = || s.srv.request(publish(&format!("bob@{DOMAIN}"), &service, &node, &secret), Duration::from_secs(5));
+
+    // A wrong secret or clock, a firewall, a wrong URL: every device would go, so none does.
+    for status in [401, 403, 404, 409, 415] {
+        gw.answer(status);
+        let e = push().await.unwrap_err();
+        assert_eq!(e.kind, ErrorType::Wait, "{status}");
+        assert_eq!(nodes(&s).await?, 1, "{status}");
+    }
+
+    // A platform the gateway doesn't serve will never work: the node goes, like a dead token.
+    gw.answer(422);
+    assert_eq!(push().await.unwrap_err().condition, Condition::ItemNotFound);
+    assert_eq!(nodes(&s).await?, 0);
+    assert_eq!(gw.count(), 6);
+    Ok(())
+}
+
+#[tokio::test]
 async fn accounts_on_another_server_register_and_get_pushes_over_federation() -> anyhow::Result<()> {
     let (gw, url) = Gateway::start().await?;
     let b = server("b.test", &url, "", true).await?;
