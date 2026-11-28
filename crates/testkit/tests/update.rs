@@ -36,13 +36,13 @@ impl FakeGitHub {
         let gh = FakeGitHub::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-        *gh.base.lock().unwrap() = base.clone();
+        *gh.base.lock().expect("not poisoned") = base.clone();
         let app = axum::Router::new()
             .route("/releases", axum::routing::get(|| async { axum::Json(json!([])) }))
             .route(
                 "/releases/tags/edge",
                 axum::routing::get(|State(g): State<FakeGitHub>| async move {
-                    match g.edge.lock().unwrap().clone() {
+                    match g.edge.lock().expect("not poisoned").clone() {
                         Some(v) => axum::Json(v).into_response(),
                         None => StatusCode::NOT_FOUND.into_response(),
                     }
@@ -59,7 +59,7 @@ impl FakeGitHub {
             .route(
                 "/dl/{name}",
                 axum::routing::get(|State(g): State<FakeGitHub>, P(name): P<String>| async move {
-                    match g.files.lock().unwrap().get(&name).cloned() {
+                    match g.files.lock().expect("not poisoned").get(&name).cloned() {
                         Some(b) => b.into_response(),
                         None => StatusCode::NOT_FOUND.into_response(),
                     }
@@ -83,11 +83,11 @@ impl FakeGitHub {
             tgz[n] ^= 1;
         }
         let manifest = json!({ "commit": commit, "version": version, "time": time, "archives": { TRIPLE: name }, "sums": sums });
-        let base = self.base.lock().unwrap().clone();
-        let mut files = self.files.lock().unwrap();
+        let base = self.base.lock().expect("not poisoned").clone();
+        let mut files = self.files.lock().expect("not poisoned");
         files.insert(sums.clone(), format!("{sum}  {name}\n").into_bytes());
         files.insert(name.clone(), tgz);
-        *self.edge.lock().unwrap() = Some(json!({
+        *self.edge.lock().expect("not poisoned") = Some(json!({
             "tag_name": "edge", "prerelease": true, "html_url": "https://github.com/slukedev/quark/releases/tag/edge",
             "body": format!("Built from {short}.\n\n<!-- quark-edge {manifest} -->\n"),
             "assets": [
@@ -106,9 +106,9 @@ fn archive(dir: &str, binary: &[u8]) -> Vec<u8> {
         h.set_size(data.len() as u64);
         h.set_mode(mode);
         h.set_cksum();
-        b.append_data(&mut h, name, data).unwrap();
+        b.append_data(&mut h, name, data).expect("test setup");
     }
-    b.into_inner().unwrap().finish().unwrap()
+    b.into_inner().expect("test setup").finish().expect("test setup")
 }
 
 /// A stand-in `quark` that answers the update's test run as `version` built from `commit`.
@@ -126,11 +126,14 @@ fn commit(c: char) -> String {
 }
 
 fn build(version: &str, c: char, time: i64) -> Build {
-    Build { version: version.parse().unwrap(), commit: Some(commit(c)), time: Some(time), channel: Channel::Edge }
+    Build { version: version.parse().expect("test setup"), commit: Some(commit(c)), time: Some(time), channel: Channel::Edge }
 }
 
 fn names(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .expect("test setup")
+        .map(|e| e.expect("test setup").file_name().into_string().expect("test setup"))
+        .collect();
     v.sort();
     v
 }
@@ -138,7 +141,7 @@ fn names(dir: &Path) -> Vec<String> {
 async fn install_edge(url: &str, me: &Build, t: &Target, config: &Path) -> Result<Build, UpdateError> {
     let (r, compare) = find(url, UpdateChannel::Edge, me).await?;
     let r = r.ok_or_else(|| UpdateError::Refused("nothing newer".into()))?;
-    assert!(compare.is_some_and(|c| c.commits[0].sha == r.build.commit.clone().unwrap()), "the commits between come along");
+    assert!(compare.is_some_and(|c| c.commits[0].sha == r.build.commit.clone().expect("test setup")), "the commits between come along");
     let c = quark::update::github::client(url)?;
     install::install_release(&c, &r, t, TRIPLE, config, url, &()).await?;
     Ok(r.build)
