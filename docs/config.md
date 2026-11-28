@@ -102,7 +102,7 @@ allow_networks = []           # private networks other servers may be found at t
 "chat.internal" = "10.0.0.5:5269"   # or "tls://10.0.0.5:5270" for direct TLS
 
 [push_gateway]                # where the push server sends wake-ups (see below)
-url = "https://push.example.com/api/xmpp"
+url = "https://push.example.com/api/xmpp"   # plain http:// only to this machine (127.0.0.1, ::1, localhost)
 key_id = "chat.example.com"   # names this server to the gateway
 secret = "…"                  # at least 32 characters, shared with the gateway (or QUARK_PUSH_GATEWAY_SECRET)
 keep_days = 30                # devices neither registered nor pushed to for this long are forgotten
@@ -267,8 +267,12 @@ The device is the registering account's bare JID plus its platform and device id
 again keeps the node, updates the token and the rest, and issues a new secret (only its hash is
 kept), so the app then sends `<enable/>` again. A token registered under a new device id
 replaces the old entry. `unregister-push-apns` and `unregister-push-fcm` take the device id and
-answer `item-not-found` when there was nothing to remove. Values are checked: hex APNs tokens,
-ids, topics and labels without spaces or line breaks, at most 128 characters for ids and labels.
+answer `item-not-found` when there was nothing to remove. Values are checked: APNs tokens are 64
+to 200 hex characters, FCM tokens 32 to 4096 letters, digits and `_:-`; ids, topics and labels
+have no spaces or line breaks, at most 128 characters for ids and labels and 255 for topics. An
+account may register or unregister 10 times a minute. Devices from other servers are capped at
+1000 per server and 50,000 in all; past that, new ones get `resource-constraint` (wait) while
+known ones may still register again.
 
 The app then enables push on its own server with that node and secret (XEP-0357 §5):
 
@@ -289,7 +293,10 @@ and the `tigase:push:priority:0` priority are read; without a priority the push 
 took it; `item-not-found` (cancel) for an unknown node, another domain's publish, or a token the
 gateway called dead, so the user's server drops its registration; `forbidden` for a wrong or
 missing secret; `resource-constraint` or `internal-server-error` with type `wait` when the
-device is over its rate, the gateway is busy or can't be reached, so the registration is kept.
+device is over its rate, the gateway is busy, refused the request or can't be reached, so the
+registration is kept. A publish never holds up the connection it came in on, and is answered
+within about 20 seconds at most: up to 3 waiting for one of 64 gateway requests in flight, then
+the request itself.
 
 **The gateway request.** One `POST` to `push_gateway.url` per publish, JSON:
 
@@ -304,8 +311,18 @@ v1=<hex>` is HMAC-SHA256 with the secret over these lines joined by `\n`: `quark
 `key`, `id`, `ts`, `platform`, `token`, `topic`, `environment`, `priority`, `account` and
 `count`, with null as an empty line. No value can hold a line break, so the gateway can check the
 signature however its framework parses the body. It should refuse a `ts` outside a few minutes
-and an `id` it has seen. Any 2xx means delivered, 410 means the token is dead (the node is
-removed), 429 means slow down; anything else counts as a failure to retry later. Redirects
-aren't followed, and the request times out after 10 seconds.
+and an `id` it has seen, so both servers' clocks should be kept right (NTP). Any 2xx means
+delivered, 410 means the token is dead (the node is removed, unless the device registered a new
+token meanwhile), 429 means slow down (a `Retry-After` in seconds pauses all requests for that
+long, a minute at most). Another 4xx means the request is wrong (a bad signature, an unknown
+`key`) and is not sent again. A 502, 503 or 504, or a connection that couldn't be made, is tried
+once more after a quarter second as a new request (new `id` and `ts`); other 5xx answers and
+timeouts aren't. After five failures in a row the gateway gets a rest of a second, doubling up to
+a minute, during which publishes are answered at once with a `wait` error; any answer that isn't
+a failure ends it. Redirects aren't followed, connecting times out after 5 seconds and the whole
+request after 8, and at most 16 KB of the answer is read.
+
+To change the secret without losing pushes, have the gateway accept both the old and the new
+one for the `key`, then change it here and `reload`: every request after that uses the new one.
 
 Check a file without starting: `quark check-config /path/to/quark.toml` (errors carry the line).

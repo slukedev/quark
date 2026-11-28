@@ -3,10 +3,12 @@
 //! on this machine.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use hmac::{Hmac, Mac};
@@ -23,23 +25,40 @@ const KEY_ID: &str = "quark-test";
 const TOKEN: &str = "5f0c2a4b6d8e1f3a5c7e9b1d3f5a7c9e5f0c2a4b6d8e1f3a5c7e9b1d3f5a7c9e";
 const QUIET: Duration = Duration::from_millis(400);
 
-/// A gateway that records what it gets and answers with `status`.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy)]
+enum Answer {
+    Status(u16),
+    /// 200 and then a body that never ends.
+    Flood,
+}
+
+/// A gateway that records what it gets and answers, after `delay`, with `answer`.
+#[derive(Clone)]
 struct Gateway {
     got: Arc<Mutex<Vec<(HeaderMap, Value)>>>,
-    status: Arc<Mutex<u16>>,
+    answer: Arc<Mutex<Answer>>,
+    delay: Arc<Mutex<Duration>>,
 }
 
 impl Gateway {
     async fn start() -> anyhow::Result<(Gateway, String)> {
-        let gw = Gateway { status: Arc::new(Mutex::new(200)), ..Default::default() };
+        let gw =
+            Gateway { got: Arc::default(), answer: Arc::new(Mutex::new(Answer::Status(200))), delay: Arc::new(Mutex::new(Duration::ZERO)) };
         let app = Router::new()
             .route(
                 "/xmpp",
                 post(|State(gw): State<Gateway>, headers: HeaderMap, body: String| async move {
                     let v = serde_json::from_str(&body).unwrap_or(Value::Null);
                     gw.got.lock().expect("the lock").push((headers, v));
-                    StatusCode::from_u16(*gw.status.lock().expect("the lock")).unwrap_or(StatusCode::OK)
+                    let (answer, delay) = (*gw.answer.lock().expect("the lock"), *gw.delay.lock().expect("the lock"));
+                    tokio::time::sleep(delay).await;
+                    match answer {
+                        Answer::Status(s) => StatusCode::from_u16(s).unwrap_or(StatusCode::OK).into_response(),
+                        Answer::Flood => {
+                            let chunk = || Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'x'; 64 * 1024]));
+                            Response::new(Body::from_stream(futures_util::stream::repeat_with(chunk)))
+                        }
+                    }
                 }),
             )
             .with_state(gw.clone());
@@ -50,7 +69,15 @@ impl Gateway {
     }
 
     fn answer(&self, status: u16) {
-        *self.status.lock().expect("the lock") = status;
+        self.set(Answer::Status(status));
+    }
+
+    fn set(&self, answer: Answer) {
+        *self.answer.lock().expect("the lock") = answer;
+    }
+
+    fn delay(&self, d: Duration) {
+        *self.delay.lock().expect("the lock") = d;
     }
 
     fn count(&self) -> usize {
@@ -186,6 +213,200 @@ async fn wait_offline(s: &TestServer, jid: &str) -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     anyhow::bail!("{jid} is still online")
+}
+
+fn error_type(iq: &Element) -> Option<String> {
+    iq.get_child("error", ns::CLIENT).and_then(|e| e.attr("type")).map(str::to_string)
+}
+
+/// Stores `n` devices with `service` straight in the database, the `i`th owned by `who(i)`
+/// (domain, bare JID), each with device id `x`.
+async fn fill(s: &TestServer, service: &str, who: impl Fn(usize) -> (String, String) + Send + 'static, n: usize) -> anyhow::Result<()> {
+    let service = service.to_string();
+    s.srv
+        .db
+        .write(move |t| {
+            let mut q = t.prepare(
+                "INSERT INTO push_server_nodes (service, node, owner, owner_domain, platform, device, token, secret_hash, created, used)
+                 VALUES (?1, ?2, ?3, ?4, 'apns', 'x', ?2, zeroblob(32), ?5, ?5)",
+            )?;
+            let now = quark_testkit::quark_core::time::now_ms();
+            for i in 0..n {
+                let (domain, owner) = who(i);
+                q.execute(quark::db::params![service, format!("filler-{i}"), owner, domain, now])?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+fn other_token(i: u32) -> String {
+    format!("{i:064x}")
+}
+
+#[tokio::test]
+async fn registering_again_replaces_and_registrations_are_checked_and_rate_limited() -> anyhow::Result<()> {
+    let (gw, url) = Gateway::start().await?;
+    let s = server(DOMAIN, &url, "", false).await?;
+    let service = format!("push.{DOMAIN}");
+    s.add_user("bob", "password-b").await?;
+    s.add_user("dan", "password-d").await?;
+    let mut bob = s.login_as("bob", "password-b", "phone").await?;
+    let bare = format!("bob@{DOMAIN}");
+    let ask = |iq: Element| s.srv.request(iq, Duration::from_secs(5));
+
+    let fcm = |device: &str, token: &str| {
+        Element::new("command", ns::COMMANDS).attr_set("node", "register-push-fcm").attr_set("action", "complete").child(
+            Element::new("x", ns::DATA_FORMS).attr_set("type", "submit").child(field("token", token)).child(field("android-id", device)),
+        )
+    };
+    let oversized = [
+        register_cmd("d1", &"ab".repeat(101), "a"),
+        register_cmd("d1", &TOKEN[1..], "a"),
+        register_cmd(&"d".repeat(129), TOKEN, "a"),
+        register_cmd("d1", TOKEN, &"a".repeat(129)),
+        fcm("d1", &"a".repeat(4097)),
+        fcm("d1", "spaces are not in tokens, whatever their length"),
+    ];
+    for bad in oversized {
+        let r = bob.iq_set(Some(&service), bad).await?;
+        assert_eq!(condition(&r), "bad-request", "{r}");
+    }
+    assert_eq!(nodes(&s).await?, 0);
+
+    // The same device registering again is one device, with the latest token and secret.
+    let (node, first) = register(&mut bob, &service, "d1", TOKEN).await?;
+    let (again, secret) = register(&mut bob, &service, "d1", &other_token(1)).await?;
+    assert_eq!((again.as_str(), nodes(&s).await?), (node.as_str(), 1));
+    assert_eq!(ask(publish(&bare, &service, &node, &first)).await.unwrap_err().condition, Condition::Forbidden);
+    ask(publish(&bare, &service, &node, &secret)).await.expect("the latest secret works");
+    assert_eq!(gw.nth(1).await?["token"], other_token(1));
+    // The token showing up under another device id (the app was reinstalled) moves it there.
+    let (moved, moved_secret) = register(&mut bob, &service, "d2", &other_token(1)).await?;
+    assert_ne!(moved, node);
+    assert_eq!(nodes(&s).await?, 1);
+    assert_eq!(ask(publish(&bare, &service, &node, &secret)).await.unwrap_err().condition, Condition::ItemNotFound);
+    ask(publish(&bare, &service, &moved, &moved_secret)).await.expect("the new entry works");
+
+    // The malformed ones above didn't count; three registrations did, so seven more fit this minute.
+    for i in 0..7 {
+        register(&mut bob, &service, &format!("e{i}"), &other_token(10 + i)).await?;
+    }
+    let r = bob.iq_set(Some(&service), register_cmd("e9", &other_token(99), "a")).await?;
+    assert_eq!((condition(&r).as_str(), error_type(&r)), ("resource-constraint", Some("wait".into())), "{r}");
+    let un = Element::new("command", ns::COMMANDS)
+        .attr_set("node", "unregister-push-apns")
+        .attr_set("action", "complete")
+        .child(Element::new("x", ns::DATA_FORMS).attr_set("type", "submit").child(field("device-id", "e0")));
+    assert_eq!(condition(&bob.iq_set(Some(&service), un).await?), "resource-constraint", "unregistering counts too");
+    assert_eq!(nodes(&s).await?, 8);
+    let mut dan = s.login_as("dan", "password-d", "phone").await?;
+    register(&mut dan, &service, "e9", &other_token(99)).await.expect("each account has its own allowance");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dead_token_only_removes_the_node_while_it_still_holds_that_token() -> anyhow::Result<()> {
+    let (gw, url) = Gateway::start().await?;
+    let s = server(DOMAIN, &url, "", false).await?;
+    let service = format!("push.{DOMAIN}");
+    s.add_user("bob", "password-b").await?;
+    let mut bob = s.login_as("bob", "password-b", "phone").await?;
+    let bare = format!("bob@{DOMAIN}");
+    let (node, secret) = register(&mut bob, &service, "d1", TOKEN).await?;
+
+    // The gateway takes its time to say the old token is dead; meanwhile the app registers a new one.
+    gw.answer(410);
+    gw.delay(Duration::from_millis(600));
+    let srv = s.srv.clone();
+    let pending = tokio::spawn({
+        let (bare, service, node) = (bare.clone(), service.clone(), node.clone());
+        async move { srv.request(publish(&bare, &service, &node, &secret), Duration::from_secs(5)).await }
+    });
+    assert_eq!(gw.nth(1).await?["token"], TOKEN);
+    let (again, fresh) = register(&mut bob, &service, "d1", &other_token(5)).await?;
+    assert_eq!(again, node);
+    assert_eq!(pending.await?.unwrap_err().condition, Condition::ItemNotFound, "the old registration is told it's gone");
+    assert_eq!(nodes(&s).await?, 1, "the device with its new token stays");
+
+    gw.answer(200);
+    gw.delay(Duration::ZERO);
+    s.srv.request(publish(&bare, &service, &node, &fresh), Duration::from_secs(5)).await.expect("and gets its pushes");
+    assert_eq!(gw.nth(2).await?["token"], other_token(5));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gateway_that_floods_or_hangs_holds_a_publish_up_for_seconds_at_most() -> anyhow::Result<()> {
+    let (gw, url) = Gateway::start().await?;
+    let s = server(DOMAIN, &url, "", false).await?;
+    let service = format!("push.{DOMAIN}");
+    s.add_user("bob", "password-b").await?;
+    let mut bob = s.login_as("bob", "password-b", "phone").await?;
+    let bare = format!("bob@{DOMAIN}");
+    let (node, secret) = register(&mut bob, &service, "d1", TOKEN).await?;
+    let ask = || s.srv.request(publish(&bare, &service, &node, &secret), Duration::from_secs(30));
+
+    gw.set(Answer::Flood);
+    let t = Instant::now();
+    ask().await.expect("a 200 is delivered, however much text follows it");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+
+    gw.answer(200);
+    gw.delay(Duration::from_secs(60));
+    let t = Instant::now();
+    let e = ask().await.unwrap_err();
+    assert_eq!((e.condition, e.kind), (Condition::InternalServerError, ErrorType::Wait));
+    assert!((Duration::from_secs(7)..Duration::from_secs(12)).contains(&t.elapsed()), "{:?}", t.elapsed());
+    assert_eq!(gw.count(), 2, "a request that timed out isn't sent again");
+
+    // Meanwhile the server answers everything else at once.
+    let t = Instant::now();
+    bob.iq_get(Some(&service), Element::new("query", ns::DISCO_INFO)).await?;
+    assert!(t.elapsed() < Duration::from_secs(1));
+
+    gw.delay(Duration::ZERO);
+    ask().await.expect("one timeout doesn't put the gateway aside");
+    assert_eq!(nodes(&s).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failing_gateway_is_tried_twice_then_rested_and_a_refusing_one_once() -> anyhow::Result<()> {
+    let (gw, url) = Gateway::start().await?;
+    let s = server(DOMAIN, &url, "pushes_per_minute = 600\n", false).await?;
+    let service = format!("push.{DOMAIN}");
+    s.add_user("bob", "password-b").await?;
+    let mut bob = s.login_as("bob", "password-b", "phone").await?;
+    let bare = format!("bob@{DOMAIN}");
+    let (node, secret) = register(&mut bob, &service, "d1", TOKEN).await?;
+    let ask = || s.srv.request(publish(&bare, &service, &node, &secret), Duration::from_secs(10));
+
+    // A wrong signature or an unknown key won't get better by asking again.
+    gw.answer(401);
+    assert_eq!(ask().await.unwrap_err().kind, ErrorType::Wait, "the registration is kept");
+    assert_eq!(gw.count(), 1);
+
+    // A 503 gets a second try, each a request of its own; five failures in a row and it rests.
+    gw.answer(503);
+    for (n, expect) in [(1, 3), (2, 5), (3, 6)] {
+        assert_eq!(ask().await.unwrap_err().kind, ErrorType::Wait);
+        assert_eq!(gw.count(), expect, "after publish {n}");
+    }
+    let (a, b) = (gw.nth(2).await?, gw.nth(3).await?);
+    assert_ne!(a["id"], b["id"], "a second try is a new request, which the gateway's replay check lets through");
+    let t = Instant::now();
+    assert_eq!(ask().await.unwrap_err().kind, ErrorType::Wait);
+    assert!(t.elapsed() < Duration::from_millis(500));
+    assert_eq!(gw.count(), 6, "while it rests, nothing is sent");
+
+    gw.answer(200);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    ask().await.expect("after its rest it is used again");
+    ask().await.expect("and stays in use");
+    assert_eq!(gw.count(), 8);
+    Ok(())
 }
 
 #[tokio::test]
@@ -352,13 +573,14 @@ async fn a_dead_token_removes_the_node_and_the_users_registration() -> anyhow::R
     let e = s.srv.request(publish(&format!("bob@{DOMAIN}"), &service, &node, &secret), Duration::from_secs(5)).await.unwrap_err();
     assert_eq!(e.kind, ErrorType::Wait);
     assert_eq!(nodes(&s).await?, 1);
+    assert_eq!(gw.count(), 2, "a 502 is tried once more");
 
     // Apple says the app is gone: the node goes, and bob's server drops the registration.
     gw.answer(410);
     bob.close().await?;
     wait_offline(&s, &format!("bob@{DOMAIN}/phone")).await?;
     alice.send(&message(&format!("bob@{DOMAIN}"), "chat", "hello?")).await?;
-    gw.nth(2).await?;
+    gw.nth(3).await?;
     let regs = || async {
         s.srv.db.read(|c| c.query_row("SELECT COUNT(*) FROM push_registrations", quark::db::params![], |r| r.get::<_, i64>(0))).await
     };
@@ -372,7 +594,7 @@ async fn a_dead_token_removes_the_node_and_the_users_registration() -> anyhow::R
     assert_eq!(regs().await?, 0);
     alice.send(&message(&format!("bob@{DOMAIN}"), "chat", "still there?")).await?;
     tokio::time::sleep(QUIET).await;
-    assert_eq!(gw.count(), 2, "no more wake-ups for a dead token");
+    assert_eq!(gw.count(), 3, "no more wake-ups for a dead token");
     Ok(())
 }
 
@@ -397,6 +619,25 @@ async fn accounts_on_another_server_register_and_get_pushes_over_federation() ->
     carol.send(&message("alice@a.test", "chat", "lunch?")).await?;
     let body = gw.nth(1).await?;
     assert_eq!((body["token"].as_str(), body["priority"].as_str()), (Some(TOKEN), Some("high")));
+
+    // One server can't fill the table: past its share, its new devices wait, its known ones don't.
+    fill(&b, "push.b.test", |i| ("a.test".to_string(), format!("u{i}@a.test")), 999).await?;
+    let mut alice = a.login_as("alice", "password-a", "phone").await?;
+    let r = alice.iq_set(Some("push.b.test"), register_cmd("d9", &"cd".repeat(32), "x")).await?;
+    assert_eq!((condition(&r).as_str(), error_type(&r)), ("resource-constraint", Some("wait".into())), "{r}");
+    let (again, _) = register(&mut alice, "push.b.test", "d1", TOKEN).await?;
+    assert_eq!(again, node);
+    // Nor can it by spreading devices over many names of its own.
+    b.srv
+        .db
+        .write(|t| t.execute("DELETE FROM push_server_nodes WHERE owner_domain = 'a.test' AND device = 'x'", quark::db::params![]))
+        .await?;
+    fill(&b, "push.b.test", |i| (format!("s{}.evil.test", i / 500), format!("u{i}@s{}.evil.test", i / 500)), 50_000).await?;
+    let r = alice.iq_set(Some("push.b.test"), register_cmd("d9", &"cd".repeat(32), "x")).await?;
+    assert_eq!(condition(&r), "resource-constraint", "{r}");
+    b.srv.db.write(|t| t.execute("DELETE FROM push_server_nodes WHERE device = 'x'", quark::db::params![])).await?;
+    alice.close().await?;
+    wait_offline(&a, "alice@a.test/phone").await?;
 
     // Closed to other servers, the same registration is refused and the node stops working.
     b.set_settings(|st| st.push_server.federated = false).await?;
@@ -438,6 +679,11 @@ async fn the_push_server_is_off_by_default_and_follows_settings_and_config() -> 
     gluon["signUp"] = json!("open");
     admin_ok(&s, json!({ "cmd": "settings.set", "args": { "host": DOMAIN, "settings": gluon } })).await;
     assert!(s.srv.host(DOMAIN).unwrap().settings().push_server.on);
+    // Only some of its fields: the rest take their defaults.
+    let mut partial = settings.clone();
+    partial["pushServer"] = json!({ "on": true });
+    admin_ok(&s, json!({ "cmd": "settings.set", "args": { "host": DOMAIN, "settings": partial } })).await;
+    assert_eq!(s.srv.host(DOMAIN).unwrap().settings().push_server.host, service);
 
     // It can't take an address something else uses.
     settings["pushServer"]["host"] = json!(format!("upload.{DOMAIN}"));

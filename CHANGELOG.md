@@ -11,9 +11,15 @@
   becomes an HMAC-SHA256 signed request to the HTTPS gateway in `[push_gateway]` carrying only
   the device token, topic, environment, priority, the app's account label and the message
   count.
-- Per-device rate limits, a cap on devices per account and per other server, expiry of devices
-  unused for `keep_days`, and removal when the gateway answers 410. Only hashes of the secrets
-  are stored, and tokens and secrets never reach the logs.
+- Per-device push and per-account registration rate limits, caps on devices per account, per
+  other server and from other servers in all, expiry of devices unused for `keep_days`, and
+  removal when the gateway answers 410. Only hashes of the secrets are stored, and tokens and
+  secrets never reach the logs.
+- Publishes are answered from their own tasks, never holding up the link they came in on, with
+  bounds on how many run and how many wait for the gateway. One kept-alive HTTPS client, tight
+  timeouts, capped answer reads, one more try for a 502/503/504 or a failed connection, no retry
+  for other 4xx, `Retry-After` honoured, and a growing rest for a gateway that keeps failing.
+- `push_gateway.url` must be `https://`, or plain `http://` to a loopback address only.
 - `pushServer.federated` lets accounts on other servers register too.
 - The admin snapshot adds `pushHost` and `pushDevices`. `settings.set` keeps `pushServer` as it
   was when the settings sent leave it out (Gluon's `ChatSettings` has no such field).
