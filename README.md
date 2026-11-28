@@ -120,6 +120,52 @@ dialback (XEP-0220/0185), stream management on links.
 administration (XEP-0050/0133), ping, time, version, last activity, account export/import
 (XEP-0227).
 
+## What it doesn't support
+
+Server-side XEPs Quark doesn't implement, checked against the
+[XMPP Compliance Suites 2023](https://xmpp.org/extensions/xep-0479.html) and what people ask for.
+
+**Not yet:**
+
+- XEP-0114 Jabber Component Protocol and XEP-0225 Component Connections: no external
+  components; group chats and uploads are built in.
+- XEP-0355 Namespace Delegation and XEP-0356 Privileged Entity, which build on components.
+- XEP-0060 as a standalone PubSub service (`pubsub.example.com`) and XEP-0248 collection
+  nodes: PubSub lives on accounts (PEP) only.
+- XEP-0065 SOCKS5 Bytestreams proxy for file transfers.
+- XEP-0369 MIX, XEP-0405 MIX-PAM and XEP-0376 PAM: group chats are MUC.
+- XEP-0288 Bidirectional Server-to-Server Connections.
+- XEP-0133 Service Administration in full: user rosters, last login, statistics, MOTD and
+  welcome messages, block lists, restart and shutdown commands are missing.
+- XEP-0033 Extended Stanza Addressing.
+- XEP-0055 Jabber Search (a user directory).
+- XEP-0317 Hats: rooms drop hats clients send and hand out none.
+- XEP-0433 Extended Channel Search and XEP-0437 Room Activity Indicators.
+- XEP-0474 SASL SCRAM Downgrade Protection and XEP-0515 TLS Channel-Binding Downgrade
+  Protection (SCRAM's own `-PLUS` downgrade check is there).
+- XEP-0478 Stream Limits Advertisement.
+- XEP-0480 SASL Upgrade Tasks, XEP-0509 Initial Authentication Pipelining and XEP-0520 SASL2
+  Terms of Service Acceptance Task.
+- XEP-0493 OAuth Client Login and XEP-0494 Client Access Management.
+- XEP-0397 Instant Stream Resumption (deferred; FAST and stream management cover reconnects).
+- XEP-0455 Service Outage Status, XEP-0485 PubSub Server Information, XEP-0489 Reporting
+  Account Affiliations and XEP-0503 Server-side Spaces.
+
+**Left out on purpose:**
+
+- XEP-0078 Non-SASL Authentication: obsolete, replaced by SASL.
+- XEP-0016 Privacy Lists: deprecated in favour of blocking (XEP-0191).
+- XEP-0136 Message Archiving: deprecated in favour of MAM (XEP-0313).
+- XEP-0013 Flexible Offline Message Retrieval: deprecated.
+- XEP-0138 Stream Compression: obsolete, and compressing under TLS leaks what's inside.
+- XEP-0079 Advanced Message Processing: next to no client uses it.
+
+**Up to clients:** chat markers (XEP-0333), retraction (XEP-0424), replies (XEP-0461),
+reactions (XEP-0444), stateless file sharing (XEP-0447/0448), Jingle calls and file transfer
+(XEP-0166/0167/0234/0353), call invites (XEP-0482), WebXDC (XEP-0491) and notification
+settings (XEP-0492) need nothing more from a server than routing, archiving and push, which
+Quark does.
+
 ## Beyond other servers
 
 - Every chat setting applies live; nothing needs a restart. Certificates hot-reload from a folder.
