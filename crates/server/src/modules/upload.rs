@@ -41,8 +41,7 @@ pub static MIGRATION: Migration = Migration {
     ) WITHOUT ROWID;
     CREATE INDEX uploads_by_user ON uploads (host, user, created);
     CREATE INDEX uploads_by_state ON uploads (state, created);",
-        // 1 when the client named the type in its slot request (so the PUT must match it); 0
-        // when it was guessed from the file name.
+        // Whether the client named the type in its slot request; no longer read.
         "ALTER TABLE uploads ADD COLUMN ctype_given INTEGER NOT NULL DEFAULT 0",
     ],
 };
@@ -189,8 +188,6 @@ pub(crate) struct Slot {
     pub host: String,
     pub name: String,
     pub ctype: String,
-    /// The client named `ctype` itself (rather than it being guessed from the name).
-    pub ctype_given: bool,
     pub size: u64,
     pub state: i64,
     pub created: i64,
@@ -200,16 +197,15 @@ pub(crate) async fn slot(srv: &Server, token: &str) -> Result<Option<Slot>, DbEr
     let t = token.to_string();
     srv.db
         .read(move |c| {
-            c.prepare_cached("SELECT host, name, ctype, ctype_given, size, state, created FROM uploads WHERE token = ?1")?
+            c.prepare_cached("SELECT host, name, ctype, size, state, created FROM uploads WHERE token = ?1")?
                 .query_row([t], |r| {
                     Ok(Slot {
                         host: r.get(0)?,
                         name: r.get(1)?,
                         ctype: r.get(2)?,
-                        ctype_given: r.get::<_, i64>(3)? != 0,
-                        size: r.get::<_, i64>(4)?.max(0) as u64,
-                        state: r.get(5)?,
-                        created: r.get(6)?,
+                        size: r.get::<_, i64>(3)?.max(0) as u64,
+                        state: r.get(4)?,
+                        created: r.get(5)?,
                     })
                 })
                 .optional()
@@ -586,9 +582,7 @@ impl UploadService {
                 .with_app(app));
         }
         let name = sanitize_filename(raw_name);
-        let given = req.attr("content-type").and_then(clean_ctype);
-        let ctype_given = given.is_some();
-        let ctype = given.unwrap_or_else(|| guess_type(&name).to_string());
+        let ctype = req.attr("content-type").and_then(clean_ctype).unwrap_or_else(|| guess_type(&name).to_string());
 
         let mut raw = [0u8; 16];
         rand::rng().fill_bytes(&mut raw);
@@ -617,9 +611,9 @@ impl UploadService {
                     return Ok(Grant::Quota(used.max(0) as u64));
                 }
                 tx.prepare_cached(
-                    "INSERT INTO uploads (token, host, user, name, ctype, ctype_given, size, state, created, slot_expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
+                    "INSERT INTO uploads (token, host, user, name, ctype, size, state, created, slot_expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
                 )?
-                .execute(params![t, h, u, n, c, ctype_given, isize, now, expires])?;
+                .execute(params![t, h, u, n, c, isize, now, expires])?;
                 Ok(Grant::Ok)
             })
             .await
