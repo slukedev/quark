@@ -9,9 +9,10 @@ Quark is managed through one JSON protocol, reachable two ways:
   and secrets never show up in a process list.
 - **HTTP** `POST /admin/api` on the web listener, with `Authorization: Bearer <admin token>`. The
   token lives in `<data_dir>/admin.token` (created on first start). Off unless `admin_api = true` in `[http]`.
-- **The dashboard** `POST /dashboard/api/call` with a signed-in admin's session
-  ([dashboard.md](dashboard.md)). Same commands and answers; members get only `status` and the
-  `me.*` commands below.
+- **The dashboard** `POST /dashboard/api/call` with a signed-in admin's session cookie, from the
+  dashboard page Quark serves itself ([dashboard.md](dashboard.md)). Same commands and answers;
+  members get only `status` and the `me.*` commands below. The admin token above is a separate
+  thing and is never accepted there.
 
 ## Envelope
 

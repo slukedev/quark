@@ -69,7 +69,6 @@ strip_photo_metadata = false              # strip EXIF/GPS from JPEG uploads (br
 
 [dashboard]                   # docs/dashboard.md
 enabled = true
-origins = []                  # other sites that may host the UI and call its API with a bearer token
 session_hours = 12            # idle lifetime of a sign-in; at most 168 (a week, also the absolute cap)
 
 [update]

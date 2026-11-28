@@ -398,10 +398,9 @@ impl Default for TurnSection {
 pub struct DashboardSection {
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// Browser origins besides the server's own that may call the dashboard API with a bearer
-    /// token, e.g. `"https://my-quark.vercel.app"`.
-    #[serde(default)]
-    pub origins: Vec<String>,
+    /// Read so configs from 0.3.0 still load, and otherwise ignored: the dashboard is same-origin only.
+    #[serde(default, rename = "origins", skip_serializing)]
+    pub legacy_origins: Option<toml::Value>,
     /// Hours a dashboard session lasts without being used. Sessions end after a week whatever.
     #[serde(default = "default_session_hours")]
     pub session_hours: u32,
@@ -409,7 +408,7 @@ pub struct DashboardSection {
 
 impl Default for DashboardSection {
     fn default() -> Self {
-        DashboardSection { enabled: true, origins: Vec::new(), session_hours: default_session_hours() }
+        DashboardSection { enabled: true, legacy_origins: None, session_hours: default_session_hours() }
     }
 }
 
@@ -474,17 +473,6 @@ fn default_channel() -> UpdateChannel {
 }
 fn default_releases_url() -> String {
     RELEASES_URL.into()
-}
-
-/// `scheme://host[:port]` in lowercase, the form browsers send in `Origin`.
-fn normalize_origin(o: &str) -> Option<String> {
-    let o = o.trim().trim_end_matches('/').to_ascii_lowercase();
-    let (scheme, rest) = o.split_once("://")?;
-    let ok = matches!(scheme, "http" | "https")
-        && !rest.is_empty()
-        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
-        && !rest.starts_with([':', '.', '-']);
-    ok.then_some(o)
 }
 
 fn yes() -> bool {
@@ -627,6 +615,24 @@ impl Config {
         Config::parse(&text, path)
     }
 
+    /// Logs, once per run, the settings in the file that no longer do anything.
+    pub fn warn_ignored(&self) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        let keys = self.ignored_keys();
+        if !keys.is_empty() {
+            WARNED.call_once(|| tracing::warn!(?keys, file = %self.path.display(), "ignoring settings Quark no longer uses; remove them"));
+        }
+    }
+
+    /// Settings still accepted in the file that no longer do anything.
+    pub fn ignored_keys(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        if self.dashboard.legacy_origins.is_some() {
+            keys.push("dashboard.origins");
+        }
+        keys
+    }
+
     /// Lowercases domains and admin JIDs and checks they're valid and unique.
     fn normalize(&mut self) -> Result<(), ConfigError> {
         let mut seen = std::collections::HashSet::new();
@@ -666,15 +672,6 @@ impl Config {
         }
         if self.dashboard.session_hours == 0 || self.dashboard.session_hours > DASHBOARD_MAX_HOURS {
             return Err(ConfigError::Invalid(format!("dashboard.session_hours must be between 1 and {DASHBOARD_MAX_HOURS}.")));
-        }
-        let origins = std::mem::take(&mut self.dashboard.origins);
-        for o in origins {
-            let n = normalize_origin(&o).ok_or_else(|| {
-                ConfigError::Invalid(format!("dashboard.origins: \"{o}\" isn't an origin like \"https://dash.example.com\"."))
-            })?;
-            if !self.dashboard.origins.contains(&n) {
-                self.dashboard.origins.push(n);
-            }
         }
         if !self.update.releases_url.starts_with("https://") && !self.update.releases_url.starts_with("http://127.0.0.1") {
             return Err(ConfigError::Invalid("update.releases_url must be an https:// address.".into()));
@@ -835,13 +832,14 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_origins_are_normalized_and_checked() {
-        let c = Config::parse("[dashboard]\norigins = [\"HTTPS://Dash.Example.com/\", \"https://dash.example.com\"]\n", Path::new("x"))
-            .unwrap();
-        assert_eq!(c.dashboard.origins, vec!["https://dash.example.com".to_string()]);
-        for bad in ["dash.example.com", "ftp://x.test", "https://", "https://x.test/path", "https://*.x.test"] {
-            assert!(Config::parse(&format!("[dashboard]\norigins = [{bad:?}]\n"), Path::new("x")).is_err(), "{bad}");
+    fn old_dashboard_origins_still_load_and_are_ignored() {
+        for value in ["[\"https://dash.example\"]", "[]", "\"not even a list\""] {
+            let c = Config::parse(&format!("[dashboard]\norigins = {value}\nsession_hours = 6\n"), Path::new("x")).unwrap();
+            assert_eq!((c.ignored_keys(), c.dashboard.session_hours), (vec!["dashboard.origins"], 6), "{value}");
+            assert!(!toml::to_string(&c).unwrap().contains("origins"), "never written back");
         }
+        assert!(Config::parse("", Path::new("x")).unwrap().ignored_keys().is_empty());
+        assert!(Config::parse("[dashboard]\norigin = []\n", Path::new("x")).is_err(), "other unknown keys are still refused");
     }
 
     #[test]
