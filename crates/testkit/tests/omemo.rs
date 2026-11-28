@@ -962,3 +962,52 @@ async fn a_small_bundles_node_never_pushes_out_a_listed_device() -> anyhow::Resu
     assert_eq!(bundle_ids(&bob.iq_get(Some(&jid("alice")), items(V2_BUNDLES, &[], None)).await?)?, ["1", "3"]);
     Ok(())
 }
+
+/// Body-less OMEMO messages count as messages in a room, so a flood of them, real or junk, is
+/// held to the message rate (and refused with an error) rather than the cheaper chat-state one.
+#[tokio::test]
+async fn a_flood_of_bodyless_encrypted_messages_meets_the_message_rate_limit() -> anyhow::Result<()> {
+    const FLOOD: usize = 60;
+    let s = server(&["alice", "bob"]).await?;
+    let mut alice = online(&s, "alice", "phone", &[]).await?;
+    let mut bob = online(&s, "bob", "desk", &[]).await?;
+    let room = "flood@rooms.quark.test";
+    for (c, nick) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+        c.send(&presence(Some(&format!("{room}/{nick}")), None).child(Element::new("x", ns::MUC))).await?;
+        c.expect(|e| e.name() == "presence" && e.attr("from") == Some(&format!("{room}/{nick}"))).await?;
+        if nick == "alice" {
+            let instant = Element::new("x", ns::DATA_FORMS).attr_set("type", "submit");
+            ok(&c.iq_set(Some(room), Element::new("query", "http://jabber.org/protocol/muc#owner").child(instant)).await?)?;
+        }
+    }
+    alice.pump(SETTLE).await?;
+    bob.pump(SETTLE).await?;
+    for i in 0..FLOOD {
+        let m = if i % 2 == 0 {
+            encrypted(room, "groupchat")
+        } else {
+            Element::new("message", ns::CLIENT).attr_set("to", room).attr_set("type", "groupchat").child(Element::new("encrypted", V2))
+        };
+        alice.send(&m).await?;
+    }
+    let (mut refused, mut relayed) = (0, 0);
+    while let Some(e) = alice.recv_within(Duration::from_secs(2)).await? {
+        if e.name() != "message" {
+            continue;
+        }
+        if e.attr("type") == Some("error") {
+            assert_eq!(error_of(&e).0, "resource-constraint");
+            refused += 1;
+        } else if has_encrypted(&e) {
+            relayed += 1;
+        }
+    }
+    assert_eq!(refused + relayed, FLOOD);
+    assert!(refused >= FLOOD / 4, "{refused} of {FLOOD} refused; at a chat state's cost all would pass");
+    let mut seen = 0;
+    while let Some(e) = bob.recv_within(QUIET).await? {
+        seen += usize::from(e.name() == "message" && has_encrypted(&e));
+    }
+    assert_eq!(seen, relayed);
+    Ok(())
+}
