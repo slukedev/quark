@@ -1,0 +1,101 @@
+name: Edge
+# Every push to main builds the release archives and publishes them to one rolling pre-release,
+# tagged `edge`, which servers on the edge track update to. Its notes carry a small manifest
+# (commit, version, commit time, file names) in an HTML comment; replacing the notes is one
+# request, so a server reads one build or the next, never a mix. Files carry the commit in
+# their names, and the previous build's stay until the next one, so a download that started
+# against the old notes still finds its archive and checksums.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edge
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      name: edge-${{ github.sha }}
+      channel: edge
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish
+        run: |
+          set -euo pipefail
+          name="edge-$GITHUB_SHA"
+          sums="SHA256SUMS-$name"
+          sha256sum quark-"$name"-*.tar.gz > "$sums"
+          cat "$sums"
+
+          # What the build says it is, from the binary itself.
+          x86="quark-$name-x86_64-unknown-linux-gnu"
+          tar xzf "$x86.tar.gz" "$x86/quark"
+          info=$("$x86/quark" build-info)
+          rm -rf "$x86"
+          echo "$info"
+          test "$(jq -r .commit <<<"$info")" = "$GITHUB_SHA"
+          test "$(jq -r .channel <<<"$info")" = edge
+          version=$(jq -r .version <<<"$info")
+          time=$(jq -r .time <<<"$info")
+
+          prev=""
+          if gh release view edge --repo "$REPO" --json body --jq .body > old.md 2>/dev/null; then
+            old=$(sed -n 's/^<!-- quark-edge \(.*\) -->$/\1/p' old.md)
+            if [ -n "$old" ]; then
+              # A slow run for an older commit never replaces a newer build.
+              if [ "$(jq -r .time <<<"$old")" -gt "$time" ]; then
+                echo "A newer commit's build is already published."
+                exit 0
+              fi
+              prev=$(jq -r .commit <<<"$old")
+            fi
+          else
+            gh release create edge --repo "$REPO" --prerelease --latest=false --target "$GITHUB_SHA" \
+              --title "Edge" --notes "The first build of main is on its way."
+          fi
+
+          gh release upload edge --repo "$REPO" --clobber quark-"$name"-*.tar.gz "$sums"
+
+          manifest=$(jq -cn --arg commit "$GITHUB_SHA" --arg version "$version" --argjson time "$time" \
+            --arg name "$name" --arg sums "$sums" '{
+              commit: $commit, version: $version, time: $time, sums: $sums,
+              archives: {
+                "x86_64-unknown-linux-gnu": ("quark-" + $name + "-x86_64-unknown-linux-gnu.tar.gz"),
+                "aarch64-unknown-linux-gnu": ("quark-" + $name + "-aarch64-unknown-linux-gnu.tar.gz")
+              }
+            }')
+          {
+            echo "The build of [\`${GITHUB_SHA::7}\`]($GITHUB_SERVER_URL/$REPO/commit/$GITHUB_SHA), the newest commit on main."
+            echo "Quark servers on the edge track update to it. Not a release: use a tagged version for that."
+            echo
+            echo "<!-- quark-edge $manifest -->"
+          } > notes.md
+          gh release edit edge --repo "$REPO" --prerelease --latest=false --title "Edge" --notes-file notes.md
+          gh api -X PATCH "repos/$REPO/git/refs/tags/edge" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+
+          # Keep this build's files and the previous build's; remove the rest.
+          gh api "repos/$REPO/releases/tags/edge" --jq '.assets[] | "\(.id) \(.name)"' | while read -r id file; do
+            case "$file" in
+              *"edge-$GITHUB_SHA"*) continue ;;
+            esac
+            if [ -n "$prev" ] && [[ "$file" == *"edge-$prev"* ]]; then
+              continue
+            fi
+            gh api -X DELETE "repos/$REPO/releases/assets/$id"
+          done

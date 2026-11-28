@@ -1,0 +1,72 @@
+name: Build
+# The release archives, one per target, for release.yml (tags) and edge.yml (main). Quark's
+# updater reads them by these names: quark-<name>-<target>.tar.gz holding quark-<name>-<target>/quark.
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: What the archives are named after (the tag, or edge-<commit>).
+        required: true
+        type: string
+      channel:
+        description: The track the binary says it was built for (stable or edge).
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the dashboard UI
+        working-directory: web
+        run: npm ci --no-audit --no-fund && npm run build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: test -f web/dist/index.html
+      - name: Stamp the build
+        run: |
+          {
+            echo "QUARK_COMMIT=$GITHUB_SHA"
+            echo "QUARK_COMMIT_TIME=$(git show -s --format=%ct HEAD)"
+            echo "QUARK_BUILD_CHANNEL=$CHANNEL"
+          } >> "$GITHUB_ENV"
+        env:
+          CHANNEL: ${{ inputs.channel }}
+      # Naming the UI folder makes build.rs run again even when the cache holds a build without it.
+      - run: cargo build --release --locked --bin quark --target ${{ matrix.target }}
+        env:
+          QUARK_WEB_DIST: ${{ github.workspace }}/web/dist
+      - name: Package
+        run: |
+          name="quark-${ARCHIVE}-${{ matrix.target }}"
+          mkdir "$name"
+          cp README.md LICENSE "$name/"
+          cp "target/${{ matrix.target }}/release/quark" "$name/"
+          "$name/quark" build-info
+          tar czf "$name.tar.gz" "$name"
+        env:
+          ARCHIVE: ${{ inputs.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: quark-*.tar.gz
+          retention-days: 7
