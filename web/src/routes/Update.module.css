@@ -1,0 +1,39 @@
+.meta {
+  color: var(--ink-2);
+}
+
+.notes {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+}
+
+.link {
+  justify-self: start;
+  color: var(--charge);
+  font-weight: 600;
+  font-size: var(--text-sm);
+}
+
+.steps {
+  display: grid;
+  gap: 8px;
+}
+
+.progress {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--radius-popup);
+  background: var(--panel-2);
+}
+
+.step[data-state="off"] {
+  opacity: 0.6;
+}
+
+.fine {
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
