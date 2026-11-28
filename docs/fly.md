@@ -73,7 +73,7 @@ fly logs
 
 This builds the image from the repository on Fly's builders. To skip the build, deploy the
 published image instead: `fly deploy --ha=false --image ghcr.io/slukedev/quark:edge` for the
-newest commit on main (recommended for now), or `:0.3` for the latest stable release.
+newest commit on main (recommended for now), or `:0.4` for the latest stable release.
 
 The first start writes `/var/lib/quark/quark.toml`. Until Let's Encrypt has checked the domain
 Quark uses a self-signed certificate; once DNS points at the app the log says
@@ -134,7 +134,7 @@ runs that image: updates installed over the previous image are set aside. Quark 
 updating from there.
 
 **Rolling back.** Deploy the version you want: `fly deploy --ha=false --image
-ghcr.io/slukedev/quark:0.3.0` (or a tag of an earlier release). Set **Automatic updates** to
+ghcr.io/slukedev/quark:0.3.0` (or the tag of another release). Set **Automatic updates** to
 **Notify** or **Off** first if it shouldn't move on again.
 
 ## Good to know

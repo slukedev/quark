@@ -1678,7 +1678,7 @@ checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quark"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1743,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "quark-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "quick-xml",
  "rand 0.10.4",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "quark-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rand 0.10.4",
  "rmcp",
@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "quark-testkit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",

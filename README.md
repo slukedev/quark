@@ -37,7 +37,7 @@ cargo build --release
 ./target/release/quark --config quark.toml
 ```
 
-Or skip the build: `ghcr.io/slukedev/quark:edge` is the newest commit on main, `:0.3` the latest
+Or skip the build: `ghcr.io/slukedev/quark:edge` is the newest commit on main, `:0.4` the latest
 release.
 
 Quark updates itself, in the image too (it keeps updates on the `quark-data` volume): in the
