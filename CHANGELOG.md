@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Upload slots and invite links name the port of Quark's own HTTPS listener (`listen.https`, or
+  `http.tls`) when clients reach it directly, as the plain-HTTP redirect already did. They used
+  to say `https://<domain>` on port 443, so with nothing listening there every upload hung until
+  the client timed out. Behind a TCP proxy (`listen.proxy_protocol`, Fly.io) links stay on 443.
+- Without a TLS listener of its own or `http.public_url`, Quark says at startup that links
+  assume a TLS proxy on port 443.
+
 ## 0.3.0 - 2026-11-28
 
 ### Host it on Fly.io

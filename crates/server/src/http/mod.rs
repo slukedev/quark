@@ -234,6 +234,12 @@ pub(crate) struct WebState {
     https_port: std::sync::OnceLock<u16>,
 }
 
+/// The port of the first web listener doing TLS itself, once bound: where links to the web
+/// listener point when `http.public_url` doesn't say otherwise. Kept per server (tests run
+/// several in one process).
+#[derive(Default)]
+struct OwnTlsPort(std::sync::OnceLock<u16>);
+
 type AppState = State<Arc<WebState>>;
 
 /// Starts the web listeners; returns the addresses bound.
@@ -267,8 +273,16 @@ pub async fn start(srv: &Arc<Server>) -> anyhow::Result<Vec<std::net::SocketAddr
         if i >= cfg.listen.http.len() {
             let _ = state.https_port.set(bound.port());
         }
+        if tls.is_some() {
+            let _ = srv.ext::<OwnTlsPort>().0.set(bound.port());
+        }
         tracing::info!(addr = %bound, tls = tls.is_some(), "listening for web clients");
         tokio::spawn(accept_loop(state.clone(), listener, app.clone(), tls, limit.clone()));
+    }
+    if cfg.http.public_url.is_none() && cfg.listen.https.is_empty() && !cfg.http.tls {
+        tracing::info!(
+            "upload and invite links use https://<domain> (port 443): a TLS proxy there has to forward to the web listener, or set http.public_url"
+        );
     }
     bosh::spawn_reaper(state);
     Ok(out)
@@ -311,14 +325,7 @@ async fn to_https(State(st): AppState, req: Request<Body>, next: axum::middlewar
         return (StatusCode::BAD_REQUEST, "Use https.\n").into_response();
     };
     let base = cfg.http.public_url.as_deref().filter(|u| u.starts_with("https://")).map(|u| u.trim_end_matches('/').to_string());
-    // Behind a TCP proxy (Fly.io) the public port is 443 whatever the listener's own number.
-    let base = base.unwrap_or_else(|| {
-        if cfg.listen.proxy_protocol.is_empty() && https_port != 443 {
-            format!("https://{host}:{https_port}")
-        } else {
-            format!("https://{host}")
-        }
-    });
+    let base = base.unwrap_or_else(|| https_base(host, Some(https_port), !cfg.listen.proxy_protocol.is_empty()));
     let target = format!("{base}{}", req.uri().path_and_query().map_or("/", |p| p.as_str()));
     match HeaderValue::from_str(&target) {
         Ok(v) => (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, v), (header::CACHE_CONTROL, HeaderValue::from_static("no-store"))])
@@ -470,11 +477,24 @@ pub(crate) fn host_for(srv: &Server, headers: &HeaderMap) -> Option<Arc<Host>> {
     named.and_then(|n| srv.host(&n).or_else(|| srv.component_host(&n))).or_else(|| srv.hosts().into_iter().next())
 }
 
-/// Where clients reach the web listener: `http.public_url`, or `https://<domain>`.
+/// Where clients reach the web listener, without a trailing slash: `http.public_url`, else
+/// `https://<domain>` with the port of Quark's own TLS listener when it has one (see
+/// [`https_base`]).
 pub fn public_base(srv: &Server, domain: &str) -> String {
-    match srv.config().http.public_url.as_deref().map(|u| u.trim_end_matches('/')).filter(|u| !u.is_empty()) {
+    let cfg = srv.config();
+    match cfg.http.public_url.as_deref().map(|u| u.trim().trim_end_matches('/')).filter(|u| !u.is_empty()) {
         Some(u) => u.to_string(),
-        None => format!("https://{domain}"),
+        None => https_base(domain, srv.ext::<OwnTlsPort>().0.get().copied(), !cfg.listen.proxy_protocol.is_empty()),
+    }
+}
+
+/// `https://<host>`, naming the port of Quark's own TLS listener unless it's 443 or a TCP proxy
+/// sits in front (Fly.io), where the public port is 443 whatever the listener's own number.
+/// Without its own TLS listener, a TLS proxy on 443 is assumed.
+fn https_base(host: &str, own_tls_port: Option<u16>, behind_tcp_proxy: bool) -> String {
+    match own_tls_port {
+        Some(port) if port != 443 && !behind_tcp_proxy => format!("https://{host}:{port}"),
+        _ => format!("https://{host}"),
     }
 }
 
@@ -642,6 +662,14 @@ mod tests {
 
     fn cidrs(s: &[&str]) -> Vec<Cidr> {
         s.iter().map(|c| c.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn links_name_the_own_tls_port_only_when_clients_reach_it_directly() {
+        assert_eq!(https_base("chat.example", None, false), "https://chat.example");
+        assert_eq!(https_base("chat.example", Some(5443), false), "https://chat.example:5443");
+        assert_eq!(https_base("chat.example", Some(443), false), "https://chat.example");
+        assert_eq!(https_base("chat.example", Some(5443), true), "https://chat.example");
     }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {

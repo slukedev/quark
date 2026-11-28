@@ -456,10 +456,7 @@ pub async fn unclaim(srv: &Server, token: &str) {
 
 /// The base URL of the web listener for a domain, without a trailing slash.
 pub fn public_url(srv: &Server, host: &str) -> String {
-    match srv.config().http.public_url.as_deref().map(|u| u.trim().trim_end_matches('/')).filter(|u| !u.is_empty()) {
-        Some(u) => u.to_string(),
-        None => format!("https://{host}"),
-    }
+    crate::http::public_base(srv, host)
 }
 
 /// The `xmpp:` URI for an invite (XEP-0401 §4, XEP-0379 §3).
