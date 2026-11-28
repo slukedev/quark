@@ -4,7 +4,9 @@
 set -eu
 if [ "$(id -u)" = "0" ] && [ "${1:-run}" = "run" ]; then
     mkdir -p /etc/quark/certs /var/lib/quark
-    chown -R quark:quark /etc/quark /var/lib/quark
+    # Only what isn't quark's yet: a recursive chown rewrites every file, uploads included,
+    # on every start.
+    find /etc/quark /var/lib/quark \( ! -user quark -o ! -group quark \) -exec chown -h quark:quark {} +
     exec setpriv --reuid=quark --regid=quark --init-groups --inh-caps=-all quark "$@"
 fi
 exec quark "$@"

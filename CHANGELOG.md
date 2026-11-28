@@ -68,6 +68,8 @@
 - A session whose task fails on a bug is signed out, so contacts see it leave and new messages
   go to the account's other devices or offline storage, instead of it staying online and
   swallowing them until a restart.
+- The container no longer rewrites the owner of every file in its folders at each start, only
+  of those that aren't the quark user's yet, so a server with many uploads starts quickly.
 
 ## 0.3.0 - 2026-11-28
 
