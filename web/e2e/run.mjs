@@ -115,6 +115,69 @@ await test("a refused setting rolls back and says why", async (page) => {
   await page.waitForFunction(() => document.querySelector('[aria-label="Chat with other servers"]')?.getAttribute("aria-checked") === "true");
 });
 
+await test("the push server turns on at once, names its gateway gap, and rolls back a refused change", async (page) => {
+  await signIn(page, "luke", "correct horse");
+  await page.goto(`${APP}/settings#push`);
+  const section = page.locator("#push");
+  const on = section.getByRole("switch", { name: "Push server" });
+  await on.waitFor();
+  assert.equal(await on.getAttribute("aria-checked"), "false");
+  assert.equal(await section.getByLabel("Address").count(), 0, "no options while it is off");
+
+  await control(EMBED, "latency", { ms: 500 });
+  await on.click();
+  assert.equal(await on.getAttribute("aria-checked"), "true", "flips at once");
+  assert.equal(await section.getByLabel("Address").inputValue(), "push.chat.example.com");
+  await control(EMBED, "latency", { ms: 0 });
+  await page.getByText(/set \[push_gateway\] in the config file/).first().waitFor();
+  await section.getByText("No devices yet").waitFor();
+
+  const any = section.getByRole("radio", { name: "Any server" });
+  const saved = page.waitForResponse((r) => r.url().endsWith("/api/call") && r.request().postData()?.includes("settings.set"));
+  await any.click();
+  await saved;
+  await control(EMBED, "fail", { cmd: "settings.set", code: "internal" });
+  await section.getByRole("radio", { name: "This server" }).click();
+  await page.getByText("Couldn't change who can register").first().waitFor();
+  await page.waitForFunction(() => document.querySelector('#push [role="radio"][aria-checked="true"]')?.textContent === "Any server");
+
+  const kept = await page.evaluate(async () => {
+    const call = async (cmd, args) => (await (await fetch("/dashboard/api/call", { method: "POST", headers: { "content-type": "application/json", "x-quark-dashboard": "1" }, body: JSON.stringify({ cmd, args }) })).json()).value;
+    const gluon = await call("settings.get", { host: "chat.example.com" });
+    delete gluon.pushServer;
+    await call("settings.set", { host: "chat.example.com", settings: { ...gluon, web: false } });
+    return (await call("snapshot", {})).hosts[0];
+  });
+  assert.deepEqual(kept.settings.pushServer, { on: true, host: "push.chat.example.com", federated: true }, "settings without pushServer keep it");
+  assert.equal(kept.pushHost, "push.chat.example.com");
+
+  await page.getByRole("link", { name: "Overview" }).first().click();
+  const fact = page.locator("dt", { hasText: "Push server" }).locator("xpath=following-sibling::dd");
+  assert.equal(await fact.innerText(), "No devices yet");
+});
+
+await test("push devices read the same in settings and on the overview, for each domain", async (page) => {
+  await control(EMBED, "reset", { scenario: "many" });
+  await signIn(page, "luke", "correct horse");
+  const fact = page.locator("dt", { hasText: "Push server" }).locator("xpath=following-sibling::dd");
+  await fact.waitFor();
+  assert.equal(await fact.innerText(), "1,284 devices registered");
+  await page.goto(`${APP}/settings#push`);
+  await page.locator("#push").getByText("1,284 devices registered").waitFor();
+  assert.equal(await page.getByText(/set \[push_gateway\]/).count(), 0);
+
+  await control(EMBED, "reset", { scenario: "multi" });
+  await signIn(page, "luke@chat.example.com", "correct horse");
+  await page.getByRole("heading", { level: 1 }).waitFor();
+  assert.equal(await fact.innerText(), "Off");
+  await page.goto(`${APP}/settings#push`);
+  await page.getByLabel("Domain").first().selectOption("family.example.org");
+  await page.getByRole("heading", { level: 1, name: "Settings for family.example.org" }).waitFor();
+  const section = page.locator("#push");
+  await section.getByText("1 device registered").waitFor();
+  await section.getByText("Other servers are off, so only devices here can register.").waitFor();
+});
+
 await test("a text setting checks itself before saving", async (page) => {
   await signIn(page, "luke", "correct horse");
   await page.goto(`${APP}/settings#files`);

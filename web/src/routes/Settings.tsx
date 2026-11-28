@@ -3,10 +3,10 @@ import { useLocation } from "react-router";
 import { ApiError, call } from "../lib/api";
 import { readPrefs, setAuto, setChannel, type Edit } from "../lib/config-edit";
 import { refreshSnapshot, saveSettings, useCmd, useHost } from "../lib/data";
-import { count, relative } from "../lib/format";
+import { count, pushDevices, relative } from "../lib/format";
 import { useNow } from "../lib/hooks";
 import { transport } from "../lib/session";
-import type { ConfigCheck, HistoryKeep, HostSnapshot, Settings as S, Snapshot, UpdateAuto, UpdateChannel } from "../lib/types";
+import type { ConfigCheck, HistoryKeep, HostSnapshot, PushServer, Settings as S, Snapshot, UpdateAuto, UpdateChannel } from "../lib/types";
 import { PageHeader, useUpdateInfo } from "../shell/Shell";
 import { Notice, Skeleton, StateLine } from "../ui/bits";
 import { Disclosure } from "../ui/Disclosure";
@@ -185,6 +185,53 @@ function CommitInput({ value, onCommit, validate, label, mono, after, placeholde
   );
 }
 
+type Apply = ReturnType<typeof useApply>;
+
+function PushServerRow({ host, push, apply }: { host: HostSnapshot; push: PushServer; apply: Apply }) {
+  const set = (what: string, change: Partial<PushServer>) => apply(what, (c) => (c.pushServer ? { ...c, pushServer: { ...c.pushServer, ...change } } : c));
+  const devices = host.pushDevices;
+  return (
+    <Row toggle title="Push server" description="Phones register here and get woken through your push gateway." control={<Switch aria-label="Push server" checked={push.on} onChange={(on) => void set("the push server", { on })} />}>
+      {push.on && (
+        <div className={s.more}>
+          <div className={s.status}>
+            {typeof devices === "number" ? (
+              <StateLine state="ok" className="num" label={pushDevices(devices)} />
+            ) : (
+              <Skeleton w={150} h={14} />
+            )}
+          </div>
+          <CommitInput
+            label="Address"
+            mono
+            value={push.host}
+            validate={(x) => (HOST_RE.test(x.toLowerCase()) && x.toLowerCase() !== host.host ? null : `Use an address like push.${host.host}.`)}
+            onCommit={(x) => set("the push server address", { host: x.toLowerCase() })}
+          />
+          <Field label="Devices from">
+            {() => (
+              <Segmented
+                aria-label="Devices from"
+                value={push.federated ? "any" : "here"}
+                onChange={(x) => void set("who can register", { federated: x === "any" })}
+                options={[
+                  { value: "here", label: "This server" },
+                  { value: "any", label: "Any server" },
+                ]}
+              />
+            )}
+          </Field>
+          {push.federated && !host.settings.federation && (
+            <div className={`${s.status} ${s.appear}`}>
+              <StateLine state="attention" label="Other servers are off, so only devices here can register." />
+            </div>
+          )}
+        </div>
+      )}
+    </Row>
+  );
+}
+
 function ChatSettings({ host, snap }: { host: HostSnapshot; snap: Snapshot }) {
   const apply = useApply(host.host);
   const v = host.settings;
@@ -268,6 +315,7 @@ function ChatSettings({ host, snap }: { host: HostSnapshot; snap: Snapshot }) {
 
       <Section id="push" title="Push notifications">
         <Row toggle title="When the app is closed" description="Phones get a short nudge through Apple or Google. The message itself stays here." control={<Switch aria-label="Notifications when the app is closed" checked={v.push} onChange={(x) => void apply("notifications", (c) => ({ ...c, push: x }))} />} />
+        {v.pushServer && <PushServerRow host={host} push={v.pushServer} apply={apply} />}
       </Section>
 
       <Section id="federation" title="Other servers">
@@ -645,6 +693,13 @@ function useActiveSection(ready: boolean): string {
   return active;
 }
 
+/** Options that open under a switch ease in, but not the ones already open when the page loads. */
+function settleAfterFirstPaint(el: HTMLDivElement | null) {
+  if (!el) return;
+  let id = requestAnimationFrame(() => (id = requestAnimationFrame(() => (el.dataset.live = ""))));
+  return () => cancelAnimationFrame(id);
+}
+
 export default function Settings() {
   const { data: snap, host, error, isLoading } = useHost();
   const location = useLocation();
@@ -681,7 +736,7 @@ export default function Settings() {
     <div>
       <h1 className="sr-only">Settings for {host.host}</h1>
       {snap.hosts.length > 1 && <p className={s.forHost}>For {host.host}</p>}
-      <div className={s.layout}>
+      <div className={s.layout} ref={settleAfterFirstPaint}>
         <Index active={active} />
         <div className={s.sections}>
           <ChatSettings host={host} snap={snap} />

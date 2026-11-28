@@ -77,6 +77,10 @@ for (const width of [390, 1440]) {
     await shot("10-groups");
     await go("/settings");
     await shot("11-settings");
+    await page.locator("#push").getByRole("switch", { name: "Push server" }).click();
+    await page.locator("#push").getByText("No devices yet").waitFor();
+    await page.locator("#push").scrollIntoViewIfNeeded();
+    await shot("11-settings-push-server", false);
     await page.getByRole("button", { name: "Edit quark.toml" }).click();
     const editor = page.locator("textarea").last();
     await editor.waitFor();

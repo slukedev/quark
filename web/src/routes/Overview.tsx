@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { Mark } from "../brand/Mark";
 import { devicesOnline, findings, type Finding } from "../lib/attention";
 import { refreshSnapshot, traffic, useHost, useTraffic } from "../lib/data";
-import { count, daysLeft, date, plural, rate, span } from "../lib/format";
+import { count, daysLeft, date, plural, pushDevices, rate, span } from "../lib/format";
 import { useNow } from "../lib/hooks";
 import type { HostSnapshot, Snapshot, UpdateInfo } from "../lib/types";
 import { useUpdateInfo, PageHeader } from "../shell/Shell";
@@ -109,6 +109,13 @@ function Certificate({ host, now }: { host: HostSnapshot; now: number }) {
   const days = daysLeft(tls.notAfter, now);
   const state = tls.notAfter <= now ? "fault" : days < 14 ? "attention" : "ok";
   return <StateLine state={state} label={`${tls.issuer ?? "Valid"}, until ${date(tls.notAfter)}`} />;
+}
+
+function PushServerState({ host }: { host: HostSnapshot }) {
+  const n = host.pushDevices;
+  if (!host.pushHost) return <StateLine state="off" label="Off" />;
+  if (typeof n !== "number") return <StateLine state="ok" label="On" />;
+  return <StateLine state="ok" className="num" label={pushDevices(n)} />;
 }
 
 function OverviewSkeleton() {
@@ -252,6 +259,14 @@ export default function Overview() {
                 )}
               </dd>
             </div>
+            {host.settings.pushServer && (
+              <div>
+                <dt>Push server</dt>
+                <dd>
+                  <PushServerState host={host} />
+                </dd>
+              </div>
+            )}
             <div>
               <dt>Encryption</dt>
               <dd>

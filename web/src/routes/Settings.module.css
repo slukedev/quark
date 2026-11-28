@@ -157,6 +157,21 @@
   display: grid;
 }
 
+[data-live] .more,
+[data-live] .appear {
+  transition:
+    opacity var(--dur-slow) var(--ease-out),
+    transform var(--dur-slow) var(--ease-out);
+}
+
+@starting-style {
+  [data-live] .more,
+  [data-live] .appear {
+    opacity: 0;
+    transform: translateY(calc(-6px * var(--motion)));
+  }
+}
+
 .saved {
   position: absolute;
   top: -26px;
