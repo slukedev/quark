@@ -350,8 +350,10 @@ signature however its framework parses the body. It should refuse a `ts` outside
 and an `id` it has seen, so both servers' clocks should be kept right (NTP). Any 2xx means
 delivered, 410 means the token is dead (the node is removed, unless the device registered a new
 token meanwhile), 429 means slow down (a `Retry-After` in seconds pauses all requests for that
-long, a minute at most). Another 4xx means the request is wrong (a bad signature, an unknown
-`key`) and is not sent again. A 502, 503 or 504, or a connection that couldn't be made, is tried
+long, a minute at most). A 401, 403, 404, 405, 408, 409 or 415 means the request or this
+server's setup is wrong (a bad signature, an unknown `key`, a wrong URL) and is not sent again;
+the node stays. Any other 4xx is about the device itself (its token or platform), and the node
+is removed as for a 410. The gateway should answer 501 to a `v` it doesn't speak. A 502, 503 or 504, or a connection that couldn't be made, is tried
 once more after a quarter second as a new request (new `id` and `ts`); other 5xx answers and
 timeouts aren't. After five failures in a row the gateway gets a rest of a second, doubling up to
 a minute, during which publishes are answered at once with a `wait` error; any answer that isn't

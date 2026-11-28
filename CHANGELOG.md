@@ -56,7 +56,8 @@
   count.
 - Per-device push and per-account registration rate limits, caps on devices per account, per
   other server and from other servers in all, expiry of devices unused for `keep_days`, and
-  removal when the gateway answers 410. Only hashes of the secrets are stored, and tokens and
+  removal when the gateway answers 410 or another 4xx about the device (not 401, 403, 404, 405,
+  408, 409, 415 or 429, which are about this server's setup or the moment). Only hashes of the secrets are stored, and tokens and
   secrets never reach the logs.
 - Publishes are answered from their own tasks, never holding up the link they came in on, with
   bounds on how many run and how many wait for the gateway. One kept-alive HTTPS client, tight
