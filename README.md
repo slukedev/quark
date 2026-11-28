@@ -16,7 +16,7 @@
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.webp">
-    <img src="docs/images/overview-light.webp" alt="The dashboard's overview: two things that need attention, devices and server links flowing through the server, live traffic, and counts of people, groups and invites.">
+    <img src="docs/images/overview-light.webp" alt="The dashboard's overview: everything is working, devices and server links flowing through the server, live traffic, and counts of people, groups and invites.">
   </picture>
 </p>
 

@@ -5,7 +5,8 @@ import { build, control, playwright, preview, stopAll } from "./lib.mjs";
 /**
  * The README's screenshots, light and dark at 1440x900 and 2x: node e2e/readme-shots.mjs [out dir], then save each
  * PNG as docs/images/<name>.webp at quality 90 (Pillow: Image.open(p).save(o, "WEBP", quality=90, method=6)).
- * The mock's versions show as the current release, and its long edge-case account name as a plain one.
+ * The mock's versions show as the current release (the Update page offers a newer Edge commit, not a made-up
+ * version), and its long edge-case account name as a plain one.
  */
 const OUT = process.argv[2] ?? "/home/user/quark-shots/readme";
 const EMBED = "http://localhost:4176";
@@ -24,8 +25,7 @@ for (const scheme of ["light", "dark"]) {
   await page.route("**/dashboard/api/**", async (route) => {
     const res = await route.fetch();
     const body = (await res.text())
-      .replace(/(?<![\d.])0\.2\.4(?![\d.])/g, "0.4.0")
-      .replace(/(?<![\d.])0\.3\.0(?![\d.])/g, "0.4.1")
+      .replace(/(?<![\d.])0\.(2\.4|3\.0)(?![\d.])/g, "0.4.0")
       .replaceAll("grandma.margaret.thompson-whitfield", "margaret");
     await route.fulfill({ response: res, body });
   });
@@ -51,6 +51,9 @@ for (const scheme of ["light", "dark"]) {
   await page.waitForTimeout(1200);
   await shot("sign-in");
 
+  // A healthy server: up to date, its certificate far from expiry.
+  await control(EMBED, "update", { scenario: "current" });
+  await control(EMBED, "cert", { days: 75 });
   await signIn();
   await page.getByText("per second").waitFor({ timeout: 15_000 });
   // Let the traffic chart fill its minute.
