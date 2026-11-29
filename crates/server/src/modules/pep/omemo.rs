@@ -523,7 +523,7 @@ mod tests {
             assert_eq!(evict_v2_bundle(t, &o)?.as_deref(), Some("2"));
             assert_eq!(evict_v2_bundle(t, &o)?.as_deref(), Some("4"));
             assert_eq!(evict_v2_bundle(t, &o)?, None);
-            assert_eq!(store::item_ids(t, &o, V2_BUNDLES)?, ["1", "3"]);
+            assert_eq!(store::item_ids(t, &o, V2_BUNDLES, i64::MIN)?, ["1", "3"]);
             Ok(())
         })
         .unwrap();

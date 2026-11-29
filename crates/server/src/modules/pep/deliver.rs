@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use quark_core::{ns, Element, Jid};
 
+use super::bookmarks;
 use super::caps::{Caps, Lookup, Waiter, MAX_CAPS_FIELD};
 use super::config::NodeConfig;
 use super::iq::access;
@@ -148,6 +149,12 @@ impl State {
 
     pub(super) async fn send_event(&self, srv: &Arc<Server>, o: &Owner, cfg: &NodeConfig, event: &Element, to: Vec<Jid>) {
         let from = o.jid();
+        if let Some(items) = event.get_child("items", ns::PUBSUB_EVENT).filter(|i| i.attr("node") == Some(bookmarks::LEGACY_NODE)) {
+            let payload = items.get_child("item", ns::PUBSUB_EVENT).and_then(|i| i.first_child());
+            for j in &to {
+                self.bookmarks_sent(o, j, payload);
+            }
+        }
         for j in to {
             srv.route(event_message(&from, &j, cfg, event.clone())).await;
         }
@@ -157,8 +164,13 @@ impl State {
     pub(super) async fn send_last_item(&self, srv: &Arc<Server>, o: &Owner, node: &str, cfg: &NodeConfig, to: &Jid) {
         let (oo, n) = (o.clone(), node.to_string());
         match srv.db.read(move |c| store::last_item(c, &oo, &n)).await {
-            Ok(Some(it)) => srv.route(last_item_message(o, to, node, cfg, &it)).await,
-            Ok(None) => {}
+            Ok(Some(it)) if cfg.live(it.updated, quark_core::time::now_ms()) => {
+                if node == bookmarks::LEGACY_NODE {
+                    self.bookmarks_sent(o, to, it.payload().filter(|_| cfg.deliver_payloads).as_ref());
+                }
+                srv.route(last_item_message(o, to, node, cfg, &it)).await
+            }
+            Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "pep: last item"),
         }
     }
@@ -201,6 +213,9 @@ impl State {
                 // Contacts only get presence-based delivery while they see the owner's presence.
                 if !is_owner && aff.is_none() && !contact.as_ref().is_some_and(|c| c.subscription.sends_to_contact()) {
                     continue;
+                }
+                if n == bookmarks::LEGACY_NODE {
+                    self.bookmarks_sent(&o, to, it.payload().filter(|_| cfg.deliver_payloads).as_ref());
                 }
                 srv.route(last_item_message(&o, to, &n, &cfg, &it)).await;
             }

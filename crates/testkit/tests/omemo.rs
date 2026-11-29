@@ -792,6 +792,9 @@ fn create(node: &str) -> Element {
 }
 
 /// Fills an account's PEP service up with `n` nodes of no interest.
+/// The most nodes an account may have.
+const MAX_NODES: u32 = 2048;
+
 async fn filler_nodes(s: &TestServer, user: &str, n: u32) -> anyhow::Result<()> {
     let sql: String = (0..n)
         .map(|i| {
@@ -823,7 +826,7 @@ async fn at_the_node_limit_an_abandoned_legacy_bundle_makes_room() -> anyhow::Re
     bob.pump(SETTLE).await?;
     // Published long ago, by apps since reinstalled.
     s.srv.db.write(|t| t.execute("UPDATE pep_items SET updated = updated - 86400000 WHERE user = 'alice'", [])).await?;
-    filler_nodes(&s, "alice", 512 - 4).await?;
+    filler_nodes(&s, "alice", MAX_NODES - 4).await?;
 
     ok(&alice.iq_set(None, publish("urn:example:notes", Some("1"), Element::new("note", "urn:example"), &[])).await?)?;
     bob.expect(|e| deleted_node(e) == Some(legacy_bundles(2).as_str())).await?;
@@ -840,7 +843,7 @@ async fn at_the_node_limit_an_abandoned_legacy_bundle_makes_room() -> anyhow::Re
     assert_eq!(error_of(&full), ("not-allowed".into(), "max-nodes-exceeded".into()));
     ok(&alice.iq_get(None, items(&legacy_bundles(1), &[], None)).await?)?;
     let nodes: i64 = s.srv.db.read(|c| c.query_row("SELECT COUNT(*) FROM pep_nodes WHERE user = 'alice'", [], |r| r.get(0))).await?;
-    assert_eq!(nodes, 512);
+    assert_eq!(nodes, i64::from(MAX_NODES));
     Ok(())
 }
 
@@ -903,7 +906,7 @@ async fn a_new_devices_bundle_survives_until_it_is_listed() -> anyhow::Result<()
     publish_legacy(&mut alice, 1, &[1]).await?;
     ok(&alice.iq_set(None, publish(&legacy_bundles(2), Some("current"), legacy_bundle(2), &OPEN)).await?)?;
     s.srv.db.write(|t| t.execute("UPDATE pep_items SET updated = 0 WHERE user = 'alice' AND node LIKE '%bundles:2'", [])).await?;
-    filler_nodes(&s, "alice", 512 - 3).await?;
+    filler_nodes(&s, "alice", MAX_NODES - 3).await?;
 
     // Device 5 starts: its bundle takes the abandoned device 2's place.
     ok(&alice.iq_set(None, publish(&legacy_bundles(5), Some("current"), legacy_bundle(5), &OPEN)).await?)?;

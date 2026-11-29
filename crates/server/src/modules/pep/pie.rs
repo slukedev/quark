@@ -5,7 +5,7 @@
 use quark_core::{ns, Element, Jid};
 use rusqlite::Connection;
 
-use super::config::{defaults_for, NodeConfig};
+use super::config::{defaults_for, fits_node, NodeConfig, PublishModel};
 use super::store::{self, Affiliation, Item, Owner};
 use super::{MAX_ACCOUNT_BYTES, MAX_ITEM_BYTES, MAX_NAME, MAX_NODES, MAX_PER_NODE};
 
@@ -93,7 +93,10 @@ pub fn import(c: &Connection, o: &Owner, user: &Element) -> rusqlite::Result<Vec
             // An option this server can't do keeps its default rather than losing the node.
             for field in f.children().filter(|c| c.is("field", ns::DATA_FORMS)) {
                 let one = Element::new("x", ns::DATA_FORMS).child(field.clone());
-                let _ = cfg.apply_form(&one);
+                let mut next = cfg.clone();
+                if next.apply_form(&one).and_then(|()| fits_node(node, &next)).is_ok() {
+                    cfg = next;
+                }
             }
         }
         match store::node(c, o, node)? {
@@ -145,7 +148,15 @@ pub fn import(c: &Connection, o: &Owner, user: &Element) -> rusqlite::Result<Vec
                 skipped_items += 1;
                 continue;
             }
-            let it = Item { id: id.to_string(), publisher: Some(jid.to_string()), xml, updated: quark_core::time::now_ms() };
+            // Who published it, kept where others may publish so commenters can still remove
+            // their own comments. Anywhere else it was the account, under whatever address it
+            // was exported from.
+            let publisher = item
+                .attr("publisher")
+                .and_then(|p| Jid::parse(p).ok())
+                .filter(|_| cfg.publish_model != PublishModel::Publishers)
+                .map_or_else(|| jid.to_string(), |p| p.to_bare().to_string());
+            let it = Item { id: id.to_string(), publisher: Some(publisher), xml, updated: quark_core::time::now_ms() };
             store::put_item(c, o, node, &it, cfg.keep())?;
         }
     }
@@ -201,7 +212,7 @@ mod tests {
             assert!(import(t, &other, &user)?.is_empty());
             let cfg = store::node(t, &other, "n")?.unwrap();
             assert_eq!((cfg.access, cfg.max_items), (super::super::config::Access::Open, 5));
-            assert_eq!(store::item_ids(t, &other, "n")?, ["a", "b"]);
+            assert_eq!(store::item_ids(t, &other, "n", i64::MIN)?, ["a", "b"]);
             assert_eq!(store::items(t, &other, "n", None)?[1].xml, "<x xmlns='urn:t'>b</x>");
             assert_eq!(store::affiliation(t, &other, "n", "x@y")?, Some(Affiliation::Member));
             assert_eq!(store::subscribers(t, &other, "n")?, ["x@y/r"]);

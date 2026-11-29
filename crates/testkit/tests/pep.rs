@@ -1022,3 +1022,407 @@ async fn pep_nodes_move_with_an_account_export() -> anyhow::Result<()> {
     assert_eq!(got[0].first_child().map(|l| l.children().count()), Some(2));
     Ok(())
 }
+
+const LEGACY: &str = "storage:bookmarks";
+const LEGACY_NOTIFY: &str = "storage:bookmarks+notify";
+const MICROBLOG: &str = "urn:xmpp:microblog:0";
+const ATOM: &str = "http://www.w3.org/2005/Atom";
+
+/// A legacy bookmarks document naming these rooms.
+fn legacy_doc(rooms: &[&str]) -> Element {
+    let mut s = Element::new("storage", LEGACY);
+    for r in rooms {
+        s.append(Element::new("conference", LEGACY).attr_set("jid", *r).attr_set("autojoin", "true"));
+    }
+    s
+}
+
+/// The rooms of the legacy document in an item, sorted.
+fn legacy_rooms_in(item: &Element) -> Vec<String> {
+    let mut v: Vec<String> = item
+        .get_child("storage", LEGACY)
+        .map(|s| s.children().filter_map(|c| c.attr("jid")).map(String::from).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// The item of a legacy bookmarks notification.
+fn legacy_event_item(m: &Element) -> Option<&Element> {
+    event_items(m, LEGACY)?.get_child("item", ns::PUBSUB_EVENT)
+}
+
+async fn v2_rooms(c: &mut Client) -> anyhow::Result<Vec<String>> {
+    let got = result_items(&c.iq_get(None, items(BOOKMARKS)).await?)?;
+    let mut v: Vec<String> = ids(&got).into_iter().map(String::from).collect();
+    v.sort();
+    Ok(v)
+}
+
+/// Beagle IM and Siskin (TigaseSwift's PEPBookmarksModule) learn their bookmarks only from the
+/// last-item push of `storage:bookmarks` as they come online, and edit them by publishing the
+/// whole document again. A client that never got the document must not delete the rooms it
+/// didn't know of; one that had them all still removes the one it drops.
+#[tokio::test]
+async fn legacy_bookmarks_reach_the_owner_and_a_stale_document_never_deletes_rooms() -> anyhow::Result<()> {
+    let (r1, r2, r3, r4) = ("room1@rooms.example", "room2@rooms.example", "room3@rooms.example", "room4@rooms.example");
+    let s = server(&["alice", "bob"]).await?;
+    s.make_contacts("alice", "bob").await?;
+    let mut phone = online(&s, "alice", "phone", &[]).await?;
+    for room in [r1, r2] {
+        let r =
+            phone.iq_set(None, publish(BOOKMARKS, Some(room), Element::new("conference", BOOKMARKS).attr_set("autojoin", "true"))).await?;
+        assert_eq!(r.attr("type"), Some("result"), "{r}");
+    }
+
+    // The Martin-based client comes online and is sent both rooms (XEP-0163 §4.3 default).
+    let mut mac = online(&s, "alice", "mac", &[LEGACY_NOTIFY]).await?;
+    let pushed = mac.expect(is_event(LEGACY)).await?;
+    assert_eq!(legacy_event_item(&pushed).map(legacy_rooms_in), Some(vec![r1.to_string(), r2.to_string()]));
+    // Contacts never get it: the node is whitelist.
+    let mut bob = online(&s, "bob", "pc", &[LEGACY_NOTIFY]).await?;
+    no_events(&mut bob).await?;
+
+    // It adds room 3 by publishing the document with all three: all three remain.
+    let r = mac.iq_set(None, publish(LEGACY, None, legacy_doc(&[r1, r2, r3]))).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    mac.pump(SETTLE).await?;
+    assert_eq!(v2_rooms(&mut phone).await?, [r1, r2, r3]);
+
+    // It had the full list, so dropping room 2 removes it.
+    mac.iq_set(None, publish(LEGACY, None, legacy_doc(&[r1, r3]))).await?;
+    mac.pump(SETTLE).await?;
+    assert_eq!(v2_rooms(&mut phone).await?, [r1, r3]);
+
+    // A client that never got the document (no +notify, never asked) publishes just one room:
+    // nothing is deleted, and the legacy document becomes the merged list, which the others hear of.
+    let mut stale = online(&s, "alice", "old", &[]).await?;
+    stale.iq_set(None, publish(LEGACY, None, legacy_doc(&[r4]))).await?;
+    stale.pump(SETTLE).await?;
+    assert_eq!(v2_rooms(&mut phone).await?, [r1, r3, r4]);
+    mac.expect(|m| legacy_event_item(m).is_some_and(|i| legacy_rooms_in(i).len() == 3)).await?;
+    let doc = result_items(&stale.iq_get(None, items(LEGACY)).await?)?;
+    assert_eq!(legacy_rooms_in(&doc[0]), [r1, r3, r4]);
+
+    // Having read it now, that client is in step, and its removals count, the next ones too:
+    // it knows what it published itself.
+    stale.iq_set(None, publish(LEGACY, None, legacy_doc(&[r1, r3]))).await?;
+    stale.pump(SETTLE).await?;
+    assert_eq!(v2_rooms(&mut phone).await?, [r1, r3]);
+    stale.iq_set(None, publish(LEGACY, None, legacy_doc(&[r1]))).await?;
+    stale.pump(SETTLE).await?;
+    assert_eq!(v2_rooms(&mut phone).await?, [r1]);
+    Ok(())
+}
+
+/// The form Movim creates each post's comment node with when there's no comments service
+/// (`Pubsub::createCommentNode`).
+fn movim_comments_node(node: &str) -> Element {
+    let cfg = form(
+        "http://jabber.org/protocol/pubsub#node_config",
+        &[
+            ("pubsub#persist_items", "true"),
+            ("pubsub#max_items", "max"),
+            ("pubsub#send_last_published_item", "on_sub"),
+            ("pubsub#deliver_payloads", "false"),
+            ("pubsub#access_model", "open"),
+            ("pubsub#publish_model", "open"),
+            ("pubsub#itemreply", "publisher"),
+            ("pubsub#notify_retract", "true"),
+        ],
+    );
+    Element::new("pubsub", ns::PUBSUB)
+        .child(Element::new("create", ns::PUBSUB).attr_set("node", node))
+        .child(Element::new("configure", ns::PUBSUB).child(cfg))
+}
+
+fn entry(text: &str) -> Element {
+    Element::new("entry", ATOM).text_child("title", ATOM, text)
+}
+
+fn retract_item(node: &str, id: &str) -> Element {
+    pubsub(
+        Element::new("retract", ns::PUBSUB)
+            .attr_set("node", node)
+            .attr_set("notify", "true")
+            .child(Element::new("item", ns::PUBSUB).attr_set("id", id)),
+    )
+}
+
+/// Movim's comments (XEP-0277 §3.1) on the author's PEP: a node with `publish_model` open,
+/// where anyone comments, everyone reads, and people remove only their own comments.
+#[tokio::test]
+async fn movim_comments_on_an_open_node() -> anyhow::Result<()> {
+    let s = server(&["alice", "carol", "dave"]).await?;
+    let node = "urn:xmpp:microblog:0:comments/post-1";
+    let alice_jid = jid("alice");
+    let to = Some(alice_jid.as_str());
+    let mut alice = online(&s, "alice", "web", &[]).await?;
+    let mut carol = online(&s, "carol", "web", &[]).await?;
+    let mut dave = online(&s, "dave", "web", &[]).await?;
+    let r = alice.iq_set(None, movim_comments_node(node)).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+
+    // Carol, who isn't even a contact, comments (Movim sends no publish-options here).
+    let r = carol.iq_set(to, publish(node, Some("c1"), entry("Nice post"))).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    dave.iq_set(to, publish(node, Some("d1"), entry("Agreed"))).await?;
+    let got = result_items(&dave.iq_get(to, items(node)).await?)?;
+    assert_eq!(ids(&got), ["c1", "d1"]);
+    assert_eq!(got[0].attr("publisher"), Some(jid("carol").as_str()), "pubsub#itemreply publisher shows who wrote it");
+    assert_eq!(got[0].get_child("entry", ATOM).and_then(|e| e.child_text("title", ATOM)).as_deref(), Some("Nice post"));
+
+    // Nobody touches someone else's comment, neither removing nor replacing it.
+    let r = carol.iq_set(to, retract_item(node, "d1")).await?;
+    assert_eq!(error_of(&r).0, "forbidden", "{r}");
+    let r = carol.iq_set(to, publish(node, Some("d1"), entry("Mine now"))).await?;
+    assert_eq!(error_of(&r).0, "forbidden", "{r}");
+    // Each removes their own; the account removes anyone's.
+    let r = carol.iq_set(to, retract_item(node, "c1")).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    let r = alice.iq_set(None, retract_item(node, "d1")).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    assert!(result_items(&alice.iq_get(None, items(node)).await?)?.is_empty());
+
+    // The default stays: only the account publishes to its other nodes.
+    alice.iq_set(None, publish(MICROBLOG, Some("post-1"), entry("A post"))).await?;
+    let r = carol.iq_set(to, publish(MICROBLOG, Some("x"), entry("Not mine"))).await?;
+    assert_eq!(error_of(&r).0, "forbidden", "{r}");
+    // And never on nodes holding private data, keys or avatars.
+    let open = form("http://jabber.org/protocol/pubsub#node_config", &[("pubsub#publish_model", "open")]);
+    let create =
+        pubsub(Element::new("create", ns::PUBSUB).attr_set("node", BOOKMARKS)).child(Element::new("configure", ns::PUBSUB).child(open));
+    let r = alice.iq_set(None, create).await?;
+    assert_eq!(error_of(&r).0, "not-acceptable", "{r}");
+
+    // One person may only put so much in one node.
+    for i in 0..64 {
+        let r = carol.iq_set(to, publish(node, Some(&format!("n{i}")), entry("spam"))).await?;
+        assert_eq!(r.attr("type"), Some("result"), "{r}");
+    }
+    let r = carol.iq_set(to, publish(node, Some("one-more"), entry("spam"))).await?;
+    assert_eq!(error_of(&r).0, "policy-violation", "{r}");
+    let r = dave.iq_set(to, publish(node, Some("d2"), entry("Still fine"))).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+
+    // Someone the account bans can't touch even their own comments any more; and no
+    // affiliation lets anyone else write the account's bookmarks.
+    let affiliate = |node: &str, who: &str, a: &str| {
+        Element::new("pubsub", ns::PUBSUB_OWNER).child(
+            Element::new("affiliations", ns::PUBSUB_OWNER)
+                .attr_set("node", node)
+                .child(Element::new("affiliation", ns::PUBSUB_OWNER).attr_set("jid", jid(who)).attr_set("affiliation", a)),
+        )
+    };
+    let r = alice.iq_set(None, affiliate(node, "dave", "outcast")).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    let r = dave.iq_set(to, retract_item(node, "d2")).await?;
+    assert_eq!(error_of(&r).0, "forbidden", "{r}");
+    alice.iq_set(None, publish(BOOKMARKS, Some("room@rooms.example"), Element::new("conference", BOOKMARKS))).await?;
+    let r = alice.iq_set(None, affiliate(BOOKMARKS, "carol", "publisher")).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    let r = carol.iq_set(to, publish(BOOKMARKS, Some("evil@rooms.example"), Element::new("conference", BOOKMARKS))).await?;
+    assert_eq!(error_of(&r).0, "forbidden", "{r}");
+    Ok(())
+}
+
+/// The items request Movim sends for older or newer posts: the RSM `<set/>` first.
+fn movim_page(node: &str, cursor: (&str, &str), max: u32) -> Element {
+    Element::new("pubsub", ns::PUBSUB)
+        .child(Element::new("set", ns::RSM).text_child(cursor.0, ns::RSM, cursor.1).text_child("max", ns::RSM, max.to_string()))
+        .child(Element::new("items", ns::PUBSUB).attr_set("node", node))
+}
+
+/// first, its index, last and count of a reply's RSM `<set/>`.
+type RsmSet = (Option<String>, Option<String>, Option<String>, Option<String>);
+
+fn rsm_of(r: &Element) -> RsmSet {
+    let set = r.get_child("pubsub", ns::PUBSUB).and_then(|p| p.get_child("set", ns::RSM));
+    let t = |n: &str| set.and_then(|s| s.child_text(n, ns::RSM));
+    let index = set.and_then(|s| s.get_child("first", ns::RSM)).and_then(|f| f.attr("index")).map(String::from);
+    (t("first"), index, t("last"), t("count"))
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.to_string())
+}
+
+/// XEP-0060 §6.5.4 with XEP-0059, as Movim pages a blog: the newest first, `before` the last
+/// one shown for older posts, `after` the first one for newer posts.
+#[tokio::test]
+async fn blog_pages_go_back_and_forth() -> anyhow::Result<()> {
+    let s = server(&["alice"]).await?;
+    let mut alice = online(&s, "alice", "web", &[]).await?;
+    for i in 1..=7 {
+        let r = alice
+            .iq_set(None, with_options(publish(MICROBLOG, Some(&format!("p{i}")), entry("post")), &[("pubsub#max_items", "max")]))
+            .await?;
+        assert_eq!(r.attr("type"), Some("result"), "{r}");
+    }
+    let q = alice.iq_get(Some(&jid("alice")), Element::new("query", ns::DISCO_INFO)).await?;
+    assert!(q.to_xml().contains("http://jabber.org/protocol/pubsub#rsm"), "{q}");
+
+    // Without RSM: the newest, oldest first, as ever (Prosody lists them so too), and with no
+    // <set/>: Movim would take its <last/>, the newest post, for where older posts start.
+    let plain = alice.iq_get(None, items(MICROBLOG)).await?;
+    assert_eq!(ids(&result_items(&plain)?), ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]);
+    let first = pubsub(Element::new("items", ns::PUBSUB).attr_set("node", MICROBLOG).attr_set("max_items", "3"));
+    let r = alice.iq_get(None, first).await?;
+    assert_eq!(ids(&result_items(&r)?), ["p5", "p6", "p7"]);
+    assert_eq!(rsm_of(&r), (None, None, None, None));
+    // With RSM: newest first.
+    let newest = Element::new("pubsub", ns::PUBSUB)
+        .child(Element::new("set", ns::RSM).text_child("max", ns::RSM, "3"))
+        .child(Element::new("items", ns::PUBSUB).attr_set("node", MICROBLOG));
+    let r = alice.iq_get(None, newest).await?;
+    assert_eq!(ids(&result_items(&r)?), ["p7", "p6", "p5"]);
+    assert_eq!(rsm_of(&r), (some("p7"), some("0"), some("p5"), some("7")));
+
+    let r = alice.iq_get(None, movim_page(MICROBLOG, ("before", "p5"), 3)).await?;
+    assert_eq!(ids(&result_items(&r)?), ["p4", "p3", "p2"]);
+    assert_eq!(rsm_of(&r), (some("p4"), some("3"), some("p2"), some("7")));
+    let r = alice.iq_get(None, movim_page(MICROBLOG, ("before", "p2"), 3)).await?;
+    assert_eq!(ids(&result_items(&r)?), ["p1"]);
+    let r = alice.iq_get(None, movim_page(MICROBLOG, ("before", "p1"), 3)).await?;
+    assert!(result_items(&r)?.is_empty());
+    assert_eq!(rsm_of(&r), (None, None, None, some("7")));
+    // Back to newer posts, oldest first (Movim turns them around).
+    let r = alice.iq_get(None, movim_page(MICROBLOG, ("after", "p4"), 3)).await?;
+    assert_eq!(ids(&result_items(&r)?), ["p5", "p6", "p7"]);
+
+    // A page from an item that isn't there, and a page by index, which isn't supported.
+    let r = alice.iq_get(None, movim_page(MICROBLOG, ("after", "gone"), 3)).await?;
+    assert_eq!(error_of(&r).0, "item-not-found");
+    assert!(r.has_child("pubsub", ns::PUBSUB), "item-not-found still echoes the request");
+    let r = alice.iq_get(None, movim_page(MICROBLOG, ("index", "2"), 3)).await?;
+    assert_eq!(error_of(&r).0, "feature-not-implemented");
+    assert!(!r.has_child("pubsub", ns::PUBSUB), "other errors don't echo an <items/> request: {r}");
+    Ok(())
+}
+
+/// A feed at "as many as possible" drops its oldest post when full instead of refusing (Movim
+/// would republish in a loop); the account's byte quota still refuses, with an error that
+/// isn't `resource-constraint`.
+#[tokio::test]
+async fn a_full_feed_drops_its_oldest_and_the_quota_is_a_policy() -> anyhow::Result<()> {
+    let s = server(&["alice"]).await?;
+    let mut alice = online(&s, "alice", "web", &[]).await?;
+    let opts = [("pubsub#max_items", "max")];
+    alice.iq_set(None, with_options(publish(MICROBLOG, Some("p1"), entry("first")), &opts)).await?;
+    s.srv
+        .db
+        .write(|t| {
+            t.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 1024)
+                 INSERT INTO pep_items (host, user, node, id, seq, publisher, xml, updated)
+                 SELECT ?1, 'alice', ?2, 'p' || i, i, NULL, '<entry xmlns=''http://www.w3.org/2005/Atom''/>', 0 FROM n",
+                quark::db::params![DOMAIN, MICROBLOG],
+            )
+        })
+        .await?;
+    let r = alice.iq_set(None, with_options(publish(MICROBLOG, Some("p1025"), entry("new")), &opts)).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    let one = pubsub(Element::new("items", ns::PUBSUB).attr_set("node", MICROBLOG).attr_set("max_items", "1"));
+    let r = alice.iq_get(None, one).await?;
+    assert_eq!(ids(&result_items(&r)?), ["p1025"]);
+    let r = alice.iq_get(None, movim_page(MICROBLOG, ("before", "p1025"), 0)).await?;
+    assert_eq!(rsm_of(&r).3, some("1024"));
+    let r = alice.iq_get(None, movim_page(MICROBLOG, ("after", "p1"), 1)).await?;
+    assert_eq!(error_of(&r).0, "item-not-found", "the oldest went");
+
+    // 16 MiB already stored elsewhere.
+    s.srv
+        .db
+        .write(|t| {
+            t.execute(
+                "INSERT INTO pep_nodes (host, user, node, config, created) VALUES (?1, 'alice', 'urn:example:big', '{}', 0)",
+                quark::db::params![DOMAIN],
+            )?;
+            t.execute(
+                "INSERT INTO pep_items (host, user, node, id, seq, publisher, xml, updated)
+                 VALUES (?1, 'alice', 'urn:example:big', 'x', 1, NULL, printf('%.*c', 16777216, 'x'), 0)",
+                quark::db::params![DOMAIN],
+            )
+        })
+        .await?;
+    let r = alice.iq_set(None, with_options(publish(MICROBLOG, Some("p1026"), entry("too much")), &opts)).await?;
+    assert_eq!(error_of(&r).0, "policy-violation", "{r}");
+    Ok(())
+}
+
+/// XEP-0060 `pubsub#item_expire` (Movim's stories ask for a day): taken within limits, shown
+/// in the configuration, and expired items aren't returned.
+#[tokio::test]
+async fn items_expire() -> anyhow::Result<()> {
+    let s = server(&["alice", "bob"]).await?;
+    s.make_contacts("alice", "bob").await?;
+    let stories = "urn:xmpp:pubsub-social-feed:stories:0";
+    let mut alice = online(&s, "alice", "web", &[]).await?;
+    let r = alice.iq_set(None, with_options(publish(stories, Some("s1"), entry("story")), &[("pubsub#item_expire", "10")])).await?;
+    assert_eq!(error_of(&r), ("conflict".into(), "precondition-not-met".into()), "too short: {r}");
+    let opts = [("pubsub#access_model", "presence"), ("pubsub#item_expire", "86400"), ("pubsub#max_items", "max")];
+    let r = alice.iq_set(None, with_options(publish(stories, Some("s1"), entry("story")), &opts)).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    alice.iq_set(None, with_options(publish(stories, Some("s2"), entry("story")), &opts)).await?;
+    let get = Element::new("pubsub", ns::PUBSUB_OWNER).child(Element::new("configure", ns::PUBSUB_OWNER).attr_set("node", stories));
+    let conf = alice.iq_get(None, get).await?;
+    let field = conf
+        .get_child("pubsub", ns::PUBSUB_OWNER)
+        .and_then(|p| p.get_child("configure", ns::PUBSUB_OWNER))
+        .and_then(|c| c.get_child("x", ns::DATA_FORMS))
+        .and_then(|x| x.children().find(|f| f.attr("var") == Some("pubsub#item_expire")))
+        .and_then(|f| f.child_text("value", ns::DATA_FORMS));
+    assert_eq!(field.as_deref(), Some("86400"), "{conf}");
+    let too_long = form("http://jabber.org/protocol/pubsub#node_config", &[("pubsub#item_expire", "999999999")]);
+    let set = Element::new("pubsub", ns::PUBSUB_OWNER)
+        .child(Element::new("configure", ns::PUBSUB_OWNER).attr_set("node", stories).child(too_long));
+    let r = alice.iq_set(None, set).await?;
+    assert_eq!(error_of(&r).0, "not-acceptable", "too long: {r}");
+
+    // A day and a second later, s1 is gone for everyone.
+    s.srv.db.write(|t| t.execute("UPDATE pep_items SET updated = updated - 86401000 WHERE user = 'alice' AND id = 's1'", [])).await?;
+    let alice_jid = jid("alice");
+    let mut bob = online(&s, "bob", "pc", &[]).await?;
+    assert_eq!(ids(&result_items(&bob.iq_get(Some(&alice_jid), items(stories)).await?)?), ["s2"]);
+    let by_id =
+        pubsub(Element::new("items", ns::PUBSUB).attr_set("node", stories).child(Element::new("item", ns::PUBSUB).attr_set("id", "s1")));
+    assert!(result_items(&bob.iq_get(Some(&alice_jid), by_id).await?)?.is_empty());
+    Ok(())
+}
+
+/// XEP-0084 §4.2: Beagle IM and Siskin publish the avatar as JPEG and then PNG; both stay.
+#[tokio::test]
+async fn avatar_data_keeps_more_than_one_format() -> anyhow::Result<()> {
+    let s = server(&["alice", "bob"]).await?;
+    s.make_contacts("alice", "bob").await?;
+    let mut alice = online(&s, "alice", "mac", &[]).await?;
+    let (jpeg, png) = ("1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222");
+    for id in [jpeg, png] {
+        let r = alice.iq_set(None, publish(AVATAR_DATA, Some(id), Element::new("data", AVATAR_DATA).text("AAAA"))).await?;
+        assert_eq!(r.attr("type"), Some("result"), "{r}");
+    }
+    let mut bob = online(&s, "bob", "pc", &[]).await?;
+    let by_id = pubsub(
+        Element::new("items", ns::PUBSUB).attr_set("node", AVATAR_DATA).child(Element::new("item", ns::PUBSUB).attr_set("id", jpeg)),
+    );
+    assert_eq!(ids(&result_items(&bob.iq_get(Some(&jid("alice")), by_id).await?)?), [jpeg]);
+    Ok(())
+}
+
+/// RFC 6120 §8.3.1 lets an error carry the request or not. Dino takes an error that carries
+/// `<items/>` for an empty node, so only item-not-found (which means that) carries it.
+#[tokio::test]
+async fn items_errors_dont_echo_the_request() -> anyhow::Result<()> {
+    let s = server(&["alice", "bob"]).await?;
+    s.make_contacts("alice", "bob").await?;
+    let mut alice = online(&s, "alice", "phone", &[]).await?;
+    let mut bob = online(&s, "bob", "pc", &[]).await?;
+    alice.iq_set(None, publish(BOOKMARKS, Some("room@rooms.example"), Element::new("conference", BOOKMARKS))).await?;
+    let r = bob.iq_get(Some(&jid("alice")), items(BOOKMARKS)).await?;
+    assert_eq!(error_of(&r).0, "not-allowed");
+    assert!(!r.has_child("pubsub", ns::PUBSUB), "{r}");
+    let r = bob.iq_get(Some(&jid("alice")), items("urn:example:none")).await?;
+    assert_eq!(error_of(&r).0, "item-not-found");
+    assert!(r.has_child("pubsub", ns::PUBSUB), "{r}");
+    Ok(())
+}

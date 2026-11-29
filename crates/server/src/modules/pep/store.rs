@@ -56,6 +56,20 @@ pub static MIGRATION: Migration = Migration {
         // Each publish checks the account's total; summed from this index, without reading
         // every payload the account keeps.
         "CREATE INDEX pep_items_bytes ON pep_items (host, user, LENGTH(CAST(xml AS BLOB)));",
+        // What others published to the account's open nodes, summed per publisher like the
+        // account's total; and the nodes whose items expire, for the sweep.
+        "CREATE INDEX pep_items_publisher ON pep_items (host, user, publisher, LENGTH(CAST(xml AS BLOB)));
+    CREATE INDEX pep_nodes_expiring ON pep_nodes (host, user, node) WHERE json_extract(config, '$.item_expire') IS NOT NULL;",
+        // New defaults for nodes made under the old ones: the legacy bookmarks document goes to
+        // the owner's devices as they come online, and the avatar data node keeps more than
+        // one image (config::defaults_for, AVATAR_DATA_ITEMS as it was then). A value a client
+        // chose is indistinguishable from the old default and changes too; a client that wants
+        // it back says so in publish-options (Movim asks for one avatar image), finds the
+        // precondition unmet, and reconfigures.
+        "UPDATE pep_nodes SET config = json_set(config, '$.send_last', 'on_sub_and_presence')
+        WHERE node = 'storage:bookmarks' AND json_extract(config, '$.send_last') = 'never';
+    UPDATE pep_nodes SET config = json_set(config, '$.max_items', 4)
+        WHERE node = 'urn:xmpp:avatar:data' AND json_extract(config, '$.max_items') = 1;",
     ],
 };
 
@@ -244,10 +258,13 @@ fn trim(c: &Connection, o: &Owner, node: &str, keep: u32) -> rusqlite::Result<Ve
     rows.collect()
 }
 
-/// How many items a node holds, and whether `id` is one of them.
-pub fn fill(c: &Connection, o: &Owner, node: &str, id: &str) -> rusqlite::Result<(u32, bool)> {
-    c.prepare_cached("SELECT COUNT(*), COALESCE(SUM(id = ?4), 0) > 0 FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3")?
-        .query_row(params![o.host, o.user, node, id], |r| Ok((r.get(0)?, r.get(1)?)))
+/// How many items updated after `since` a node holds (expired ones don't fill it, though the
+/// sweep may not have taken them yet), and whether `id` is one of its items.
+pub fn fill(c: &Connection, o: &Owner, node: &str, id: &str, since: i64) -> rusqlite::Result<(u32, bool)> {
+    c.prepare_cached(
+        "SELECT COALESCE(SUM(updated > ?5), 0), COALESCE(SUM(id = ?4), 0) > 0 FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3",
+    )?
+    .query_row(params![o.host, o.user, node, id, since], |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
 pub fn retract(c: &Connection, o: &Owner, node: &str, id: &str) -> rusqlite::Result<bool> {
@@ -277,40 +294,96 @@ pub fn items(c: &Connection, o: &Owner, node: &str, max: Option<u32>) -> rusqlit
     Ok(v)
 }
 
-/// Items for a reply that must fit in a stanza: the newest `max` (all when None), newest first
-/// until their payloads would pass `budget` bytes (at least one is always given), returned
-/// oldest first, with how many the request asked for in all (XEP-0060 §6.5.7: when cut short, a
-/// service sends the most recent).
-pub fn items_within(c: &Connection, o: &Owner, node: &str, max: Option<u32>, budget: usize) -> rusqlite::Result<(Vec<Item>, u32)> {
-    let total: u32 = c
-        .prepare_cached("SELECT COUNT(*) FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3")?
-        .query_row(params![o.host, o.user, node], |r| r.get(0))?;
-    let total = max.map_or(total, |m| m.min(total));
-    let mut st = c.prepare_cached(
-        "SELECT id, publisher, xml, updated FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 ORDER BY seq DESC LIMIT ?4",
-    )?;
-    let mut rows = st.query(params![o.host, o.user, node, total])?;
-    let (mut out, mut used) = (Vec::new(), 0usize);
+/// Where a page of items starts (XEP-0059 `<after/>`, `<before/>`), by item id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cursor {
+    /// The newest items (XEP-0060 §6.5.7).
+    Newest,
+    /// Items published before this one, newest first.
+    Before(String),
+    /// Items published after this one, oldest first.
+    After(String),
+}
+
+/// A page of a node's items, in the order the reply lists them.
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub items: Vec<Item>,
+    /// The node's live items in all.
+    pub count: u32,
+    /// How many live items are newer than the first one listed.
+    pub index: u32,
+}
+
+/// A page of the node's items updated after `since` (the others have expired): at most `max`
+/// (all when None) from `cursor` on, until their payloads would pass `budget` bytes (at least
+/// one is always given). None when the cursor names no live item (XEP-0059 §2.6).
+///
+/// The order is what XEP-0060 §6.5.7 asks for (the most recent first) and what Movim pages by,
+/// as ejabberd does it: `before` an id goes towards older items, newest first, and `after` an id
+/// towards newer ones, oldest first, so that the `<last/>` of a page is where the next older
+/// page starts and the `<first/>` where the next newer one does.
+pub fn page(
+    c: &Connection,
+    o: &Owner,
+    node: &str,
+    cursor: &Cursor,
+    max: Option<u32>,
+    budget: usize,
+    since: i64,
+) -> rusqlite::Result<Option<Page>> {
+    let count: u32 = c
+        .prepare_cached("SELECT COUNT(*) FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 AND updated > ?4")?
+        .query_row(params![o.host, o.user, node, since], |r| r.get(0))?;
+    let seq_of = |id: &str| -> rusqlite::Result<Option<i64>> {
+        c.prepare_cached("SELECT seq FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 AND id = ?4 AND updated > ?5")?
+            .query_row(params![o.host, o.user, node, id, since], |r| r.get(0))
+            .optional()
+    };
+    let (sql, from) = match cursor {
+        Cursor::Newest => ("AND seq < ?6 ORDER BY seq DESC", i64::MAX),
+        Cursor::Before(id) => match seq_of(id)? {
+            Some(s) => ("AND seq < ?6 ORDER BY seq DESC", s),
+            None => return Ok(None),
+        },
+        Cursor::After(id) => match seq_of(id)? {
+            Some(s) => ("AND seq > ?6 ORDER BY seq ASC", s),
+            None => return Ok(None),
+        },
+    };
+    let mut st = c.prepare_cached(&format!(
+        "SELECT id, publisher, xml, updated, seq FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 AND updated > ?4 {sql} LIMIT ?5"
+    ))?;
+    let limit = max.map_or(-1, i64::from);
+    let mut rows = st.query(params![o.host, o.user, node, since, limit, from])?;
+    let (mut items, mut used, mut first_seq) = (Vec::new(), 0usize, None);
     while let Some(r) = rows.next()? {
         let it = row_item(r)?;
         used += it.xml.len();
-        if used > budget && !out.is_empty() {
+        if used > budget && !items.is_empty() {
             break;
         }
-        out.push(it);
+        first_seq.get_or_insert(r.get::<_, i64>(4)?);
+        items.push(it);
     }
-    out.reverse();
-    Ok((out, total))
+    let index = match first_seq {
+        Some(s) => c
+            .prepare_cached("SELECT COUNT(*) FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 AND updated > ?4 AND seq > ?5")?
+            .query_row(params![o.host, o.user, node, since, s], |r| r.get(0))?,
+        None => 0,
+    };
+    Ok(Some(Page { items, count, index }))
 }
 
-/// The items with these ids, in the order asked, until their payloads would pass `budget`
-/// bytes (at least one is always given).
-pub fn items_by_id(c: &Connection, o: &Owner, node: &str, ids: &[String], budget: usize) -> rusqlite::Result<Vec<Item>> {
-    let mut st =
-        c.prepare_cached("SELECT id, publisher, xml, updated FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 AND id = ?4")?;
+/// The items with these ids updated after `since`, in the order asked, until their payloads
+/// would pass `budget` bytes (at least one is always given).
+pub fn items_by_id(c: &Connection, o: &Owner, node: &str, ids: &[String], budget: usize, since: i64) -> rusqlite::Result<Vec<Item>> {
+    let mut st = c.prepare_cached(
+        "SELECT id, publisher, xml, updated FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 AND id = ?4 AND updated > ?5",
+    )?;
     let (mut out, mut used) = (Vec::new(), 0usize);
     for id in ids {
-        if let Some(it) = st.query_row(params![o.host, o.user, node, id], row_item).optional()? {
+        if let Some(it) = st.query_row(params![o.host, o.user, node, id, since], row_item).optional()? {
             used += it.xml.len();
             if used > budget && !out.is_empty() {
                 break;
@@ -339,11 +412,15 @@ pub fn last_items(c: &Connection, o: &Owner, nodes: &[String], jid: &str) -> rus
     let rows = st.query_map(params![o.host, o.user, wanted, jid], |r| {
         Ok((row_item(r)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?))
     })?;
+    let now = quark_core::time::now_ms();
     let mut out = Vec::new();
     for r in rows {
         let (it, n, cfg, aff) = r?;
         let cfg = from_json(&n, &cfg);
-        out.push((n, cfg, aff.as_deref().and_then(Affiliation::parse), it));
+        // An expired last item: any older one has expired too.
+        if cfg.live(it.updated, now) {
+            out.push((n, cfg, aff.as_deref().and_then(Affiliation::parse), it));
+        }
     }
     Ok(out)
 }
@@ -352,10 +429,48 @@ pub fn last_item(c: &Connection, o: &Owner, node: &str) -> rusqlite::Result<Opti
     Ok(items(c, o, node, Some(1))?.pop())
 }
 
-pub fn item_ids(c: &Connection, o: &Owner, node: &str) -> rusqlite::Result<Vec<String>> {
-    let mut st = c.prepare_cached("SELECT id FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 ORDER BY seq")?;
-    let rows = st.query_map(params![o.host, o.user, node], |r| r.get(0))?;
+/// The ids of the items updated after `since`, oldest first.
+pub fn item_ids(c: &Connection, o: &Owner, node: &str, since: i64) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare_cached("SELECT id FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 AND updated > ?4 ORDER BY seq")?;
+    let rows = st.query_map(params![o.host, o.user, node, since], |r| r.get(0))?;
     rows.collect()
+}
+
+/// Who published item `id`: None when there's no such item, Some(None) when nobody is recorded
+/// (items the server stored on the account's behalf, before publishers were kept).
+pub fn publisher_of(c: &Connection, o: &Owner, node: &str, id: &str) -> rusqlite::Result<Option<Option<String>>> {
+    c.prepare_cached("SELECT publisher FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 AND id = ?4")?
+        .query_row(params![o.host, o.user, node, id], |r| r.get(0))
+        .optional()
+}
+
+/// How many items `publisher` has in `node`.
+pub fn published_by(c: &Connection, o: &Owner, node: &str, publisher: &str) -> rusqlite::Result<u32> {
+    c.prepare_cached("SELECT COUNT(*) FROM pep_items WHERE host = ?1 AND user = ?2 AND node = ?3 AND publisher = ?4")?
+        .query_row(params![o.host, o.user, node, publisher], |r| r.get(0))
+}
+
+/// Payload bytes the account keeps that others published (to its open nodes).
+pub fn others_usage(c: &Connection, o: &Owner) -> rusqlite::Result<i64> {
+    c.prepare_cached(
+        "SELECT COALESCE(SUM(LENGTH(CAST(xml AS BLOB))), 0) FROM pep_items INDEXED BY pep_items_publisher
+         WHERE host = ?1 AND user = ?2 AND publisher IS NOT NULL AND publisher != ?3",
+    )?
+    .query_row(params![o.host, o.user, o.jid().to_string()], |r| r.get(0))
+}
+
+/// Deletes up to `limit` items that expired by `now` (`pubsub#item_expire`), on any account,
+/// returning how many.
+pub fn delete_expired(c: &Connection, now: i64, limit: u32) -> rusqlite::Result<usize> {
+    c.prepare_cached(
+        "DELETE FROM pep_items WHERE (host, user, node, id) IN (
+            SELECT i.host, i.user, i.node, i.id FROM pep_nodes n INDEXED BY pep_nodes_expiring
+            JOIN pep_items i ON i.host = n.host AND i.user = n.user AND i.node = n.node
+            WHERE json_extract(n.config, '$.item_expire') IS NOT NULL
+              AND i.updated <= ?1 - json_extract(n.config, '$.item_expire') * 1000
+            LIMIT ?2)",
+    )?
+    .execute(params![now, limit])
 }
 
 /// Bytes of payload the account stores, and how many of them the item `id` in `node` takes.
@@ -497,7 +612,7 @@ mod tests {
             assert_eq!(last_item(t, &o, "n")?.unwrap().id, "b");
             assert!(retract(t, &o, "n", "b")?);
             assert!(!retract(t, &o, "n", "b")?);
-            assert_eq!(item_ids(t, &o, "n")?, ["c"]);
+            assert_eq!(item_ids(t, &o, "n", i64::MIN)?, ["c"]);
             Ok(())
         })
         .unwrap();
@@ -583,8 +698,9 @@ mod tests {
             assert!(put_item(t, &o, "n", &item("a"), 2)?.is_empty());
             assert!(put_item(t, &o, "n", &item("b"), 2)?.is_empty());
             assert_eq!(put_item(t, &o, "n", &item("c"), 2)?, ["a"]);
-            assert_eq!(fill(t, &o, "n", "c")?, (2, true));
-            assert_eq!(fill(t, &o, "n", "a")?, (2, false));
+            assert_eq!(fill(t, &o, "n", "c", i64::MIN)?, (2, true));
+            assert_eq!(fill(t, &o, "n", "a", i64::MIN)?, (2, false));
+            assert_eq!(fill(t, &o, "n", "c", 1)?, (0, true), "expired items don't count");
             let cfg = NodeConfig { max_items: 1, ..NodeConfig::default() };
             assert_eq!(configure(t, &o, "n", &cfg)?, ["b"]);
             Ok(())
@@ -601,12 +717,121 @@ mod tests {
                 put_item(t, &o, "n", &item(id), 10)?;
             }
             let one = item("a").xml.len();
-            let (got, total) = items_within(t, &o, "n", None, one * 2)?;
-            assert_eq!((got.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), total), (vec!["c", "d"], 4));
-            let (got, total) = items_within(t, &o, "n", Some(3), 1)?;
-            assert_eq!((got.len(), got[0].id.as_str(), total), (1, "d", 3));
+            let ids_of = |p: &Page| p.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+            let p = page(t, &o, "n", &Cursor::Newest, None, one * 2, i64::MIN)?.unwrap();
+            assert_eq!((ids_of(&p), p.count, p.index), (vec!["d".to_string(), "c".into()], 4, 0));
+            let p = page(t, &o, "n", &Cursor::Newest, Some(3), 1, i64::MIN)?.unwrap();
+            assert_eq!(ids_of(&p), ["d"]);
             let ids: Vec<String> = ["b", "zz", "a", "c"].iter().map(|s| s.to_string()).collect();
-            assert_eq!(items_by_id(t, &o, "n", &ids, one * 2)?.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+            assert_eq!(items_by_id(t, &o, "n", &ids, one * 2, i64::MIN)?.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn nodes_made_under_the_old_defaults_get_the_new_ones() {
+        use super::super::config::{SendLast, AVATAR_DATA_ITEMS};
+        static BEFORE: Migration = Migration { module: "pep", steps: MIGRATION.steps.split_at(2).0 };
+        let db = Db::memory().unwrap();
+        db.write_blocking(|t| {
+            t.execute_batch("CREATE TABLE accounts (host TEXT NOT NULL, user TEXT NOT NULL, PRIMARY KEY (host, user)); INSERT INTO accounts VALUES ('h', 'u');")
+        })
+        .unwrap();
+        db.migrate(&[&BEFORE]).unwrap();
+        let o = Owner { host: "h".into(), user: "u".into() };
+        let old_legacy = NodeConfig { send_last: SendLast::Never, ..defaults_for("storage:bookmarks") };
+        db.write_blocking(|t| {
+            create(t, &o, "storage:bookmarks", &old_legacy)?;
+            create(t, &o, "urn:xmpp:avatar:data", &NodeConfig { max_items: 1, ..NodeConfig::default() })?;
+            create(t, &o, "urn:example:avatar-like", &NodeConfig { max_items: 1, ..NodeConfig::default() })?;
+            create(t, &o, "urn:example:tune", &NodeConfig { send_last: SendLast::Never, ..NodeConfig::default() })?;
+            Ok(())
+        })
+        .unwrap();
+        db.migrate(&[&MIGRATION]).unwrap();
+        db.write_blocking(|t| {
+            assert_eq!(node(t, &o, "storage:bookmarks")?.unwrap(), defaults_for("storage:bookmarks"));
+            assert_eq!(node(t, &o, "urn:xmpp:avatar:data")?.unwrap().max_items, AVATAR_DATA_ITEMS);
+            assert_eq!(node(t, &o, "urn:example:avatar-like")?.unwrap().max_items, 1);
+            assert_eq!(node(t, &o, "urn:example:tune")?.unwrap().send_last, SendLast::Never);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn pages_go_older_before_and_newer_after() {
+        let (db, o) = db();
+        db.write_blocking(|t| {
+            create(t, &o, "n", &NodeConfig::default())?;
+            for id in ["a", "b", "c", "d", "e"] {
+                put_item(t, &o, "n", &item(id), 10)?;
+            }
+            let get = |cur: Cursor, max| page(t, &o, "n", &cur, max, usize::MAX, i64::MIN);
+            let ids_of = |p: &Page| p.items.iter().map(|i| i.id.as_str()).collect::<String>();
+            let p = get(Cursor::Newest, Some(2))?.unwrap();
+            assert_eq!((ids_of(&p), p.count, p.index), ("ed".into(), 5, 0));
+            let p = get(Cursor::Before("d".into()), Some(2))?.unwrap();
+            assert_eq!((ids_of(&p), p.index), ("cb".into(), 2));
+            let p = get(Cursor::Before("a".into()), Some(2))?.unwrap();
+            assert!(p.items.is_empty());
+            let p = get(Cursor::After("b".into()), Some(2))?.unwrap();
+            assert_eq!((ids_of(&p), p.index), ("cd".into(), 2));
+            let p = get(Cursor::Newest, Some(0))?.unwrap();
+            assert_eq!((p.items.len(), p.count), (0, 5));
+            assert!(get(Cursor::After("zz".into()), None)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn expired_items_are_hidden_then_swept() {
+        let (db, o) = db();
+        db.write_blocking(|t| {
+            let cfg = NodeConfig { item_expire: Some(60), max_items: 10, ..NodeConfig::default() };
+            create(t, &o, "stories", &cfg)?;
+            create(t, &o, "keep", &NodeConfig { max_items: 10, ..NodeConfig::default() })?;
+            let now = quark_core::time::now_ms();
+            put_item(t, &o, "stories", &Item { updated: now - 61_000, ..item("old") }, 10)?;
+            put_item(t, &o, "stories", &Item { updated: now, ..item("new") }, 10)?;
+            put_item(t, &o, "keep", &Item { updated: 0, ..item("ancient") }, 10)?;
+            let since = cfg.live_after(now);
+            let p = page(t, &o, "stories", &Cursor::Newest, None, usize::MAX, since)?.unwrap();
+            assert_eq!((p.items.len(), p.count), (1, 1));
+            assert!(page(t, &o, "stories", &Cursor::Before("old".into()), None, usize::MAX, since)?.is_none());
+            assert_eq!(item_ids(t, &o, "stories", since)?, ["new"]);
+            assert!(items_by_id(t, &o, "stories", &["old".to_string()], usize::MAX, since)?.is_empty());
+            assert!(last_items(t, &o, &["stories".to_string()], "x@y")?.iter().all(|(_, _, _, i)| i.id == "new"));
+            assert_eq!(delete_expired(t, now, 100)?, 1);
+            assert_eq!(delete_expired(t, now, 100)?, 0);
+            assert_eq!(item_ids(t, &o, "keep", i64::MIN)?, ["ancient"]);
+            let plan: Vec<String> = t
+                .prepare("EXPLAIN QUERY PLAN SELECT 1 FROM pep_nodes n INDEXED BY pep_nodes_expiring WHERE json_extract(n.config, '$.item_expire') IS NOT NULL")?
+                .query_map([], |r| r.get(3))?
+                .collect::<Result<_, _>>()?;
+            assert!(plan.iter().any(|p| p.contains("pep_nodes_expiring")), "{plan:?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn items_others_published_are_counted_apart() {
+        let (db, o) = db();
+        db.write_blocking(|t| {
+            create(t, &o, "n", &NodeConfig { max_items: 10, ..NodeConfig::default() })?;
+            let by = |id: &str, p: Option<&str>| Item { publisher: p.map(String::from), ..item(id) };
+            put_item(t, &o, "n", &by("mine", Some("u@h")), 10)?;
+            put_item(t, &o, "n", &by("server", None), 10)?;
+            put_item(t, &o, "n", &by("c1", Some("x@y")), 10)?;
+            put_item(t, &o, "n", &by("c2", Some("x@y")), 10)?;
+            assert_eq!(published_by(t, &o, "n", "x@y")?, 2);
+            assert_eq!(others_usage(t, &o)?, 2 * item("c1").xml.len() as i64);
+            assert_eq!(publisher_of(t, &o, "n", "c1")?, Some(Some("x@y".into())));
+            assert_eq!(publisher_of(t, &o, "n", "server")?, Some(None));
+            assert_eq!(publisher_of(t, &o, "n", "zz")?, None);
             Ok(())
         })
         .unwrap();

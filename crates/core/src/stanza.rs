@@ -253,9 +253,21 @@ pub fn jid_attr(el: &Element, k: &str) -> Result<Option<Jid>, StanzaError> {
     }
 }
 
-/// An error reply to `el`: `from` and `to` swapped, the original payload dropped for IQs.
+/// An error reply to `el`: `from` and `to` swapped, with the request's payload echoed for IQs
+/// (RFC 6120 §8.3.1 allows it, and some clients match errors to requests by it).
 /// Returns None for stanzas that must never be answered with an error (errors, IQ results).
 pub fn error_reply(el: &Element, err: &StanzaError) -> Option<Element> {
+    reply_with_error(el, err, true)
+}
+
+/// [`error_reply`] without the IQ's payload echoed (RFC 6120 §8.3.1 allows either). For
+/// requests where a client could take the echoed request for an answer, as Dino does with a
+/// pubsub `<items/>` request (an empty node).
+pub fn error_reply_bare(el: &Element, err: &StanzaError) -> Option<Element> {
+    reply_with_error(el, err, false)
+}
+
+fn reply_with_error(el: &Element, err: &StanzaError, echo: bool) -> Option<Element> {
     if el.attr("type") == Some("error") || (el.name() == "iq" && el.attr("type") == Some("result")) {
         return None;
     }
@@ -268,7 +280,7 @@ pub fn error_reply(el: &Element, err: &StanzaError) -> Option<Element> {
         for c in el.children().filter(|c| c.name() == "body" || c.name() == "thread") {
             r.append(c.clone());
         }
-    } else if let Some(p) = el.first_child() {
+    } else if let Some(p) = el.first_child().filter(|_| echo) {
         r.append(p.clone());
     }
     r.append(err.to_element());
@@ -322,5 +334,18 @@ mod tests {
         let e = StanzaError::from_stanza(&r).unwrap();
         assert_eq!(e.condition, Condition::ServiceUnavailable);
         assert!(error_reply(&r, &StanzaError::bad_request()).is_none());
+    }
+
+    #[test]
+    fn error_replies_echo_the_payload_unless_asked_not_to() {
+        let iq = Element::parse("<iq xmlns='jabber:client' type='get' id='x' from='a@b/c' to='b'><q xmlns='u'/></iq>").unwrap();
+        let echoed = error_reply(&iq, &StanzaError::internal()).unwrap();
+        assert!(echoed.has_child("q", "u"));
+        let bare = error_reply_bare(&iq, &StanzaError::internal()).unwrap();
+        assert!(!bare.has_child("q", "u"));
+        assert_eq!((bare.attr("id"), bare.attr("to")), (Some("x"), Some("a@b/c")));
+        assert_eq!(StanzaError::from_stanza(&bare).map(|e| e.condition), Some(Condition::InternalServerError));
+        let msg = Element::parse("<message xmlns='jabber:client' from='a@b/c' to='d@e'><body>hi</body></message>").unwrap();
+        assert!(error_reply_bare(&msg, &StanzaError::service_unavailable()).unwrap().has_child("body", ns::CLIENT));
     }
 }

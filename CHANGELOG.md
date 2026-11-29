@@ -60,6 +60,27 @@
   destroyed after 10 minutes, with their history.
 - Locked rooms never hold history, and posting into one through the admin API is refused.
 
+### Personal eventing (PEP)
+
+- Legacy bookmarks (`storage:bookmarks`) reach the owner's devices when they come online, so
+  Beagle IM and Siskin see and autojoin their rooms. A legacy publish now merges into the
+  XEP-0402 bookmarks instead of replacing them: a room it leaves out is only removed when the
+  publishing device had seen the current list, so a stale one-room document no longer deletes
+  every other bookmark.
+- Nodes can be configured with `pubsub#publish_model` `open` or `subscribers`, so others can
+  comment on Movim posts. Others may retract only their own items, at most 64 items each per node,
+  and everything others publish stays under a quarter of the account's storage. Private, key,
+  avatar and bookmark nodes never take others' items. An account may have up to 2048 nodes.
+- Item retrieval supports RSM paging (`max`, `after`, `before`, newest first), wherever `<set>`
+  appears in the request, and `pubsub#rsm` is advertised. Plain requests still list oldest first.
+- Full microblog and comment nodes drop their oldest post instead of refusing a new one; the
+  account storage quota answers `policy-violation` instead of `resource-constraint`, which Movim
+  retried forever.
+- `urn:xmpp:avatar:data` keeps 4 items, so apps publishing two image formats don't lose the
+  first.
+- `pubsub#item_expire` is honoured (Movim stories), between a minute and a year.
+- Errors to `items` requests no longer echo the request, except `item-not-found`.
+
 ## 0.4.0 - 2026-11-28
 
 ### Updates
