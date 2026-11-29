@@ -65,6 +65,8 @@ pub struct Options {
     pub certs: Vec<(String, String, String)>,
     /// Extra TOML lines inside `[listen]` (e.g. `https = ["127.0.0.1:0"]`).
     pub listen_extra: String,
+    /// SRV answers for the DNS self-check instead of DNS, set before anything starts.
+    pub dns: Option<Arc<dyn quark::dnscheck::SrvLookup>>,
 }
 
 impl TestServer {
@@ -96,6 +98,9 @@ impl TestServer {
         std::fs::write(&path, &text)?;
         let cfg = quark::run::load_config(&path)?;
         let srv = quark::run::build(cfg)?;
+        if let Some(l) = o.dns {
+            quark::dnscheck::set_lookup(&srv, l);
+        }
         if let Some(s) = o.settings {
             srv.set_settings(&domain, s).await.map_err(|e| anyhow!(e))?;
         }

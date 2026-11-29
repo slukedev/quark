@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -116,6 +116,13 @@ pub(crate) fn peer(conn: &Conn, headers: &HeaderMap) -> Peer {
     let direct = conn.peer.ip().to_canonical();
     let own_tls = conn.tls.is_some();
     if !conn.peer_is_proxy() {
+        if is_private(direct) && forwarded(headers) && UNTRUSTED.lock().first_time(direct, Instant::now()) {
+            tracing::warn!(
+                "A request came through a proxy at {direct} that isn't in http.trusted_proxies; its X-Forwarded-* headers are ignored. \
+                 If that's your TLS proxy, add its address there; behind Docker, that's the proxy's address on a network shared \
+                 with Quark, not the gateway."
+            );
+        }
         return Peer { ip: direct, secure: own_tls, proxied: false };
     }
     let forwarded: Vec<IpAddr> = headers
@@ -135,6 +142,48 @@ pub(crate) fn peer(conn: &Conn, headers: &HeaderMap) -> Peer {
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
     let proxied = ip.is_some() || headers.contains_key("x-forwarded-proto");
     Peer { ip: ip.unwrap_or(direct), secure: own_tls || proto_https, proxied }
+}
+
+/// Untrusted proxies already warned about, process wide.
+static UNTRUSTED: Mutex<UntrustedProxies> = Mutex::new(UntrustedProxies::new());
+
+/// Which untrusted private addresses sending forwarding headers were already logged: each one
+/// once, at most [`UntrustedProxies::CAP`] remembered (the oldest forgotten first), and at most
+/// [`UntrustedProxies::PER_HOUR`] warnings an hour, so a network full of addresses (an IPv6
+/// /64) can't flood the log or grow the list.
+struct UntrustedProxies {
+    seen: std::collections::VecDeque<IpAddr>,
+    window: Option<Instant>,
+    in_window: u32,
+}
+
+impl UntrustedProxies {
+    const CAP: usize = 64;
+    const PER_HOUR: u32 = 10;
+
+    const fn new() -> UntrustedProxies {
+        UntrustedProxies { seen: std::collections::VecDeque::new(), window: None, in_window: 0 }
+    }
+
+    /// Whether `ip` should be warned about now; remembers it if so.
+    fn first_time(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if self.seen.contains(&ip) {
+            return false;
+        }
+        if self.window.is_none_or(|w| now.duration_since(w) >= Duration::from_secs(3600)) {
+            self.window = Some(now);
+            self.in_window = 0;
+        }
+        if self.in_window >= Self::PER_HOUR {
+            return false;
+        }
+        self.in_window += 1;
+        if self.seen.len() >= Self::CAP {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(ip);
+        true
+    }
 }
 
 /// Whether a request carries any header a reverse proxy adds.
@@ -755,6 +804,40 @@ mod tests {
         assert!(n.begin("2001:db8:0:1:ffff::1".parse().unwrap()).is_none());
         assert!(n.begin("2001:db8:0:2::1".parse().unwrap()).is_some());
         drop(held);
+    }
+
+    #[test]
+    fn untrusted_proxies_are_warned_about_once_each_and_rarely() {
+        let t0 = Instant::now();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut u = UntrustedProxies::new();
+        assert!(u.first_time(ip("172.19.0.1"), t0));
+        assert!(!u.first_time(ip("172.19.0.1"), t0), "once per address");
+        // At most PER_HOUR new addresses an hour.
+        let more: Vec<bool> = (2..20).map(|i| u.first_time(ip(&format!("10.0.0.{i}")), t0)).collect();
+        assert_eq!(more.iter().filter(|w| **w).count() as u32, UntrustedProxies::PER_HOUR - 1);
+        assert!(u.first_time(ip("10.0.0.30"), t0 + Duration::from_secs(3600)), "a new hour");
+        // The memory is capped.
+        let mut u = UntrustedProxies::new();
+        for i in 0..200u16 {
+            u.first_time(IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, i)), t0 + Duration::from_secs(3600 * u64::from(i)));
+        }
+        assert_eq!(u.seen.len(), UntrustedProxies::CAP);
+    }
+
+    #[test]
+    fn only_private_untrusted_peers_with_forwarding_headers_are_noted() {
+        // Uses the process-wide list: addresses no other test uses.
+        let fwd = headers(&[("x-forwarded-proto", "https")]);
+        let seen = |ip: &str| UNTRUSTED.lock().seen.contains(&ip.parse().unwrap());
+        peer(&conn("203.0.113.77"), &fwd);
+        assert!(!seen("203.0.113.77"), "the internet sends these all the time");
+        peer(&conn("172.31.77.1"), &headers(&[]));
+        assert!(!seen("172.31.77.1"), "no forwarding headers");
+        peer(&conn_via("172.31.77.2", &cidrs(&["172.31.77.0/24"])), &fwd);
+        assert!(!seen("172.31.77.2"), "trusted");
+        peer(&conn("172.31.77.3"), &headers(&[("forwarded", "for=192.0.2.60;proto=https")]));
+        assert!(seen("172.31.77.3"));
     }
 
     #[test]

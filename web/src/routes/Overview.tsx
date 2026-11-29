@@ -36,6 +36,10 @@ function FindingRow({ f, snap, update }: { f: Finding; snap: Snapshot; update: U
       text = `${f.host} uses a self-signed certificate, so apps warn people.`;
       action = <CopyButton text={snap.certDir} label="Copy folder" size="sm" />;
       break;
+    case "dns-record":
+      text = f.message;
+      action = <CopyButton text={f.zone} label="Copy record" size="sm" />;
+      break;
     case "relay-down":
       text = "The call relay isn't running, so calls between networks fail.";
       action = (
@@ -48,6 +52,10 @@ function FindingRow({ f, snap, update }: { f: Finding; snap: Snapshot; update: U
   const hint = f.kind.startsWith("cert") ? (
     <span className={s.hint}>
       New certificates in <code>{snap.certDir}</code> load by themselves.
+    </span>
+  ) : f.kind === "dns-record" ? (
+    <span className={s.hint}>
+      <code>{f.zone}</code>
     </span>
   ) : null;
   return (
@@ -107,6 +115,15 @@ function Certificate({ host, now }: { host: HostSnapshot; now: number }) {
   const days = daysLeft(tls.notAfter, now);
   const state = tls.notAfter <= now ? "fault" : days < 14 ? "attention" : "ok";
   return <StateLine state={state} label={`${tls.issuer ?? "Valid"}, until ${date(tls.notAfter)}`} />;
+}
+
+function DnsState({ host }: { host: HostSnapshot }) {
+  const dns = host.dns;
+  if (!dns || dns.status === "skipped") return <StateLine state="off" label="Not checked for this domain" />;
+  const warnings = dns.problems.filter((p) => p.severity === "warning").length;
+  if (warnings > 0) return <StateLine state="attention" label={`${plural(warnings, "record")} to fix`} />;
+  if (dns.status === "unchecked") return <StateLine state="unknown" label={dns.checkedAt === null ? "Not checked yet" : "Couldn't check"} />;
+  return <StateLine state="ok" label="Match the ports" />;
 }
 
 function PushServerState({ host }: { host: HostSnapshot }) {
@@ -243,6 +260,12 @@ export default function Overview() {
               <dt>Certificate</dt>
               <dd>
                 <Certificate host={host} now={now} />
+              </dd>
+            </div>
+            <div>
+              <dt>DNS records</dt>
+              <dd>
+                <DnsState host={host} />
               </dd>
             </div>
             <div>

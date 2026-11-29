@@ -228,6 +228,73 @@ async fn the_snapshot_shows_accounts_devices_and_invites() -> anyhow::Result<()>
     }
     assert_eq!(modules.len(), modules.iter().collect::<std::collections::HashSet<_>>().len(), "listed twice: {modules:?}");
     assert_eq!(h["requireEncryption"], true);
+    // quark.test has no public DNS to check.
+    quark::dnscheck::check_now(&s.srv).await;
+    let snap = admin_ok(&s, json!({ "cmd": "snapshot" })).await;
+    assert_eq!(snap["hosts"][0]["dns"]["status"], "skipped");
+    Ok(())
+}
+
+/// A container publishing 5322/5323/5369 (docs/config.md) whose DNS only has the old client
+/// record: the snapshot says which records to create, and federation off drops the server ones.
+#[tokio::test]
+async fn the_snapshot_shows_srv_records_that_dont_match_the_public_ports() -> anyhow::Result<()> {
+    use quark::s2s::dns::{Srv, Target};
+    const D: &str = "chat.dnscheck.org";
+    let old = Srv { priority: 0, weight: 5, target: Target { host: D.into(), port: 5222, direct_tls: false } };
+    let answers = quark::dnscheck::FixedAnswers([(format!("_xmpp-client._tcp.{D}."), Ok(Some(vec![old])))].into());
+    let s = TestServer::start_with(Options {
+        domain: Some(D.into()),
+        extra_config: "[public]\nc2s_port = 5322\nc2s_tls_port = 5323\ns2s_port = 5369\n".into(),
+        dns: Some(std::sync::Arc::new(answers)),
+        ..Default::default()
+    })
+    .await?;
+    quark::dnscheck::check_now(&s.srv).await;
+    let dns = admin_ok(&s, json!({ "cmd": "snapshot" })).await["hosts"][0]["dns"].clone();
+    assert_eq!(dns["status"], "warning", "{dns}");
+    assert!(dns["checkedAt"].is_i64());
+    // The test server's s2s_tls listener is off, so that record isn't asked for.
+    assert_eq!(dns["ports"], json!({ "c2s": 5322, "c2sTls": 5323, "s2s": 5369, "s2sTls": null }));
+    let problems = dns["problems"].as_array().cloned().unwrap_or_default();
+    let summary: Vec<(String, String, String)> = problems
+        .iter()
+        .map(|p| {
+            (
+                p["service"].as_str().unwrap_or("").into(),
+                p["kind"].as_str().unwrap_or("").into(),
+                p["severity"].as_str().unwrap_or("").into(),
+            )
+        })
+        .collect();
+    let owned = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    assert_eq!(
+        summary,
+        [
+            owned("_xmpp-client._tcp", "wrong-port", "warning"),
+            owned("_xmpps-client._tcp", "missing", "info"),
+            owned("_xmpp-server._tcp", "missing", "warning")
+        ]
+    );
+    assert_eq!(problems[0]["found"], json!([5222]));
+    assert_eq!(
+        problems[0]["record"],
+        json!({ "name": format!("_xmpp-client._tcp.{D}"), "priority": 0, "weight": 5, "port": 5322, "target": D })
+    );
+    assert_eq!(problems[2]["zone"], format!("_xmpp-server._tcp.{D}. 3600 IN SRV 0 5 5369 {D}."));
+
+    s.set_settings(|st| st.federation = false).await?;
+    quark::dnscheck::check_now(&s.srv).await;
+    let dns = admin_ok(&s, json!({ "cmd": "snapshot" })).await["hosts"][0]["dns"].clone();
+    let services: Vec<&str> =
+        dns["problems"].as_array().map(|p| p.iter().filter_map(|p| p["service"].as_str()).collect()).unwrap_or_default();
+    assert_eq!(services, ["_xmpp-client._tcp", "_xmpps-client._tcp"], "no server records without federation");
+
+    // A reload with the right public port clears the warning.
+    s.change_config(|c| c.public.c2s_port = Some(5222))?;
+    quark::dnscheck::check_now(&s.srv).await;
+    let dns = admin_ok(&s, json!({ "cmd": "snapshot" })).await["hosts"][0]["dns"].clone();
+    assert_eq!(dns["status"], "ok", "{dns}");
     Ok(())
 }
 

@@ -436,7 +436,7 @@ impl Negotiation {
         if !t.secure() && !t.can_starttls() && self.srv.config().tls.require_c2s {
             return Err(Some(StreamError::with_text(
                 "policy-violation",
-                "This server only accepts encrypted connections: use https:// or wss:// (behind a TLS proxy that sets X-Forwarded-Proto).",
+                "This server only accepts encrypted connections: use https:// or wss://. Behind a TLS proxy, the proxy must set X-Forwarded-Proto and its address must be in http.trusted_proxies.",
             )));
         }
         self.host = Some(host.clone());

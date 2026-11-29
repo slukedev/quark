@@ -86,6 +86,7 @@ async fn host(srv: &Arc<Server>, h: &Arc<Host>) -> Value {
         "modules": modules(srv, h),
         "requireEncryption": srv.config().tls.require_c2s,
         "tls": srv.certs.info(&h.domain),
+        "dns": crate::dnscheck::status(srv, &h.domain),
     })
 }
 

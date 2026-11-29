@@ -7,6 +7,7 @@ pub mod c2s;
 pub mod config;
 pub mod dashboard;
 pub mod db;
+pub mod dnscheck;
 pub mod http;
 pub mod modules;
 pub mod proxy;

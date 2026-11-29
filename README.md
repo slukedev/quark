@@ -79,6 +79,11 @@ Point DNS (and ideally the SRV records `_xmpp-client._tcp`, `_xmpps-client._tcp`
 `_xmpp-server._tcp`) at the box, and a TLS proxy such as Caddy at port 5280 for web chat, uploads
 and invite pages.
 
+Publishing other ports than 5222, 5223 and 5269 (`-p 5322:5222`) needs SRV records, since apps and
+servers otherwise try the standard ports. Tell Quark the published ports with
+`QUARK_PUBLIC_C2S_PORT` and friends and it checks the records and says what to add; see
+[Public ports and SRV records](docs/config.md#public-ports-and-srv-records).
+
 ### Updates
 
 Quark updates itself, in the image too (it keeps updates on the `quark-data` volume). In the

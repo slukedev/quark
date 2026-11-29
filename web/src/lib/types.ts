@@ -91,6 +91,34 @@ export interface Tls {
   issuer: string | null;
 }
 
+/** An SRV record to create (RFC 6120 §3.2, XEP-0368). */
+export interface DnsRecord {
+  name: string;
+  priority: number;
+  weight: number;
+  port: number;
+  target: string;
+}
+
+export interface DnsProblem {
+  service: string;
+  kind: "missing" | "wrong-port" | "not-offered";
+  severity: "warning" | "info";
+  message: string;
+  found: number[];
+  record: DnsRecord;
+  zone: string;
+}
+
+/** The SRV self-check: the domain's records against the ports Quark is reached at. */
+export interface Dns {
+  status: "ok" | "warning" | "unchecked" | "skipped";
+  checkedAt: number | null;
+  problems: DnsProblem[];
+  unchecked: { service: string; reason: string }[];
+  ports: { c2s: number | null; c2sTls: number | null; s2s: number | null; s2sTls: number | null };
+}
+
 export interface HostSnapshot {
   host: string;
   settings: Settings;
@@ -106,6 +134,7 @@ export interface HostSnapshot {
   modules: string[];
   requireEncryption: boolean;
   tls: Tls | null;
+  dns?: Dns;
 }
 
 export interface Snapshot {

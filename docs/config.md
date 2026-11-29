@@ -31,6 +31,8 @@ seeds them for a domain Quark hasn't seen before.
 | `QUARK_WEB_DIST` | At build time: the dashboard UI to embed, instead of `web/dist`. |
 | `QUARK_PUSH_GATEWAY_SECRET` | Overrides `push_gateway.secret`, so it can come from a secret store. |
 | `QUARK_TURN_EXTERNAL_IP` | Overrides `turn.external_ip`: the public IP the call relay advertises. Needed in Docker and behind NAT. |
+| `QUARK_TRUSTED_PROXIES` | Comma-separated IPs or networks that replace `http.trusted_proxies` (not added to it), e.g. `172.20.0.5` or `172.20.0.0/16`. Empty means no change. |
+| `QUARK_PUBLIC_C2S_PORT`, `QUARK_PUBLIC_C2S_TLS_PORT`, `QUARK_PUBLIC_S2S_PORT`, `QUARK_PUBLIC_S2S_TLS_PORT` | Override the `[public]` ports: where a container's listeners are published, when that isn't 5222, 5223, 5269 and 5270 (see [Public ports and SRV records](#public-ports-and-srv-records)). |
 
 ## Reference
 
@@ -80,6 +82,12 @@ trusted_proxies = ["127.0.0.0/8", "::1"]  # reverse proxies whose X-Forwarded-Fo
 metrics = true                            # /metrics for loopback, or private clients through a trusted proxy (see below)
 metrics_token = "long-random-string"      # optional: /metrics then needs "Authorization: Bearer <token>", from anywhere
 strip_photo_metadata = false              # strip EXIF/GPS from JPEG uploads (breaks shared file hashes; see below)
+
+[public]                      # ports the listeners are published at, for the SRV self-check (see below)
+c2s_port = 5322               # each defaults to the port of the first address in its [listen] list
+c2s_tls_port = 5323
+s2s_port = 5369
+s2s_tls_port = 5370
 
 [dashboard]                   # docs/dashboard.md
 enabled = true
@@ -186,6 +194,57 @@ never read for a header, so no one else can claim an address. A connection from 
 network without a header (a health check from the proxy's host) keeps its own address; a broken
 header drops it. Version 1 (text) headers aren't read.
 
+### Public ports and SRV records
+
+Apps find a server by looking up `_xmpp-client._tcp.<domain>`, and other servers by
+`_xmpp-server._tcp.<domain>`. Without a record they try the domain itself on port 5222 or 5269
+(RFC 6120 §3.2). Direct TLS (`_xmpps-client._tcp`, `_xmpps-server._tcp`, XEP-0368) has no such
+fallback: without a record, direct TLS just isn't used. So a container that publishes its
+listeners on other ports (`-p 5322:5222`) needs SRV records, or apps and servers won't find it.
+
+`[public]` says where each listener is reached from outside, and `QUARK_PUBLIC_C2S_PORT`,
+`QUARK_PUBLIC_C2S_TLS_PORT`, `QUARK_PUBLIC_S2S_PORT` and `QUARK_PUBLIC_S2S_TLS_PORT` override it.
+Each port defaults to the one the first address in the matching `[listen]` list uses, and a
+listener whose list is empty has none. Ports must be between 1 and 65535.
+
+Quark checks each domain's four SRV records against those ports: in the background at start,
+every hour, and after a `reload` or a settings change. Server records aren't checked for a
+domain with federation off, nor any records for domains without public DNS (IP addresses,
+`localhost`, `*.test`, `*.example`, `*.local`, `*.internal`, `*.home.arpa`, names without a dot).
+It finds:
+
+- a STARTTLS port other than 5222 or 5269 without a record: a warning, since apps and servers
+  try the standard port and miss this one;
+- records that name none of the public port, standard or not: a warning;
+- a STARTTLS record with the target `.` (service not offered) while the listener is on: a
+  warning;
+- no direct TLS record, or one with the target `.`: information only.
+
+Each problem comes with the record to create: priority 0, weight 5, the public port, and as
+target the host the existing record names, or the domain when there is none. A
+lookup that fails (SERVFAIL, a timeout) counts as "couldn't check", never as missing. Warnings
+are logged when the result changes, with the record, and show in the dashboard's overview and
+the admin snapshot's `dns` field ([admin-api.md](admin-api.md#snapshot)).
+
+For a compose file that publishes `5322:5222`, `5323:5223` and `5369:5269` for
+`chat.example.com`, the records are:
+
+| Name | TTL | Type | Priority | Weight | Port | Target |
+|---|---|---|---|---|---|---|
+| `_xmpp-client._tcp.chat.example.com.` | 3600 | SRV | 0 | 5 | 5322 | `chat.example.com.` |
+| `_xmpps-client._tcp.chat.example.com.` | 3600 | SRV | 0 | 5 | 5323 | `chat.example.com.` |
+| `_xmpp-server._tcp.chat.example.com.` | 3600 | SRV | 0 | 5 | 5369 | `chat.example.com.` |
+
+```
+_xmpp-client._tcp.chat.example.com.  3600 IN SRV 0 5 5322 chat.example.com.
+_xmpps-client._tcp.chat.example.com. 3600 IN SRV 0 5 5323 chat.example.com.
+_xmpp-server._tcp.chat.example.com.  3600 IN SRV 0 5 5369 chat.example.com.
+```
+
+with `QUARK_PUBLIC_C2S_PORT=5322`, `QUARK_PUBLIC_C2S_TLS_PORT=5323` and
+`QUARK_PUBLIC_S2S_PORT=5369` set on the container (Gluon sets them for you). If you also publish
+`listen.s2s_tls`, add `_xmpps-server._tcp` the same way.
+
 ### Federation and private addresses
 
 Whoever runs a domain's DNS decides where this server connects when it delivers to that domain
@@ -200,9 +259,49 @@ through `[s2s.routes]` or by listing their networks in `allow_networks`.
 `X-Forwarded-For` and `X-Forwarded-Proto` are only believed from addresses in
 `trusted_proxies`, by default loopback alone; from anyone else they are ignored, since any client
 could send them. A proxy on another machine or container must be listed, e.g.
-`trusted_proxies = ["172.17.0.0/16"]` for nginx or Caddy in Docker. Being on a private network
+`trusted_proxies = ["172.20.0.5"]` for nginx or Caddy in Docker (its address on a network it
+shares with Quark, as below). Being on a private network
 doesn't make an address a proxy: under Docker every client reaches the server from the bridge
 address. The client address decides sign-in and sign-up limits, so list only your proxies.
+`QUARK_TRUSTED_PROXIES` replaces the list; while it's set it wins over the file, also after a
+`reload` or a `config.set` from the dashboard.
+
+A request with proxy headers (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`,
+`Forwarded`, `X-Real-IP`, `Via`) from a private, loopback or link-local address that isn't listed is logged as a
+warning, once per address (at most ten new addresses an hour), naming the address. Such
+headers from public addresses are ignored without a word: anyone can send them.
+
+Under Docker, put the proxy and Quark on one network, point the proxy at the container name,
+don't publish 5280, and trust only the proxy's address on that network (the network's own
+gateway, `.1`, is where published ports arrive from, so a whole-subnet entry would trust it too):
+
+```yaml
+services:
+  quark:
+    image: ghcr.io/slukedev/quark:0.4
+    networks: [web]
+    environment:
+      QUARK_DOMAIN: chat.example.com
+      QUARK_TRUSTED_PROXIES: 172.20.0.5      # Caddy's address on "web", not the whole network
+    ports: ["5222:5222", "5223:5223", "5269:5269"]   # no 5280: only Caddy reaches it
+  caddy:
+    image: caddy:2
+    networks:
+      web: { ipv4_address: 172.20.0.5 }
+    ports: ["80:80", "443:443"]
+    command: caddy reverse-proxy --from chat.example.com --to quark:5280   # the container name
+networks:
+  web:
+    ipam:
+      config: [{ subnet: 172.20.0.0/16 }]
+```
+
+> **Warning:** don't proxy through a port published on the host (`--to host.docker.internal:5280`
+> or the host's address) from a proxy on another network. Quark then sees the gateway of its own
+> Docker network (e.g. `172.19.0.1`), not the proxy, so web chat is refused as unencrypted.
+> Don't fix that by trusting the gateway: every connection to a published port arrives from it,
+> so anyone on the internet could then claim any address and say they used TLS. Share a network
+> instead and trust the proxy's address on it.
 
 Each address (or IPv6 /64) may have at most 512 web connections open; trusted proxies, which
 carry everyone's connections, aren't counted.

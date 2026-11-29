@@ -150,7 +150,7 @@ pub async fn targets(resolver: &TokioResolver, route: Option<&str>, domain: &str
 }
 
 /// One SRV lookup: the records, None when there are none, or why it failed.
-type SrvAnswer = Result<Option<Vec<Srv>>, String>;
+pub type SrvAnswer = Result<Option<Vec<Srv>>, String>;
 
 /// Combines the direct TLS and STARTTLS SRV answers. A lone "." target means that service isn't
 /// offered: for `_xmpp-server` the domain has no federation at all (RFC 6120 §3.2.1), but for
@@ -188,8 +188,13 @@ fn merge(domain: &str, tls: SrvAnswer, plain: SrvAnswer, rand: impl FnMut(u32) -
 }
 
 /// SRV records under `prefix` + `domain`; None when there are none.
-async fn srv(resolver: &TokioResolver, prefix: &str, domain: &str, direct_tls: bool) -> Result<Option<Vec<Srv>>, String> {
-    let name = format!("{prefix}{domain}.");
+async fn srv(resolver: &TokioResolver, prefix: &str, domain: &str, direct_tls: bool) -> SrvAnswer {
+    lookup_srv(resolver, &format!("{prefix}{domain}."), direct_tls).await
+}
+
+/// The SRV records at `name` (fully qualified); None when there are none (or no such name).
+/// Targets are lowercase without the final dot, except a lone "." (service not offered).
+pub async fn lookup_srv(resolver: &TokioResolver, name: &str, direct_tls: bool) -> SrvAnswer {
     match resolver.srv_lookup(name).await {
         Ok(l) => Ok(Some(
             l.answers()
