@@ -67,8 +67,11 @@ auth_timeout_secs = 60
 resume_secs = 600               # how long a dropped phone can resume its session
 max_queue = 10000               # stanzas queued for a slow client before it's cut off
 max_sessions_per_account = 64
-auth_failures_per_minute = 10   # per address
+max_unauthenticated = 2000      # client connections signing in at once (TCP, WebSocket and BOSH together)
+max_unauthenticated_per_ip = 64 # of those, from one address (IPv6: per /64); more are closed at once
+auth_failures_per_minute = 10   # per address; every wrong password counts, also one retried with another mechanism
 registrations_per_hour = 5      # per address (IPv6: per /64) for open sign-up; 4x for members' invites, 4x that in attempts
+trusted_networks = []           # shared addresses (Movim, Trillian, carrier-grade NAT), e.g. ["203.0.113.0/24"]; see below
 
 [tls]
 cert_dir = "/etc/quark/certs"   # <domain>.crt + <domain>.key, or <domain>/fullchain.pem + privkey.pem; reloaded on change
@@ -183,6 +186,26 @@ It all runs in the background: startup never waits for the CA. Renewal happens `
 before expiry, or once a third of the certificate's life is left if that's later, moved
 forward by a random part of a day. A failure is retried after 10 minutes, then 20, 40 and so on
 up to every 6 hours. Changes to `[acme]` apply on `reload`.
+
+### Sign-in limits and shared addresses
+
+Sign-in limits count per address (an IPv6 /64 is one address). `max_unauthenticated` caps the
+connections that haven't signed in yet, from everyone together, and `max_unauthenticated_per_ip`
+those from one address; a connection past either is closed before anything is read (the debug
+log says which limit it hit). After `auth_failures_per_minute` wrong passwords (or FAST tokens)
+from one address, everyone there waits a minute, right password or not
+(`temporary-auth-failure`). Every wrong password counts, and each connection gets at most 5
+tries. A client that retries one typo with every mechanism it has (Pidgin with Cyrus SASL tries
+up to three) uses up that many counts; that is the price of not letting later guesses on a
+connection go free. In-band sign-ups are limited by `registrations_per_hour`.
+
+Some clients put many people behind one address: every user of a Movim instance connects from
+the Movim host, Trillian's mobile and web apps from Cerulean's servers, and phones from a
+carrier-grade NAT. Listing those networks in `trusted_networks` (`["203.0.113.0/24",
+"2001:db8::/48"]`) makes failed sign-ins and sign-ups from there count per address and username,
+so one person's typos don't lock out the rest, and lifts the per-address cap on connections
+signing in (they still count toward `max_unauthenticated`). Only list networks you know: from
+them, guessing many accounts' passwords at once is only slowed per account.
 
 ### TCP proxies and the PROXY protocol
 

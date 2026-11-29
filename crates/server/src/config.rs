@@ -182,6 +182,19 @@ pub struct Limits {
     /// Accounts one address can register per hour (in-band registration).
     #[serde(default = "default_registrations")]
     pub registrations_per_hour: u32,
+    /// Networks many people connect from at once (a Movim instance, a Trillian relay, a
+    /// carrier-grade NAT), as `"203.0.113.0/24"`. From these, failed sign-ins and sign-ups count
+    /// per address and username, and the per-address cap on connections signing in doesn't
+    /// apply (they still count toward `max_unauthenticated`).
+    #[serde(default)]
+    pub trusted_networks: Vec<crate::turn::Cidr>,
+}
+
+impl Limits {
+    /// Whether `ip` is on one of [`Limits::trusted_networks`].
+    pub fn trusted(&self, ip: Option<std::net::IpAddr>) -> bool {
+        ip.is_some_and(|ip| self.trusted_networks.iter().any(|n| n.contains(ip.to_canonical())))
+    }
 }
 
 impl Default for Limits {
@@ -199,6 +212,7 @@ impl Default for Limits {
             max_sessions_per_account: default_sessions(),
             auth_failures_per_minute: default_auth_failures(),
             registrations_per_hour: default_registrations(),
+            trusted_networks: Vec::new(),
         }
     }
 }
@@ -1135,6 +1149,21 @@ mod tests {
         let c = Config::parse("", Path::new("x")).unwrap();
         assert_eq!(c.listen.c2s[0].port(), 5222);
         assert!(c.tls.require_c2s);
+    }
+
+    #[test]
+    fn ipv4_mapped_networks_match_peers_wherever_networks_are_listed() {
+        let text = "[limits]\ntrusted_networks = [\"::ffff:203.0.113.0/120\"]\n[listen]\nproxy_protocol = [\"::ffff:10.0.0.0/104\"]\n[http]\ntrusted_proxies = [\"::ffff:127.0.0.1\"]\n";
+        let c = Config::parse(text, Path::new("x")).unwrap();
+        for peer in ["203.0.113.7", "::ffff:203.0.113.7"] {
+            assert!(c.limits.trusted(Some(peer.parse().unwrap())), "{peer}");
+        }
+        assert!(!c.limits.trusted(Some("198.51.100.1".parse().unwrap())));
+        assert!(crate::proxy::from_proxy(&c.listen.proxy_protocol, "[::ffff:10.9.8.7]:1234".parse().unwrap()));
+        assert!(crate::proxy::from_proxy(&c.listen.proxy_protocol, "10.9.8.7:1234".parse().unwrap()));
+        assert!(c.http.trusted_proxies[0].contains("127.0.0.1".parse().unwrap()));
+        let err = Config::parse("[limits]\ntrusted_networks = [\"::ffff:0:0/64\"]\n", Path::new("x")).unwrap_err().to_string();
+        assert!(err.contains("IPv4 network instead"), "{err}");
     }
 
     #[test]

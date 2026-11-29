@@ -403,6 +403,13 @@ async fn bad_token_requests_fail_before_authenticating() -> anyhow::Result<()> {
 async fn bind2_leaves_archived_offline_messages_to_the_archive() -> anyhow::Result<()> {
     let s = server().await?;
     s.add_user("carol", "password1").await?;
+    // A device that has been online before (and had its offline messages then), so it has a
+    // place in the archive to catch up from.
+    let ua = agent_id();
+    let (mut first, _) = sasl2_bind(&s, "alice", &ua, vec![], vec![]).await?;
+    first.send(&Element::new("presence", ns::CLIENT)).await?;
+    first.iq_get(Some(DOMAIN), Element::new("ping", ns::PING)).await?;
+    first.close().await?;
     // Alice's archive keeps nothing from carol.
     let mut a = s.login("alice", "password1").await?;
     let never = Element::new("never", ns::MAM).text_child("jid", ns::MAM, "carol@quark.test");
@@ -418,7 +425,7 @@ async fn bind2_leaves_archived_offline_messages_to_the_archive() -> anyhow::Resu
         c.iq_get(Some(DOMAIN), Element::new("ping", ns::PING)).await?;
     }
 
-    let (mut c, _) = sasl2_bind(&s, "alice", &agent_id(), vec![], vec![]).await?;
+    let (mut c, _) = sasl2_bind(&s, "alice", &ua, vec![], vec![]).await?;
     c.send(&Element::new("presence", ns::CLIENT)).await?;
     let got = drain(&mut c).await?;
     let bodies: Vec<String> = got.iter().filter_map(|m| m.child_text("body", ns::CLIENT)).collect();

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::ApiError;
-use crate::accounts::{AccountError, Imported, Role, ScramHash, StoredKeys, HASHES};
+use crate::accounts::{AccountError, Imported, Role, ScramCredentials, ScramHash, StoredKeys, HASHES};
 use crate::db::{params, DbError};
 use crate::modules::roster::{self, Subscription};
 use crate::server::{Host, Server};
@@ -86,15 +86,15 @@ async fn export_user(srv: &Arc<Server>, h: &Arc<Host>, user: &str) -> Result<Opt
         return Ok(None);
     };
     let mut el = Element::new("user", PIE).attr_set("name", user);
-    for (hash, pair) in HASHES.iter().zip(&keys.keys) {
-        let Some((stored, server)) = pair else { continue };
+    for (hash, c) in HASHES.iter().zip(&keys.keys) {
+        let Some(c) = c else { continue };
         el.append(
             Element::new("scram-credentials", SCRAM)
                 .attr_set("mechanism", hash.mechanism())
-                .text_child("iter-count", SCRAM, keys.iterations.to_string())
-                .text_child("salt", SCRAM, B64.encode(&keys.salt))
-                .text_child("server-key", SCRAM, B64.encode(server))
-                .text_child("stored-key", SCRAM, B64.encode(stored)),
+                .text_child("iter-count", SCRAM, c.iterations.to_string())
+                .text_child("salt", SCRAM, B64.encode(&c.salt))
+                .text_child("server-key", SCRAM, B64.encode(&c.server_key))
+                .text_child("stored-key", SCRAM, B64.encode(&c.stored_key)),
         );
     }
     el.append(
@@ -279,10 +279,12 @@ async fn import_user(srv: &Arc<Server>, h: &Arc<Host>, user: &str, el: &Element)
         }
         Err(why) => return Err(Skip(why)),
     };
-    if keys.keys[1].is_none() {
+    for (hash, _) in HASHES.iter().zip(&keys.keys).filter(|(_, k)| k.is_none()) {
         notes.push(format!(
-            "{jid} only has {} keys, so apps that use stronger sign-in fail until it signs in with its password once (PLAIN) or gets a new one.",
-            HASHES.iter().zip(&keys.keys).filter(|(_, k)| k.is_some()).map(|(h, _)| h.mechanism()).collect::<Vec<_>>().join(", "),
+            "{jid} has no {mech} keys, so apps that sign in only with {mech} ({apps}) are told the password is wrong until the \
+             person signs in once with their password another way: on the dashboard, or in an app that uses PLAIN. A new password also fixes it.",
+            mech = hash.mechanism(),
+            apps = apps_using(*hash),
         ));
     }
     let facts = el.get_child("account", QUARK);
@@ -334,12 +336,19 @@ async fn import_user(srv: &Arc<Server>, h: &Arc<Host>, user: &str, el: &Element)
     Ok(notes)
 }
 
-/// The SCRAM keys in `<scram-credentials/>` elements, all sharing one salt and iteration count
-/// (the strongest hash's; others with a different salt can't be kept). None when there are none.
+/// Well-known apps that sign in only with this hash's SCRAM mechanism, for import notes.
+fn apps_using(h: ScramHash) -> &'static str {
+    match h {
+        ScramHash::Sha1 => "Dino, Movim, Pidgin",
+        ScramHash::Sha256 => "Beagle IM, Siskin",
+        ScramHash::Sha512 => "Conversations, Monal, Kaidan",
+    }
+}
+
+/// The SCRAM keys in `<scram-credentials/>` elements, each hash with its own salt and iteration
+/// count (the first element for a hash counts). None when there are none.
 fn credentials(el: &Element) -> Result<Option<StoredKeys>, String> {
-    // (hash index, salt, iterations, StoredKey, ServerKey)
-    type Found = (usize, Vec<u8>, u32, Vec<u8>, Vec<u8>);
-    let mut found: Vec<Found> = Vec::new();
+    let mut keys: [Option<ScramCredentials>; 3] = Default::default();
     for c in el.children().filter(|c| c.is("scram-credentials", SCRAM)) {
         let mech = c.attr("mechanism").unwrap_or_default().to_ascii_uppercase();
         let Some(i) = HASHES.iter().position(|h| h.mechanism() == mech) else { continue };
@@ -354,18 +363,9 @@ fn credentials(el: &Element) -> Result<Option<StoredKeys>, String> {
         if !crate::accounts::IMPORT_ITERATIONS.contains(&iterations) {
             return Err(crate::accounts::iterations_refused(iterations));
         }
-        found.push((i, salt, iterations, stored, server));
+        keys[i].get_or_insert(ScramCredentials { salt, iterations, stored_key: stored, server_key: server });
     }
-    // Strongest first: SHA-512, SHA-256, SHA-1.
-    found.sort_by_key(|f| std::cmp::Reverse(f.0));
-    let Some((_, salt, iterations, ..)) = found.first().cloned() else { return Ok(None) };
-    let mut keys: [Option<(Vec<u8>, Vec<u8>)>; 3] = Default::default();
-    for (i, s, it, stored, server) in found {
-        if s == salt && it == iterations && keys[i].is_none() {
-            keys[i] = Some((stored, server));
-        }
-    }
-    Ok(Some(StoredKeys { salt, iterations, keys }))
+    Ok(keys.iter().any(Option::is_some).then_some(StoredKeys { keys }))
 }
 
 fn key_len(h: ScramHash) -> usize {
@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_keys_that_share_the_strongest_salt() {
+    fn keeps_each_hash_with_its_own_salt() {
         let k = |m: &str, salt: &str, len: usize| {
             format!(
                 "<scram-credentials xmlns='{SCRAM}' mechanism='{m}'><iter-count>4096</iter-count><salt>{}</salt>\
@@ -509,12 +509,14 @@ mod tests {
         ))
         .unwrap();
         let got = credentials(&el).unwrap().unwrap();
-        assert_eq!(got.salt, b"s2");
-        assert!(got.keys[0].is_none() && got.keys[1].is_some() && got.keys[2].is_none());
+        let salt = |i: usize| got.keys[i].as_ref().map(|c| c.salt.clone());
+        assert_eq!((salt(0), salt(1), salt(2)), (Some(b"s1".to_vec()), Some(b"s2".to_vec()), None));
 
         let only_sha1 = Element::parse(&format!("<user xmlns='{PIE}' name='sam'>{}</user>", k("SCRAM-SHA-1", "s1", 20))).unwrap();
         let got = credentials(&only_sha1).unwrap().unwrap();
-        assert_eq!((got.iterations, got.keys[0].as_ref().map(|k| k.0.len())), (4096, Some(20)));
+        let c = got.keys[0].as_ref().unwrap();
+        assert_eq!((c.iterations, c.stored_key.len()), (4096, 20));
+        assert!(got.keys[1].is_none() && got.keys[2].is_none());
 
         let short = Element::parse(&format!("<user xmlns='{PIE}' name='sam'>{}</user>", k("SCRAM-SHA-256", "s1", 20))).unwrap();
         assert!(credentials(&short).is_err());
@@ -536,6 +538,6 @@ mod tests {
         assert!(k(4_000_000_000).is_err());
         assert!(k(1_000_001).is_err());
         assert!(k(999).is_err());
-        assert_eq!(k(1_000_000).unwrap().unwrap().iterations, 1_000_000);
+        assert_eq!(k(1_000_000).unwrap().unwrap().keys[1].as_ref().unwrap().iterations, 1_000_000);
     }
 }

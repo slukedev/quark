@@ -23,6 +23,31 @@
   with Quark and its proxy on a shared network.
 - Empty entries in `QUARK_PROXY_PROTOCOL` are ignored instead of failing the start.
 
+### Sign-in
+
+- After a SASL2 sign-in with Bind2, or an inline resume, the stream features list what the
+  modules offer (CSI, roster versioning, pre-approval), as XEP-0388 §2.6.1 asks; Conversations
+  and Monal now use CSI and roster versioning.
+- FAST offers `HT-SHA-256-EXPR` on TLS 1.3, so Conversations and Monal keep their tokens there.
+- `<sasl-channel-binding>` is only sent alongside a -PLUS mechanism; Monal took the list without
+  one on TLS 1.2 for an attack and disabled the account.
+- Carbons enabled inside Bind2 are confirmed in `<bound/>`.
+- A Bind2 device signing in for the first time gets the messages stored while nobody was online;
+  known devices keep catching up from the archive (XEP-0386 §3.2).
+- A `<resume/>` whose session ends during the handover gets `<failed/>` and can bind on the same
+  stream, inline in SASL2 too, instead of a dropped connection.
+- Imported accounts keep every hash's keys with their own salt (Prosody's SCRAM-SHA-1 is no longer
+  dropped), and the import notes say which apps a missing hash locks out until a dashboard
+  sign-in. SCRAM client-first messages with two usernames or nonces are refused.
+- New `limits.trusted_networks`: failed sign-ins and sign-ups from these networks (a Movim
+  instance, a Trillian relay, a carrier-grade NAT) count per address and username, and they skip
+  the per-address cap on connections signing in. Every wrong password counts, including each of
+  Pidgin's mechanism retries. `max_unauthenticated` and `max_unauthenticated_per_ip` are now
+  documented.
+- IPv4-mapped IPv6 networks (`::ffff:203.0.113.0/120`) in network lists are read as IPv4 and
+  match; before, they silently never matched.
+- A stream header without a version is answered without one before the refusal (RFC 6120 §4.7.5).
+
 ## 0.4.0 - 2026-11-28
 
 ### Updates

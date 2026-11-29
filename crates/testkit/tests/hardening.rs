@@ -194,6 +194,75 @@ async fn connections_signing_in_are_capped_per_address() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One SCRAM attempt on a fresh STARTTLS connection: the SASL failure condition, or None when
+/// it signed in.
+async fn sign_in_failure(s: &TestServer, user: &str, pw: &str) -> anyhow::Result<Option<String>> {
+    use crate::blind_common::{scram_attempt, tls_client, SaslEnd};
+    let mut c = tls_client(s).await?;
+    Ok(match scram_attempt(&mut c, "SCRAM-SHA-256", user, pw, None).await? {
+        SaslEnd::Success(_) => None,
+        end => Some(end.failure_condition().unwrap_or_else(|| format!("{end:?}"))),
+    })
+}
+
+#[tokio::test]
+async fn every_wrong_password_on_a_stream_counts() -> anyhow::Result<()> {
+    use crate::blind_common::{scram_attempt, tls_client};
+    let s =
+        TestServer::start_with(Options { extra_config: "[limits]\nauth_failures_per_minute = 3\n".into(), ..Default::default() }).await?;
+    s.add_user("alice", PW).await?;
+    // Pidgin with Cyrus SASL tries one wrong password with each mechanism on one stream; each
+    // try is a guess, or a guesser would get all of a stream's tries for the price of one.
+    let mut c = tls_client(&s).await?;
+    for m in ["SCRAM-SHA-512", "SCRAM-SHA-256", "SCRAM-SHA-1"] {
+        let end = scram_attempt(&mut c, m, "alice", "typo", None).await?;
+        assert_eq!(end.failure_condition().as_deref(), Some("not-authorized"), "{m}: {end:?}");
+    }
+    // Three now: the address waits, right password or not.
+    assert_eq!(sign_in_failure(&s, "alice", PW).await?.as_deref(), Some("temporary-auth-failure"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn from_a_trusted_network_every_name_tried_on_a_stream_counts() -> anyhow::Result<()> {
+    use crate::blind_common::{scram_attempt, tls_client};
+    let extra = "[limits]\nauth_failures_per_minute = 1\ntrusted_networks = [\"127.0.0.0/8\"]\n";
+    let s = TestServer::start_with(Options { extra_config: extra.into(), ..Default::default() }).await?;
+    s.add_user("alice", PW).await?;
+    s.add_user("bob", PW).await?;
+    let mut c = tls_client(&s).await?;
+    for u in ["alice", "bob"] {
+        let end = scram_attempt(&mut c, "SCRAM-SHA-256", u, "guess", None).await?;
+        assert_eq!(end.failure_condition().as_deref(), Some("not-authorized"), "{u}: {end:?}");
+    }
+    for u in ["alice", "bob"] {
+        assert_eq!(sign_in_failure(&s, u, PW).await?.as_deref(), Some("temporary-auth-failure"), "{u} waits");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn trusted_networks_count_failures_per_username_and_skip_the_address_cap() -> anyhow::Result<()> {
+    // A Movim instance, a Trillian relay or a carrier-grade NAT: everyone shares one address.
+    let extra = "[limits]\nauth_failures_per_minute = 2\nmax_unauthenticated_per_ip = 2\ntrusted_networks = [\"127.0.0.0/8\"]\n";
+    let s = TestServer::start_with(Options { extra_config: extra.into(), ..Default::default() }).await?;
+    s.add_user("alice", PW).await?;
+    s.add_user("bob", PW).await?;
+    for _ in 0..2 {
+        assert_eq!(sign_in_failure(&s, "alice", "guess").await?.as_deref(), Some("not-authorized"));
+    }
+    assert_eq!(sign_in_failure(&s, "alice", PW).await?.as_deref(), Some("temporary-auth-failure"), "alice waits");
+    assert_eq!(sign_in_failure(&s, "bob", PW).await?, None, "bob, behind the same address, doesn't");
+    // More connections signing in at once than one address may have elsewhere.
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        open.push(Client::connect(s.c2s(), s.domain()).await?);
+    }
+    let r = s.login("bob", PW).await?.iq_get(Some(s.domain()), Element::new("ping", ns::PING)).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn elements_before_signing_in_stay_small() -> anyhow::Result<()> {
     let s = TestServer::start().await?;

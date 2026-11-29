@@ -530,8 +530,12 @@ async fn register(srv: &Arc<Server>, host: &Arc<Host>, f: Fields, ip: Option<IpA
     // Sign-ups from one address: open ones, and with a member's invite (more of those). Admin
     // invites aren't limited. The attempt is logged before anything slow, so parallel sign-ups
     // can't all slip under the limit.
-    let ip_key = ip_key(ip);
-    let limit = srv.config().limits.registrations_per_hour;
+    // From a network many people share (a Movim instance signs everyone up from its own
+    // address), each username has the allowance instead: one name can still be retried only so
+    // often, and everyone else there can sign up meanwhile.
+    let cfg = srv.config();
+    let ip_key = if cfg.limits.trusted(ip) { format!("{} {user}", ip_key(ip)) } else { ip_key(ip) };
+    let limit = cfg.limits.registrations_per_hour;
     let allowance = match &invite {
         None => Some(limit),
         Some(s) if s.inviter.is_some() => Some(limit.saturating_mul(INVITED_FACTOR)),

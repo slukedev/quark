@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use quark_core::xml::{stream_header, StreamEvent, StreamReader, XmlError};
+use quark_core::xml::{stream_header, stream_header_unversioned, StreamEvent, StreamReader, XmlError};
 use quark_core::{ns, Element};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
@@ -83,6 +83,11 @@ pub trait Transport: Send {
     async fn send(&mut self, el: &Element) -> io::Result<()>;
     /// Sends our stream header (or WebSocket `<open/>`).
     async fn open(&mut self, from: &str, id: &str, to: Option<&str>) -> io::Result<()>;
+    /// [`Transport::open`] answering a header without a version (RFC 6120 §4.7.5), which only
+    /// a TCP stream header can lack.
+    async fn open_unversioned(&mut self, from: &str, id: &str, to: Option<&str>) -> io::Result<()> {
+        self.open(from, id, to).await
+    }
     async fn close(&mut self, err: Option<&StreamError>);
     /// The client will open a new stream on the same connection (after SASL).
     fn restart(&mut self);
@@ -310,6 +315,13 @@ impl Transport for TcpTransport {
     async fn open(&mut self, from: &str, id: &str, to: Option<&str>) -> io::Result<()> {
         let extra: &[(&str, &str)] = if self.stream_ns == ns::SERVER { &[("xmlns:db", ns::DIALBACK)] } else { &[] };
         let h = stream_header(self.stream_ns, Some(from), to, Some(id), extra);
+        let w = self.writer()?;
+        w.write_all(h.as_bytes()).await?;
+        w.flush().await
+    }
+
+    async fn open_unversioned(&mut self, from: &str, id: &str, to: Option<&str>) -> io::Result<()> {
+        let h = stream_header_unversioned(self.stream_ns, Some(from), to, Some(id));
         let w = self.writer()?;
         w.write_all(h.as_bytes()).await?;
         w.flush().await

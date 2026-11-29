@@ -17,7 +17,8 @@ use crate::db::{params, Db, DbError, Migration, OptionalExtension};
 
 pub static MIGRATION: Migration = Migration {
     module: "accounts",
-    steps: &["CREATE TABLE accounts (
+    steps: &[
+        "CREATE TABLE accounts (
         host TEXT NOT NULL,
         user TEXT NOT NULL,
         role TEXT NOT NULL DEFAULT 'member',
@@ -31,7 +32,17 @@ pub static MIGRATION: Migration = Migration {
         sha256_stored BLOB NOT NULL, sha256_server BLOB NOT NULL,
         sha512_stored BLOB NOT NULL, sha512_server BLOB NOT NULL,
         PRIMARY KEY (host, user)
-    ) WITHOUT ROWID"],
+    ) WITHOUT ROWID",
+        // A salt and iteration count per hash, for imported keys that came with their own
+        // (Prosody's SHA-1 keys next to another server's SHA-256 ones). NULL: the shared `salt`
+        // and `iterations`, which Quark's own keys always use.
+        "ALTER TABLE accounts ADD COLUMN sha1_salt BLOB;
+         ALTER TABLE accounts ADD COLUMN sha1_iterations INTEGER;
+         ALTER TABLE accounts ADD COLUMN sha256_salt BLOB;
+         ALTER TABLE accounts ADD COLUMN sha256_iterations INTEGER;
+         ALTER TABLE accounts ADD COLUMN sha512_salt BLOB;
+         ALTER TABLE accounts ADD COLUMN sha512_iterations INTEGER;",
+    ],
 };
 
 /// PBKDF2 rounds for new passwords. Clients cache the salted password, so this is paid once per
@@ -91,6 +102,15 @@ impl ScramHash {
         }
     }
 
+    /// The prefix of this hash's columns in `accounts`.
+    fn column(self) -> &'static str {
+        match self {
+            ScramHash::Sha1 => "sha1",
+            ScramHash::Sha256 => "sha256",
+            ScramHash::Sha512 => "sha512",
+        }
+    }
+
     pub fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
         macro_rules! mac {
             ($h:ty) => {{
@@ -130,7 +150,7 @@ impl ScramHash {
 }
 
 /// What SCRAM needs to check a client without the password.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScramCredentials {
     pub salt: Vec<u8>,
     pub iterations: u32,
@@ -166,18 +186,23 @@ struct Derived {
     keys: [(Vec<u8>, Vec<u8>); 3],
 }
 
+/// Sets keys freshly derived for every hash with one salt (`?3`) and count (`?4`), StoredKey and
+/// ServerKey from `?5` on in [`HASHES`] order; imported per-hash salts no longer apply.
+const NEW_KEYS: &str = "salt = ?3, iterations = ?4, sha1_stored = ?5, sha1_server = ?6, sha256_stored = ?7, sha256_server = ?8,
+    sha512_stored = ?9, sha512_server = ?10, sha1_salt = NULL, sha1_iterations = NULL, sha256_salt = NULL,
+    sha256_iterations = NULL, sha512_salt = NULL, sha512_iterations = NULL";
+
 /// The hashes every account has keys for, in column order.
 pub const HASHES: [ScramHash; 3] = [ScramHash::Sha1, ScramHash::Sha256, ScramHash::Sha512];
 
-/// An account's SCRAM keys as stored, for XEP-0227 export and import. One salt and iteration
-/// count serve every hash. A hash without keys (an import from a server that only kept SHA-1)
-/// can't be used to sign in; the first PLAIN sign-in or a new password fills them in.
+/// An account's SCRAM keys as stored, for XEP-0227 export and import. Each hash has its own
+/// salt and iteration count (imports may bring different ones; Quark's own keys share one). A
+/// hash without keys (an import from a server that only kept SHA-1) can't be used to sign in;
+/// the first password sign-in (PLAIN or the dashboard) or a new password fills them in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredKeys {
-    pub salt: Vec<u8>,
-    pub iterations: u32,
-    /// (StoredKey, ServerKey) for each of [`HASHES`], in that order.
-    pub keys: [Option<(Vec<u8>, Vec<u8>)>; 3],
+    /// The keys for each of [`HASHES`], in that order.
+    pub keys: [Option<ScramCredentials>; 3],
 }
 
 /// Facts about an account an import carries over.
@@ -193,7 +218,11 @@ pub struct Imported {
 /// password people already use). Slow: call it on a blocking thread.
 pub fn keys_for(password: &str) -> StoredKeys {
     let d = derive(password);
-    StoredKeys { salt: d.salt, iterations: ITERATIONS, keys: d.keys.map(Some) }
+    StoredKeys {
+        keys: d.keys.map(|(stored_key, server_key)| {
+            Some(ScramCredentials { salt: d.salt.clone(), iterations: ITERATIONS, stored_key, server_key })
+        }),
+    }
 }
 
 fn derive(password: &str) -> Derived {
@@ -432,47 +461,23 @@ impl Accounts {
             .await
     }
 
-    pub async fn scram(&self, host: &str, user: &str, hash: ScramHash) -> Result<Option<(ScramCredentials, bool)>, DbError> {
+    /// The keys for `hash` and whether the account is on: None when there's no such account,
+    /// `Some((None, _))` when it has no keys for this hash (an import).
+    pub async fn scram(&self, host: &str, user: &str, hash: ScramHash) -> Result<Option<(Option<ScramCredentials>, bool)>, DbError> {
         let (h, u) = (host.to_string(), user.to_string());
-        let cols = match hash {
-            ScramHash::Sha1 => "sha1_stored, sha1_server",
-            ScramHash::Sha256 => "sha256_stored, sha256_server",
-            ScramHash::Sha512 => "sha512_stored, sha512_server",
-        };
-        let sql = format!("SELECT salt, iterations, {cols}, enabled FROM accounts WHERE host = ?1 AND user = ?2");
-        self.db
-            .read(move |c| {
-                c.query_row(&sql, params![h, u], |r| {
-                    Ok((
-                        ScramCredentials { salt: r.get(0)?, iterations: r.get(1)?, stored_key: r.get(2)?, server_key: r.get(3)? },
-                        r.get::<_, bool>(4)?,
-                    ))
-                })
-                .optional()
-                // No keys for this hash (an import): sign-in goes the way of an unknown account.
-                .map(|o| o.filter(|(c, _)| !c.stored_key.is_empty()))
-            })
-            .await
+        let sql = format!("SELECT {}, enabled FROM accounts WHERE host = ?1 AND user = ?2", key_columns(hash));
+        self.db.read(move |c| c.query_row(&sql, params![h, u], |r| Ok((credentials(r, 0)?, r.get::<_, bool>(4)?))).optional()).await
     }
 
     /// The stored keys and whether the account is on.
     async fn stored_keys(&self, host: &str, user: &str) -> Result<Option<(StoredKeys, bool)>, DbError> {
         let (h, u) = (host.to_string(), user.to_string());
+        let sql = format!("SELECT {}, enabled FROM accounts WHERE host = ?1 AND user = ?2", HASHES.map(key_columns).join(", "));
         self.db
             .read(move |c| {
-                c.query_row(
-                    "SELECT salt, iterations, sha1_stored, sha1_server, sha256_stored, sha256_server, sha512_stored, sha512_server, enabled
-                     FROM accounts WHERE host = ?1 AND user = ?2",
-                    params![h, u],
-                    |r| {
-                        let pair = |i: usize| -> rusqlite::Result<Option<(Vec<u8>, Vec<u8>)>> {
-                            let (st, sv): (Vec<u8>, Vec<u8>) = (r.get(i)?, r.get(i + 1)?);
-                            Ok((!st.is_empty() && !sv.is_empty()).then_some((st, sv)))
-                        };
-                        let keys = StoredKeys { salt: r.get(0)?, iterations: r.get(1)?, keys: [pair(2)?, pair(4)?, pair(6)?] };
-                        Ok((keys, r.get::<_, bool>(8)?))
-                    },
-                )
+                c.query_row(&sql, params![h, u], |r| {
+                    Ok((StoredKeys { keys: [credentials(r, 0)?, credentials(r, 4)?, credentials(r, 8)?] }, r.get::<_, bool>(12)?))
+                })
                 .optional()
             })
             .await
@@ -488,27 +493,59 @@ impl Accounts {
         if !valid_username(user) {
             return Err(AccountError::Invalid(format!("\"{user}\" isn't a username Quark can use.")));
         }
-        if k.salt.is_empty() || k.iterations == 0 || k.keys.iter().all(Option::is_none) {
+        // The strongest hash's salt and count fill the shared columns; every hash keeps its own.
+        let Some(strongest) = k.keys.iter().rev().flatten().next() else {
             return Err(AccountError::Invalid("The SCRAM keys are incomplete.".into()));
-        }
-        if !IMPORT_ITERATIONS.contains(&k.iterations) {
-            return Err(AccountError::Invalid(iterations_refused(k.iterations)));
+        };
+        for c in k.keys.iter().flatten() {
+            if c.salt.is_empty() || c.iterations == 0 || c.stored_key.is_empty() || c.server_key.is_empty() {
+                return Err(AccountError::Invalid("The SCRAM keys are incomplete.".into()));
+            }
+            if !IMPORT_ITERATIONS.contains(&c.iterations) {
+                return Err(AccountError::Invalid(iterations_refused(c.iterations)));
+            }
         }
         let (host, user) = (host.to_string(), user.to_string());
         let jid = format!("{user}@{host}");
         let now = quark_core::time::now_ms();
         let created = a.created.filter(|&t| t > 0).unwrap_or(now);
-        let [k1, k256, k512] = k.keys.clone().map(Option::unwrap_or_default);
-        let (salt, iterations, role, enabled) = (k.salt.clone(), k.iterations, a.role, a.enabled);
+        let (salt, iterations, role, enabled) = (strongest.salt.clone(), strongest.iterations, a.role, a.enabled);
+        // A hash without keys stores empty ones (the columns can't be NULL) and no salt.
+        let [k1, k256, k512] = k.keys.clone().map(|c| match c {
+            Some(c) => (Some(c.salt), Some(c.iterations), c.stored_key, c.server_key),
+            None => (None, None, Vec::new(), Vec::new()),
+        });
         let known = self.known.clone();
         let inserted = self
             .db
             .write(move |t| {
                 let n = t.execute(
                     "INSERT INTO accounts (host, user, role, enabled, created, password_changed, salt, iterations,
-                        sha1_stored, sha1_server, sha256_stored, sha256_server, sha512_stored, sha512_server)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) ON CONFLICT DO NOTHING",
-                    params![host, user, role.as_str(), enabled, created, now, salt, iterations, k1.0, k1.1, k256.0, k256.1, k512.0, k512.1],
+                        sha1_salt, sha1_iterations, sha1_stored, sha1_server, sha256_salt, sha256_iterations, sha256_stored, sha256_server,
+                        sha512_salt, sha512_iterations, sha512_stored, sha512_server)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20) ON CONFLICT DO NOTHING",
+                    params![
+                        host,
+                        user,
+                        role.as_str(),
+                        enabled,
+                        created,
+                        now,
+                        salt,
+                        iterations,
+                        k1.0,
+                        k1.1,
+                        k1.2,
+                        k1.3,
+                        k256.0,
+                        k256.1,
+                        k256.2,
+                        k256.3,
+                        k512.0,
+                        k512.1,
+                        k512.2,
+                        k512.3
+                    ],
                 )?;
                 if n > 0 {
                     known.lock().insert(&host, &user);
@@ -530,8 +567,7 @@ impl Accounts {
         self.db
             .write(move |t| {
                 t.execute(
-                    "UPDATE accounts SET salt = ?3, iterations = ?4, sha1_stored = ?5, sha1_server = ?6, sha256_stored = ?7, sha256_server = ?8,
-                        sha512_stored = ?9, sha512_server = ?10 WHERE host = ?1 AND user = ?2",
+                    &format!("UPDATE accounts SET {NEW_KEYS} WHERE host = ?1 AND user = ?2"),
                     params![h, u, d.salt, ITERATIONS, d.keys[0].0, d.keys[0].1, d.keys[1].0, d.keys[1].1, d.keys[2].0, d.keys[2].1],
                 )
             })
@@ -540,8 +576,8 @@ impl Accounts {
     }
 
     /// Checks a password (PLAIN, in-band password change). Constant time in the comparison.
-    /// Imported accounts may have only some hashes' keys: the strongest common one present is
-    /// checked, and a match fills in the rest.
+    /// Imported accounts may have only some hashes' keys: one present is checked (SHA-256 first,
+    /// with its own salt), and a match fills in the rest.
     /// False for a disabled account, whatever the password.
     pub async fn verify_password(&self, host: &str, user: &str, password: &str) -> Result<bool, DbError> {
         Ok(self.password_state(host, user, password).await? == Some(true))
@@ -554,23 +590,20 @@ impl Accounts {
         let Some((k, enabled)) = self.stored_keys(host, user).await? else {
             return Ok(None);
         };
-        let Some((h, stored_key, server_key)) =
-            [1, 2, 0].into_iter().find_map(|i| k.keys[i].as_ref().map(|(st, sv)| (HASHES[i], st.clone(), sv.clone())))
-        else {
+        let Some((h, c)) = [1, 2, 0].into_iter().find_map(|i| k.keys[i].clone().map(|c| (HASHES[i], c))) else {
             return Ok(None);
         };
         // Keys stored before imports were checked could carry any count; hashing an absurd one
         // would hold a slot for as long as it takes, so such a password can only be reset.
-        if k.iterations > *IMPORT_ITERATIONS.end() {
-            tracing::warn!(%host, %user, iterations = k.iterations, "refusing a password check with too many hashing rounds; reset the password");
+        if c.iterations > *IMPORT_ITERATIONS.end() {
+            tracing::warn!(%host, %user, iterations = c.iterations, "refusing a password check with too many hashing rounds; reset the password");
             return Ok(None);
         }
         let pw = password.to_string();
-        let (salt, iterations) = (k.salt.clone(), k.iterations);
         let ok = self
             .hashing(move || {
-                let (stored, server) = h.keys(&h.salted_password(saslprep(&pw).as_bytes(), &salt, iterations));
-                bool::from(stored.ct_eq(&stored_key) & server.ct_eq(&server_key))
+                let (stored, server) = h.keys(&h.salted_password(saslprep(&pw).as_bytes(), &c.salt, c.iterations));
+                bool::from(stored.ct_eq(&c.stored_key) & server.ct_eq(&c.server_key))
             })
             .await?;
         if ok && k.keys.iter().any(Option::is_none) {
@@ -605,8 +638,7 @@ impl Accounts {
             .db
             .write(move |t| {
                 t.execute(
-                    "UPDATE accounts SET salt = ?3, iterations = ?4, sha1_stored = ?5, sha1_server = ?6, sha256_stored = ?7, sha256_server = ?8,
-                        sha512_stored = ?9, sha512_server = ?10, password_changed = ?11 WHERE host = ?1 AND user = ?2",
+                    &format!("UPDATE accounts SET {NEW_KEYS}, password_changed = ?11 WHERE host = ?1 AND user = ?2"),
                     params![h, u, d.salt, ITERATIONS, d.keys[0].0, d.keys[0].1, d.keys[1].0, d.keys[1].1, d.keys[2].0, d.keys[2].1, now],
                 )
             })
@@ -661,6 +693,20 @@ impl Accounts {
             })
             .await
     }
+}
+
+/// The four columns [`credentials`] reads for `hash`: its own salt and iteration count, else the
+/// shared ones.
+fn key_columns(hash: ScramHash) -> String {
+    let c = hash.column();
+    format!("COALESCE({c}_salt, salt), COALESCE({c}_iterations, iterations), {c}_stored, {c}_server")
+}
+
+/// One hash's keys from [`key_columns`] starting at `i`; None when there are none (an import
+/// stores empty keys for a hash it didn't bring).
+fn credentials(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<ScramCredentials>> {
+    let c = ScramCredentials { salt: r.get(i)?, iterations: r.get(i + 1)?, stored_key: r.get(i + 2)?, server_key: r.get(i + 3)? };
+    Ok((!c.stored_key.is_empty() && !c.server_key.is_empty()).then_some(c))
 }
 
 fn row_info(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountInfo> {
@@ -756,8 +802,8 @@ mod tests {
         a.create_with_keys("a.test", "kim", &k, &facts).await.unwrap();
         let info = a.info("a.test", "kim").await.unwrap().unwrap();
         assert_eq!((info.role, info.created), (Role::Admin, 1_000));
-        assert!(a.scram("a.test", "kim", ScramHash::Sha256).await.unwrap().is_none());
-        assert!(a.scram("a.test", "kim", ScramHash::Sha1).await.unwrap().is_some());
+        assert!(a.scram("a.test", "kim", ScramHash::Sha256).await.unwrap().is_some_and(|(c, _)| c.is_none()));
+        assert!(a.scram("a.test", "kim", ScramHash::Sha1).await.unwrap().is_some_and(|(c, _)| c.is_some()));
         assert!(!a.verify_password("a.test", "kim", "wrong pw").await.unwrap());
         assert!(a.verify_password("a.test", "kim", "old pw").await.unwrap());
         assert!(a.keys("a.test", "kim").await.unwrap().unwrap().keys.iter().all(Option::is_some));
@@ -766,16 +812,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn imported_keys_keep_a_salt_and_count_per_hash() {
+        let a = accounts().await;
+        // SHA-1 keys with their own salt and count (Prosody), SHA-256 ones from elsewhere.
+        let sha1 = |pw: &str| {
+            let (salt, iterations) = (b"prosody-salt".to_vec(), 4096);
+            let (stored_key, server_key) = ScramHash::Sha1.keys(&ScramHash::Sha1.salted_password(pw.as_bytes(), &salt, iterations));
+            ScramCredentials { salt, iterations, stored_key, server_key }
+        };
+        let mut k = keys_for("old pw");
+        k.keys[0] = Some(sha1("old pw"));
+        k.keys[2] = None;
+        let facts = Imported { role: Role::Member, enabled: true, created: None };
+        a.create_with_keys("a.test", "kim", &k, &facts).await.unwrap();
+        assert_eq!(a.keys("a.test", "kim").await.unwrap().unwrap(), k, "exported as imported");
+        let c1 = a.scram("a.test", "kim", ScramHash::Sha1).await.unwrap().unwrap().0.unwrap();
+        assert_eq!((c1.salt, c1.iterations), (b"prosody-salt".to_vec(), 4096));
+        let c256 = a.scram("a.test", "kim", ScramHash::Sha256).await.unwrap().unwrap().0.unwrap();
+        assert_eq!(c256, *k.keys[1].as_ref().unwrap());
+        assert!(matches!(a.scram("a.test", "kim", ScramHash::Sha512).await.unwrap(), Some((None, true))), "the account, without keys");
+        assert!(a.scram("a.test", "nobody", ScramHash::Sha512).await.unwrap().is_none());
+        // A password sign-in fills in SHA-512, and every hash then shares a new salt.
+        assert!(a.verify_password("a.test", "kim", "old pw").await.unwrap());
+        let now = a.keys("a.test", "kim").await.unwrap().unwrap();
+        let salts: HashSet<_> = now.keys.iter().map(|c| c.as_ref().unwrap().salt.clone()).collect();
+        assert_eq!(salts.len(), 1);
+        assert_eq!(now.keys[0].as_ref().unwrap().iterations, ITERATIONS);
+    }
+
+    #[tokio::test]
+    async fn accounts_from_before_per_hash_salts_still_sign_in() {
+        let db = Db::memory().unwrap();
+        let first = Migration { module: "accounts", steps: &MIGRATION.steps[..1] };
+        db.migrate(&[&first]).unwrap();
+        Accounts::new(db.clone()).create("a.test", "sam", "correct horse", Role::Member).await.unwrap();
+        db.migrate(&[&MIGRATION]).unwrap();
+        let a = Accounts::new(db);
+        assert!(a.verify_password("a.test", "sam", "correct horse").await.unwrap());
+        for h in HASHES {
+            let (c, enabled) = a.scram("a.test", "sam", h).await.unwrap().unwrap();
+            assert!(enabled && c.is_some_and(|c| c.iterations == ITERATIONS && c.salt.len() == 16), "{h:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn absurd_iteration_counts_are_refused_on_import_and_never_hashed() {
         let a = accounts().await;
         let facts = Imported { role: Role::Member, enabled: true, created: None };
         let mut k = keys_for("old pw");
-        k.iterations = 4_000_000_000;
+        k.keys[0].as_mut().unwrap().iterations = 4_000_000_000;
         assert!(matches!(a.create_with_keys("a.test", "kim", &k, &facts).await, Err(AccountError::Invalid(_))));
         // One stored before imports were checked: a PLAIN check refuses it instead of hashing.
-        k.iterations = 1_000;
+        k.keys[0].as_mut().unwrap().iterations = 1_000;
         a.create_with_keys("a.test", "kim", &k, &facts).await.unwrap();
-        a.db.write(|t| t.execute("UPDATE accounts SET iterations = 4000000000 WHERE user = 'kim'", [])).await.unwrap();
+        a.db.write(|t| t.execute("UPDATE accounts SET sha256_iterations = 4000000000 WHERE user = 'kim'", [])).await.unwrap();
         let check = a.password_state("a.test", "kim", "old pw");
         let r = tokio::time::timeout(std::time::Duration::from_secs(5), check).await.expect("answered without hashing");
         assert_eq!(r.unwrap(), None);

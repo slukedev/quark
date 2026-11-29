@@ -24,8 +24,12 @@ pub struct SessionInfo {
     pub transport: &'static str,
     /// The client's software, from SASL2 `<user-agent>` or the resource.
     pub client: Option<String>,
-    /// Bound with Bind2 (XEP-0386): the client catches up from the archive.
+    /// Bound with Bind2 (XEP-0386) from a device the account has seen before: the client
+    /// catches up from the archive.
     pub bind2: bool,
+    /// The SASL2 user-agent id a Bind2 session signed in with, noted as seen once its offline
+    /// messages are handled ([`crate::modules::offline::flush`]).
+    pub device: Option<String>,
 }
 
 /// What other parts of the server need to know about a session right now.

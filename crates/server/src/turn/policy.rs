@@ -56,6 +56,18 @@ impl FromStr for Cidr {
             Some(p) => p.trim().parse::<u8>().ok().filter(|p| *p <= max).ok_or_else(bad)?,
             None => max,
         };
+        // Peers are checked as IPv4 when they're IPv4-mapped IPv6 (`::ffff:203.0.113.7`), so
+        // such a network is kept as the IPv4 one it spells, or it could never match.
+        if let IpAddr::V6(v6) = addr {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                if prefix < 96 {
+                    return Err(format!(
+                        "\"{s}\" covers more than IPv4-mapped addresses (::ffff:0:0/96). Write the IPv4 network instead, like 203.0.113.0/24."
+                    ));
+                }
+                return Ok(Cidr { addr: IpAddr::V4(v4), prefix: prefix - 96 });
+            }
+        }
         Ok(Cidr { addr, prefix })
     }
 }
@@ -264,5 +276,34 @@ mod tests {
         let all: Cidr = "0.0.0.0/0".parse().unwrap();
         assert!(all.contains(ip("1.2.3.4")));
         assert!(!all.contains(ip("::1")));
+    }
+
+    #[test]
+    fn ipv4_mapped_networks_are_kept_as_ipv4() {
+        let c: Cidr = "::ffff:203.0.113.0/120".parse().unwrap();
+        assert_eq!(c, Cidr::v4([203, 0, 113, 0], 24));
+        assert_eq!(c.to_string(), "203.0.113.0/24");
+        assert_eq!("::ffff:10.1.2.3".parse::<Cidr>().unwrap(), Cidr::v4([10, 1, 2, 3], 32));
+        assert_eq!("::ffff:0.0.0.0/96".parse::<Cidr>().unwrap(), Cidr::v4([0, 0, 0, 0], 0));
+        // Matches the peers every user of a network checks, which are canonical first.
+        for peer in ["203.0.113.7", "::ffff:203.0.113.7"] {
+            assert!(c.contains(ip(peer).to_canonical()), "{peer}");
+        }
+        assert!(!c.contains(ip("203.0.114.1")));
+        let err = "::ffff:203.0.113.0/80".parse::<Cidr>().unwrap_err();
+        assert!(err.contains("IPv4 network instead"), "{err}");
+        // Other IPv6 networks are left alone.
+        assert_eq!("2001:db8::/32".parse::<Cidr>().unwrap().to_string(), "2001:db8::/32");
+        assert_eq!("::/0".parse::<Cidr>().unwrap().to_string(), "::/0");
+    }
+
+    #[test]
+    fn ipv4_mapped_networks_work_in_peer_lists() {
+        let p = policy(|c| {
+            c.allow = vec!["::ffff:192.168.7.0/120".parse().unwrap()];
+            c.deny = vec!["::ffff:8.8.0.0/112".parse().unwrap()];
+        });
+        assert!(p.allows(ip("192.168.7.9")) && p.allows(ip("::ffff:192.168.7.9")));
+        assert!(!p.allows(ip("8.8.8.8")) && !p.allows(ip("::ffff:8.8.8.8")));
     }
 }

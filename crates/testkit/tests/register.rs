@@ -210,6 +210,26 @@ async fn failed_sign_ups_count_against_the_address() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn sign_ups_from_trusted_networks_count_per_username() -> anyhow::Result<()> {
+    // Every user of a Movim instance signs up from its address.
+    let extra = "[limits]\nregistrations_per_hour = 1\ntrusted_networks = [\"127.0.0.0/8\"]\n";
+    let s = TestServer::start_with(Options { extra_config: extra.into(), ..Default::default() }).await?;
+    s.set_settings(|st| st.sign_up = SignUp::Open).await?;
+    s.add_user("taken", "password-1").await?;
+    let mut c = unauthenticated(&s).await?;
+    for u in ["m1", "m2", "m3"] {
+        assert_eq!(c.iq_set(None, register_query(u, "password-1")).await?.attr("type"), Some("result"), "{u}");
+    }
+    // One name tried over and over still runs out of attempts.
+    for _ in 0..4 {
+        assert_eq!(condition(&c.iq_set(None, register_query("taken", "password-1")).await?), "conflict");
+    }
+    assert_eq!(condition(&c.iq_set(None, register_query("taken", "password-1")).await?), "policy-violation");
+    assert_eq!(c.iq_set(None, register_query("m4", "password-1")).await?.attr("type"), Some("result"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn parallel_sign_ups_cant_beat_the_limit() -> anyhow::Result<()> {
     let s = TestServer::start_with(Options { extra_config: "[limits]\nregistrations_per_hour = 1\n".into(), ..Default::default() }).await?;
     s.set_settings(|st| st.sign_up = SignUp::Open).await?;
