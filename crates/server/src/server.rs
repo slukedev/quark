@@ -211,6 +211,7 @@ impl Server {
         *self.config.write() = Arc::new(config);
         self.load_hosts()?;
         crate::acme::wake(self);
+        crate::dnscheck::wake(self);
         Ok(())
     }
 

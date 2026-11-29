@@ -258,7 +258,7 @@ async fn secret(srv: &Arc<Server>, cfg: &Config) -> anyhow::Result<Vec<u8>> {
 
 /// The system's DNS servers, with short timeouts: a message shouldn't wait long on a dead
 /// resolver. Falls back to public resolvers when the system config can't be read.
-fn resolver() -> anyhow::Result<TokioResolver> {
+pub(crate) fn resolver() -> anyhow::Result<TokioResolver> {
     use hickory_resolver::config::{ResolverConfig, GOOGLE};
     use hickory_resolver::net::runtime::TokioRuntimeProvider;
     let (config, mut opts) = match hickory_resolver::system_conf::read_system_conf() {

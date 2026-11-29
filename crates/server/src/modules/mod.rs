@@ -357,6 +357,7 @@ pub fn all() -> Vec<Arc<dyn Module>> {
         Arc::new(crate::http::Web),
         Arc::new(crate::dashboard::Dashboard),
         Arc::new(crate::acme::Acme),
+        Arc::new(crate::dnscheck::DnsCheck),
         // Archive before push, so notifications can carry the stanza id.
         Arc::new(mam::Mam),
         Arc::new(push::Push),

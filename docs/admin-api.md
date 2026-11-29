@@ -138,6 +138,25 @@ Cheap; use it as a liveness check.
     modules: string[],
     requireEncryption: boolean,
     tls: { selfSigned: boolean, notAfter: number | null, issuer: string | null } | null,
+    // The SRV self-check (docs/config.md#public-ports-and-srv-records). "skipped" for domains
+    // without public DNS; "unchecked" before the first check, or when a lookup failed and
+    // nothing else is wrong; "warning" when some app or server can't find a listener. Problems
+    // of severity "info" (no direct TLS record) don't change an "ok".
+    dns: {
+      status: "ok" | "warning" | "unchecked" | "skipped",
+      checkedAt: number | null,
+      problems: [{
+        service: "_xmpp-client._tcp" | "_xmpps-client._tcp" | "_xmpp-server._tcp" | "_xmpps-server._tcp",
+        kind: "missing" | "wrong-port" | "not-offered",
+        severity: "warning" | "info",
+        message: string,          // a plain sentence
+        found: number[],          // ports the existing records name (at most 16)
+        record: { name: string, priority: number, weight: number, port: number, target: string },  // to create
+        zone: string,             // the same as a zone file line
+      }],
+      unchecked: [{ service: string, reason: string }],  // lookups that failed
+      ports: { c2s: number | null, c2sTls: number | null, s2s: number | null, s2sTls: number | null },  // public ports
+    },
   }],
   turn: { builtIn: boolean, port: number, relayMin: number, relayMax: number, running: boolean },
   stats: { c2s: number, s2sIn: number, s2sOut: number, stanzasIn: number, stanzasOut: number },

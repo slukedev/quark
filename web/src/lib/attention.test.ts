@@ -43,6 +43,13 @@ describe("findings", () => {
     expect(list.find((f) => f.kind === "cert-expiring")).toMatchObject({ host: "a", days: 3 });
   });
 
+  it("lists each DNS record to fix, but not the merely informational ones", () => {
+    const problem = (service: string, severity: "warning" | "info") => ({ service, kind: "missing" as const, severity, message: `${service} needs a record.`, found: [], record: { name: `${service}.a`, priority: 0, weight: 5, port: 5322, target: "a" }, zone: `${service}.a. 3600 IN SRV 0 5 5322 a.` });
+    const h: HostSnapshot = { ...host("a", null), dns: { status: "warning", checkedAt: NOW, problems: [problem("_xmpp-client._tcp", "warning"), problem("_xmpps-client._tcp", "info")], unchecked: [], ports: { c2s: 5322, c2sTls: 5323, s2s: null, s2sTls: null } } };
+    const list = findings(snap([h]), null, NOW);
+    expect(list).toEqual([{ id: "dns-a-_xmpp-client._tcp", kind: "dns-record", severity: "attention", host: "a", message: "_xmpp-client._tcp needs a record.", zone: "_xmpp-client._tcp.a. 3600 IN SRV 0 5 5322 a." }]);
+  });
+
   it("doesn't call a stopped relay a problem when calls are off", () => {
     expect(findings(snap([host("a", null, false)], false), null, NOW)).toEqual([]);
   });

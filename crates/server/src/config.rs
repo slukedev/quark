@@ -40,6 +40,8 @@ pub struct Config {
     pub acme: AcmeSection,
     #[serde(default)]
     pub push_gateway: PushGatewaySection,
+    #[serde(default)]
+    pub public: PublicSection,
     /// Where this config was read from (not part of the file).
     #[serde(skip)]
     pub path: PathBuf,
@@ -113,6 +115,33 @@ impl Default for Listen {
             proxy_protocol: Vec::new(),
         }
     }
+}
+
+/// The ports people and other servers reach the listeners at, when they differ from the ones
+/// Quark listens on (a container publishing `5322:5222`). Only used to check the domain's SRV
+/// records (RFC 6120 §3.2, XEP-0368): each defaults to the port of the first address in the
+/// matching `[listen]` list.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicSection {
+    #[serde(default)]
+    pub c2s_port: Option<u16>,
+    #[serde(default)]
+    pub c2s_tls_port: Option<u16>,
+    #[serde(default)]
+    pub s2s_port: Option<u16>,
+    #[serde(default)]
+    pub s2s_tls_port: Option<u16>,
+}
+
+/// The public port of each listener, after `[public]` and the `[listen]` defaults. None when
+/// the listener is off (its list is empty) or listens on a random port (0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublicPorts {
+    pub c2s: Option<u16>,
+    pub c2s_tls: Option<u16>,
+    pub s2s: Option<u16>,
+    pub s2s_tls: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -922,6 +951,14 @@ impl Config {
             return Err(ConfigError::Invalid("acme.renew_days must be between 1 and 60.".into()));
         }
         self.push_gateway.normalize()?;
+        let p = &self.public;
+        for (key, port) in
+            [("c2s_port", p.c2s_port), ("c2s_tls_port", p.c2s_tls_port), ("s2s_port", p.s2s_port), ("s2s_tls_port", p.s2s_tls_port)]
+        {
+            if port == Some(0) {
+                return Err(ConfigError::Invalid(format!("public.{key} must be a port between 1 and 65535.")));
+            }
+        }
         if let Some(h) = &self.turn.udp_bind {
             let name = !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
             if !name && h.parse::<std::net::IpAddr>().is_err() {
@@ -943,6 +980,10 @@ impl Config {
     /// `QUARK_TURN_RELAY_MIN` and `QUARK_TURN_RELAY_MAX` move the relay, which must use the same
     /// port numbers inside and outside a container because it tells clients where to send.
     /// `QUARK_PUSH_GATEWAY_SECRET` sets `push_gateway.secret`, so it can live in a secret store.
+    /// `QUARK_TRUSTED_PROXIES` (comma separated IPs or networks) replaces `http.trusted_proxies`.
+    /// `QUARK_PUBLIC_C2S_PORT`, `QUARK_PUBLIC_C2S_TLS_PORT`, `QUARK_PUBLIC_S2S_PORT` and
+    /// `QUARK_PUBLIC_S2S_TLS_PORT` set the `[public]` ports, for a container that publishes the
+    /// listeners on other port numbers.
     pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
         let env = |k: &str| env(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         if let Some(dir) = env("QUARK_DATA_DIR") {
@@ -964,11 +1005,15 @@ impl Config {
         if let Some(url) = env("QUARK_PUBLIC_URL") {
             self.http.public_url = Some(url);
         }
+        let networks = |k: &str, list: String| -> Result<Vec<crate::turn::Cidr>, ConfigError> {
+            let entries = list.split(',').map(str::trim).filter(|n| !n.is_empty());
+            entries.map(|n| n.parse().map_err(|e| ConfigError::Invalid(format!("{k}: {e}")))).collect()
+        };
         if let Some(list) = env("QUARK_PROXY_PROTOCOL") {
-            self.listen.proxy_protocol = list
-                .split(',')
-                .map(|n| n.trim().parse().map_err(|e| ConfigError::Invalid(format!("QUARK_PROXY_PROTOCOL: {e}"))))
-                .collect::<Result<_, _>>()?;
+            self.listen.proxy_protocol = networks("QUARK_PROXY_PROTOCOL", list)?;
+        }
+        if let Some(list) = env("QUARK_TRUSTED_PROXIES") {
+            self.http.trusted_proxies = networks("QUARK_TRUSTED_PROXIES", list)?;
         }
         if let Some(host) = env("QUARK_TURN_UDP_BIND") {
             self.turn.udp_bind = Some(host);
@@ -1011,6 +1056,16 @@ impl Config {
         if let Some(p) = port("QUARK_TURN_RELAY_MAX")? {
             self.turn.relay_max = p;
         }
+        for (k, slot) in [
+            ("QUARK_PUBLIC_C2S_PORT", &mut self.public.c2s_port),
+            ("QUARK_PUBLIC_C2S_TLS_PORT", &mut self.public.c2s_tls_port),
+            ("QUARK_PUBLIC_S2S_PORT", &mut self.public.s2s_port),
+            ("QUARK_PUBLIC_S2S_TLS_PORT", &mut self.public.s2s_tls_port),
+        ] {
+            if let Some(p) = port(k)? {
+                *slot = Some(p);
+            }
+        }
         if let Some(domains) = env("QUARK_DOMAIN") {
             for d in domains.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let d = d.to_ascii_lowercase();
@@ -1031,6 +1086,19 @@ impl Config {
             }
         }
         self.normalize()
+    }
+
+    /// Where each listener is reached from outside: the `[public]` port, else the port of the
+    /// first address in its `[listen]` list.
+    pub fn public_ports(&self) -> PublicPorts {
+        let pick = |set: Option<u16>, addrs: &[SocketAddr]| addrs.first().and_then(|a| set.or(Some(a.port()))).filter(|p| *p > 0);
+        let (p, l) = (&self.public, &self.listen);
+        PublicPorts {
+            c2s: pick(p.c2s_port, &l.c2s),
+            c2s_tls: pick(p.c2s_tls_port, &l.c2s_tls),
+            s2s: pick(p.s2s_port, &l.s2s),
+            s2s_tls: pick(p.s2s_tls_port, &l.s2s_tls),
+        }
     }
 
     pub fn host(&self, domain: &str) -> Option<&HostConfig> {
@@ -1141,6 +1209,69 @@ mod tests {
         assert_eq!(c.turn.external_ip, Some("203.0.113.7".parse().unwrap()));
         let mut c = Config::parse("", Path::new("x")).unwrap();
         assert!(c.apply_env(|k| (k == "QUARK_TURN_EXTERNAL_IP").then(|| "turn.example".into())).is_err());
+    }
+
+    #[test]
+    fn public_ports_default_to_the_first_listener() {
+        let c = Config::parse("", Path::new("x")).unwrap();
+        assert_eq!(c.public_ports(), PublicPorts { c2s: Some(5222), c2s_tls: Some(5223), s2s: Some(5269), s2s_tls: Some(5270) });
+        let c = Config::parse(
+            "[public]\nc2s_port = 5322\ns2s_tls_port = 5371\n[listen]\nc2s = [\"[::]:5222\", \"0.0.0.0:6222\"]\nc2s_tls = [\"[::]:7223\"]\ns2s = []\ns2s_tls = []\n",
+            Path::new("x"),
+        )
+        .unwrap();
+        // A listener that's off has no public port, even with one set.
+        assert_eq!(c.public_ports(), PublicPorts { c2s: Some(5322), c2s_tls: Some(7223), s2s: None, s2s_tls: None });
+        // A random port (tests) can't be checked.
+        let c = Config::parse("[listen]\nc2s = [\"127.0.0.1:0\"]\n", Path::new("x")).unwrap();
+        assert_eq!(c.public_ports().c2s, None);
+        for bad in
+            ["[public]\nc2s_port = 0\n", "[public]\ns2s_port = 70000\n", "[public]\nc2s_port = \"5322\"\n", "[public]\nhttp_port = 1\n"]
+        {
+            assert!(Config::parse(bad, Path::new("x")).is_err(), "{bad}");
+        }
+        assert!(Config::parse("[public]\nc2s_port = 0\n", Path::new("x")).unwrap_err().to_string().contains("public.c2s_port"));
+    }
+
+    #[test]
+    fn env_sets_the_public_ports() {
+        let mut c = Config::parse("[public]\ns2s_tls_port = 5371\n", Path::new("x")).unwrap();
+        c.apply_env(|k| match k {
+            "QUARK_PUBLIC_C2S_PORT" => Some(" 5322 ".into()),
+            "QUARK_PUBLIC_C2S_TLS_PORT" => Some("5323".into()),
+            "QUARK_PUBLIC_S2S_PORT" => Some("5369".into()),
+            "QUARK_PUBLIC_S2S_TLS_PORT" => Some("".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(c.public_ports(), PublicPorts { c2s: Some(5322), c2s_tls: Some(5323), s2s: Some(5369), s2s_tls: Some(5371) });
+        for (k, v) in [
+            ("QUARK_PUBLIC_C2S_PORT", "0"),
+            ("QUARK_PUBLIC_S2S_PORT", "fivek"),
+            ("QUARK_PUBLIC_C2S_TLS_PORT", "65536"),
+            ("QUARK_PUBLIC_S2S_TLS_PORT", "-1"),
+        ] {
+            let mut c = Config::parse("", Path::new("x")).unwrap();
+            let e = c.apply_env(|x| (x == k).then(|| v.into())).unwrap_err().to_string();
+            assert!(e.contains(k) && e.contains(v), "{e}");
+        }
+    }
+
+    #[test]
+    fn env_replaces_the_trusted_proxies() {
+        let mut c = Config::parse("[http]\ntrusted_proxies = [\"10.0.0.0/8\"]\n", Path::new("x")).unwrap();
+        c.apply_env(|k| (k == "QUARK_TRUSTED_PROXIES").then(|| " 172.19.0.5 , 172.20.0.0/16,::1,".into())).unwrap();
+        let got: Vec<String> = c.http.trusted_proxies.iter().map(ToString::to_string).collect();
+        assert_eq!(got, ["172.19.0.5/32", "172.20.0.0/16", "::1/128"], "replaced, not merged");
+        // Unset or empty: the file's list stays.
+        for v in [None, Some(""), Some("  ")] {
+            let mut c = Config::parse("[http]\ntrusted_proxies = [\"10.0.0.0/8\"]\n", Path::new("x")).unwrap();
+            c.apply_env(|k| (k == "QUARK_TRUSTED_PROXIES").then(|| v.map(String::from)).flatten()).unwrap();
+            assert_eq!(c.http.trusted_proxies.iter().map(ToString::to_string).collect::<Vec<_>>(), ["10.0.0.0/8"]);
+        }
+        let mut c = Config::parse("", Path::new("x")).unwrap();
+        let e = c.apply_env(|k| (k == "QUARK_TRUSTED_PROXIES").then(|| "172.19.0.0/16, caddy".into())).unwrap_err().to_string();
+        assert!(e.contains("QUARK_TRUSTED_PROXIES") && e.contains("caddy"), "{e}");
     }
 
     #[test]

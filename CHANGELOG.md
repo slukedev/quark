@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Deployment
+
+- Quark checks its own DNS: the `_xmpp-client`, `_xmpps-client`, `_xmpp-server` and
+  `_xmpps-server` SRV records of each domain are compared with the ports the world reaches it on,
+  at start, hourly and after a config or settings change. A missing or wrong record (for example
+  a container published on 5322 with no SRV record, which apps that try 5222 can't find) is a
+  warning in the log and in the dashboard's "Needs you" list, with the exact record to create.
+  The result is in the admin `snapshot` as each host's `dns`.
+- New `[public]` section (`c2s_port`, `c2s_tls_port`, `s2s_port`, `s2s_tls_port`) and
+  `QUARK_PUBLIC_C2S_PORT`, `QUARK_PUBLIC_C2S_TLS_PORT`, `QUARK_PUBLIC_S2S_PORT` and
+  `QUARK_PUBLIC_S2S_TLS_PORT`, for when the published ports differ from the listen ports.
+  Without them the listen ports are assumed.
+- New `QUARK_TRUSTED_PROXIES` (comma separated IPs or networks) replaces
+  `http.trusted_proxies`, and wins over the file on every start and reload.
+- A request with proxy headers from a private address that isn't a trusted proxy is logged once,
+  naming the address and `http.trusted_proxies`. Behind Docker this is usually a proxy reaching
+  Quark through a published port, which shows up as the network's gateway. The refusal web
+  clients get without HTTPS now mentions the setting too. docs/config.md has a compose example
+  with Quark and its proxy on a shared network.
+- Empty entries in `QUARK_PROXY_PROTOCOL` are ignored instead of failing the start.
+
 ## 0.4.0 - 2026-11-28
 
 ### Updates

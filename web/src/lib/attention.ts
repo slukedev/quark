@@ -8,6 +8,7 @@ export type Finding =
   | { id: string; kind: "cert-expired"; severity: "fault"; host: string }
   | { id: string; kind: "cert-expiring"; severity: "attention"; host: string; days: number }
   | { id: string; kind: "cert-self-signed"; severity: "attention"; host: string }
+  | { id: string; kind: "dns-record"; severity: "attention"; host: string; message: string; zone: string }
   | { id: string; kind: "relay-down"; severity: "fault" }
   | { id: string; kind: "update"; severity: "attention"; latest: string };
 
@@ -24,6 +25,11 @@ export function findings(snap: Snapshot, update: UpdateInfo | null | undefined, 
       const days = daysLeft(tls.notAfter, now);
       if (tls.notAfter <= now) out.push({ id: `expired-${h.host}`, kind: "cert-expired", severity: "fault", host: h.host });
       else if (days < CERT_WARN_DAYS) out.push({ id: `expiring-${h.host}`, kind: "cert-expiring", severity: "attention", host: h.host, days });
+    }
+  }
+  for (const h of snap.hosts) {
+    for (const p of h.dns?.problems ?? []) {
+      if (p.severity === "warning") out.push({ id: `dns-${h.host}-${p.service}`, kind: "dns-record", severity: "attention", host: h.host, message: p.message, zone: p.zone });
     }
   }
   const callsOn = snap.hosts.some((h) => h.settings.calls.on);
