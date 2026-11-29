@@ -62,3 +62,21 @@ Things these found that Quark's own tests didn't, all covered by protocol tests 
   passwords.
 - Converse.js answers every `subscribed` with another `subscribe`.
 - Smack waits for the MUC self-presence to carry the id of the presence that caused it.
+
+### Creating group chats
+
+XEP-0045 locks a room made by a join (status 201) until its owner submits the settings form or
+accepts the defaults. Several apps do neither, so Quark meets them halfway, and
+`crates/testkit/tests/muc.rs` covers each pattern:
+
+- Dino, Trillian, and Pidgin or Movim when the person closes the settings dialog, only join.
+  The room still starts locked, so apps that configure see status 201 and the form, but it
+  accepts the defaults by itself after 30 to 40 seconds (10 minutes once the owner has asked for
+  the form, since someone is filling it in), and at once when the owner sends a message or
+  invites someone, or changes an affiliation without the form open. A room nobody set up is
+  never destroyed for it, and nothing goes into a locked room's archive.
+- Beagle IM and Siskin send the new room's settings form before the room exists, then join.
+  For a local user who may create rooms, Quark makes the room from that form, unlocked, with
+  them as owner; their join enters it without status 201. A temporary room made this way that
+  nobody joins within 10 minutes goes away, and one person can have at most five such rooms
+  waiting for them.

@@ -1215,3 +1215,176 @@ async fn occupants_of_a_non_anonymous_room_may_read_its_lists() -> anyhow::Resul
     assert_eq!(error_condition(&r).as_deref(), Some("forbidden"), "bans stay private: {r}");
     Ok(())
 }
+
+/// Runs the group chat housekeeping as if `later` had passed.
+async fn sweep_after(s: &TestServer, later: Duration) {
+    quark::modules::muc::sweep(&s.srv, std::time::Instant::now() + later).await;
+}
+
+/// The settings form Beagle IM and Siskin send for a room before it exists (no FORM_TYPE).
+fn tigase_create_form(name: &str, private: bool) -> Element {
+    let field = |var: &str, v: &str| Element::new("field", ns::DATA_FORMS).attr_set("var", var).text_child("value", ns::DATA_FORMS, v);
+    let flag = |b: bool| if b { "1" } else { "0" };
+    Element::new("query", MUC_OWNER).child(
+        Element::new("x", ns::DATA_FORMS)
+            .attr_set("type", "submit")
+            .child(field("muc#roomconfig_roomname", name))
+            .child(field("muc#roomconfig_membersonly", flag(private)))
+            .child(field("muc#roomconfig_publicroom", flag(!private)))
+            .child(field("muc#roomconfig_roomdesc", "Made before anyone joined"))
+            .child(field("muc#roomconfig_whois", if private { "anyone" } else { "moderators" })),
+    )
+}
+
+#[tokio::test]
+async fn a_room_its_creator_never_configures_opens_after_a_grace_period() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    let mut alice = person(&s, "alice").await?;
+    let mut bob = person(&s, "bob").await?;
+    let mut carol = person(&s, "carol").await?;
+    // Dino: joins with <x/>, sees 201, and never configures nor accepts the defaults.
+    let me = join(&mut alice, &occ("tea", "alice")).await?;
+    assert!(codes(&me).contains(&201), "still told it's new and locked: {me}");
+    assert_eq!(join_refused(&mut bob, &occ("tea", "bob"), join_presence(&occ("tea", "bob"))).await?, "item-not-found");
+    sweep_after(&s, quark::modules::muc::INSTANT_ROOM_AFTER - Duration::from_secs(5)).await;
+    assert_eq!(join_refused(&mut bob, &occ("tea", "bob"), join_presence(&occ("tea", "bob"))).await?, "item-not-found");
+
+    sweep_after(&s, quark::modules::muc::INSTANT_ROOM_AFTER + Duration::from_secs(1)).await;
+    join(&mut bob, &occ("tea", "bob")).await?;
+    alice.send(&groupchat("tea", "welcome")).await?;
+    expect_body(&mut bob, &occ("tea", "alice"), "welcome").await?;
+
+    // Long after the old limit for unconfigured rooms (10 minutes), the room and its archive
+    // are still there, and nobody was sent away.
+    sweep_after(&s, Duration::from_secs(11 * 60)).await;
+    join(&mut carol, &occ("tea", "carol")).await?;
+    let archive = room_archive(&mut carol, "tea").await?;
+    assert!(archive.iter().any(|m| m.child_text("body", ns::CLIENT).as_deref() == Some("welcome")), "{archive:?}");
+    // Alice is still in it: she sees Carol arrive, and was never told the room went away.
+    let p = alice.expect(|e| e.name() == "presence" && e.attr("from") == Some(&occ("tea", "carol"))).await?;
+    assert_eq!(p.attr("type"), None, "{p}");
+    alice.send(&groupchat("tea", "still here")).await?;
+    expect_body(&mut carol, &occ("tea", "alice"), "still here").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owner_using_a_locked_room_opens_it_at_once() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    let mut alice = person(&s, "alice").await?;
+    let mut bob = person(&s, "bob").await?;
+
+    // A message from the owner.
+    join(&mut alice, &occ("talk", "alice")).await?;
+    alice.send(&groupchat("talk", "first")).await?;
+    expect_body(&mut alice, &occ("talk", "alice"), "first").await?;
+    join(&mut bob, &occ("talk", "bob")).await?;
+
+    // An invitation.
+    join(&mut alice, &occ("invite", "alice")).await?;
+    let invite = Element::new("message", ns::CLIENT)
+        .attr_set("to", room("invite"))
+        .child(Element::new("x", ns::MUC_USER).child(Element::new("invite", ns::MUC_USER).attr_set("to", "bob@quark.test")));
+    alice.send(&invite).await?;
+    bob.expect(|e| e.name() == "message" && e.attr("from") == Some(room("invite").as_str())).await?;
+    join(&mut bob, &occ("invite", "bob")).await?;
+
+    // An affiliation change.
+    join(&mut alice, &occ("members", "alice")).await?;
+    let r = alice.iq_set(Some(&room("members")), admin_item(&[("jid", "bob@quark.test"), ("affiliation", "member")])).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    join(&mut bob, &occ("members", "bob")).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_room_whose_owner_is_filling_in_the_form_stays_locked_longer() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    let mut alice = person(&s, "alice").await?;
+    let mut bob = person(&s, "bob").await?;
+    join(&mut alice, &occ("tea", "alice")).await?;
+    let form = alice.iq_get(Some(&room("tea")), Element::new("query", MUC_OWNER)).await?;
+    assert_eq!(form.attr("type"), Some("result"), "{form}");
+    // Neither a chat state nor adding a member while the form is open counts as using the room.
+    let typing = Element::new("message", ns::CLIENT)
+        .attr_set("to", room("tea"))
+        .attr_set("type", "groupchat")
+        .child(Element::new("composing", ns::CHAT_STATES));
+    alice.send(&typing).await?;
+    let r = alice.iq_set(Some(&room("tea")), admin_item(&[("jid", "carol@quark.test"), ("affiliation", "member")])).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    sweep_after(&s, quark::modules::muc::INSTANT_ROOM_AFTER + Duration::from_secs(1)).await;
+    assert_eq!(join_refused(&mut bob, &occ("tea", "bob"), join_presence(&occ("tea", "bob"))).await?, "item-not-found");
+    sweep_after(&s, quark::modules::muc::INSTANT_ROOM_AFTER_FORM + Duration::from_secs(1)).await;
+    join(&mut bob, &occ("tea", "bob")).await?;
+    // The form still works afterwards.
+    let r = configure(&mut alice, "tea", &[("muc#roomconfig_roomname", "Tea")]).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_settings_form_sent_before_the_room_exists_creates_it() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    let mut alice = person(&s, "alice").await?;
+    let mut bob = person(&s, "bob").await?;
+    // Asking for the form of a room that doesn't exist is still an error.
+    let r = alice.iq_get(Some(&room("tea")), Element::new("query", MUC_OWNER)).await?;
+    assert_eq!(error_condition(&r).as_deref(), Some("item-not-found"), "{r}");
+
+    // Beagle IM: the settings first, then (after the person picks a nickname) the join.
+    let r = alice.iq_set(Some(&room("tea")), tigase_create_form("Tea time", false)).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    let info = bob.iq_get(Some(&room("tea")), Element::new("query", ns::DISCO_INFO)).await?;
+    let name = info.get_child("query", ns::DISCO_INFO).and_then(|q| q.get_child("identity", ns::DISCO_INFO)).and_then(|i| i.attr("name"));
+    assert_eq!(name, Some("Tea time"), "{info}");
+    let me = join(&mut alice, &occ("tea", "alice")).await?;
+    assert!(!codes(&me).contains(&201), "configured already, and not locked: {me}");
+    assert_eq!(item(&me).attr("affiliation"), Some("owner"));
+    join(&mut bob, &occ("tea", "bob")).await?;
+
+    // Siskin, for a private room: members only, so Bob can't just walk in.
+    let r = alice.iq_set(Some(&room("secret")), tigase_create_form("Secret", true)).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    join(&mut alice, &occ("secret", "alice")).await?;
+    assert_eq!(join_refused(&mut bob, &occ("secret", "bob"), join_presence(&occ("secret", "bob"))).await?, "registration-required");
+
+    // Someone else's settings form for an existing room is still refused.
+    let r = bob.iq_set(Some(&room("tea")), tigase_create_form("Mine now", false)).await?;
+    assert_eq!(error_condition(&r).as_deref(), Some("forbidden"), "{r}");
+
+    // A room made this way that nobody ever joins goes away after a while.
+    let r = alice.iq_set(Some(&room("ghost")), tigase_create_form("Ghost", false)).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    sweep_after(&s, quark::modules::muc::UNJOINED_TIMEOUT - Duration::from_secs(5)).await;
+    let info = bob.iq_get(Some(&room("ghost")), Element::new("query", ns::DISCO_INFO)).await?;
+    assert_eq!(info.attr("type"), Some("result"), "{info}");
+    sweep_after(&s, quark::modules::muc::UNJOINED_TIMEOUT + Duration::from_secs(1)).await;
+    let info = bob.iq_get(Some(&room("ghost")), Element::new("query", ns::DISCO_INFO)).await?;
+    assert_eq!(error_condition(&info).as_deref(), Some("item-not-found"), "{info}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_settings_form_only_creates_a_room_for_someone_who_may() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.set_settings(|st| st.groups.who_creates = quark::settings::WhoCreates::Admins).await?;
+    let mut bob = person(&s, "bob").await?;
+    let r = bob.iq_set(Some(&room("tea")), tigase_create_form("Tea", false)).await?;
+    assert_eq!(error_condition(&r).as_deref(), Some("not-allowed"), "{r}");
+    let info = bob.iq_get(Some(&room("tea")), Element::new("query", ns::DISCO_INFO)).await?;
+    assert_eq!(error_condition(&info).as_deref(), Some("item-not-found"), "{info}");
+
+    // Rooms made from a form and never joined are limited, so they can't fill the service.
+    s.set_settings(|st| st.groups.who_creates = quark::settings::WhoCreates::Everyone).await?;
+    for n in 0..5 {
+        let r = bob.iq_set(Some(&room(&format!("r{n}"))), tigase_create_form("Room", false)).await?;
+        assert_eq!(r.attr("type"), Some("result"), "{r}");
+    }
+    let r = bob.iq_set(Some(&room("r5")), tigase_create_form("Room", false)).await?;
+    assert_eq!(error_condition(&r).as_deref(), Some("resource-constraint"), "{r}");
+    join(&mut bob, &occ("r0", "bob")).await?;
+    let r = bob.iq_set(Some(&room("r5")), tigase_create_form("Room", false)).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    Ok(())
+}

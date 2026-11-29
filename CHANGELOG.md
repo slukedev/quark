@@ -48,6 +48,18 @@
   match; before, they silently never matched.
 - A stream header without a version is answered without one before the refusal (RFC 6120 §4.7.5).
 
+### Group chats
+
+- A settings form sent to a room that doesn't exist yet (Beagle IM and Siskin create rooms this
+  way) creates it, configured and unlocked, with the sender as owner. Each person can have at most
+  5 such rooms nobody has joined yet; an unjoined one is removed after 10 minutes.
+- A room created by joining and never configured (Dino, Trillian, Pidgin or Movim when the
+  settings dialog is closed) still starts locked with status 201, but opens as an instant room
+  after 30 seconds, or 10 minutes while its owner has the settings form open, and at once when
+  the owner sends a message, invites someone or changes an affiliation. Such rooms used to be
+  destroyed after 10 minutes, with their history.
+- Locked rooms never hold history, and posting into one through the admin API is refused.
+
 ## 0.4.0 - 2026-11-28
 
 ### Updates

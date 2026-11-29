@@ -423,6 +423,12 @@ pub struct Room {
     pub subject: Option<Subject>,
     /// Created and not configured yet: only owners get in (XEP-0045 §10.1.1).
     pub locked_since: Option<Instant>,
+    /// The owner asked for the settings form while the room was locked: someone is filling it
+    /// in, so the room waits longer before it's accepted as an instant room.
+    pub form_requested: bool,
+    /// Made from a settings form before anyone joined (see `Service::create_configured`): kept
+    /// while empty, even if temporary, until someone comes in.
+    pub awaiting_first_join: bool,
     pub salt: String,
     pub created: i64,
     pub creator: Option<Jid>,
@@ -450,6 +456,8 @@ impl Room {
             history_bytes: 0,
             subject: None,
             locked_since: None,
+            form_requested: false,
+            awaiting_first_join: false,
             salt: hex::encode(rand::random::<[u8; 16]>()),
             created: now,
             creator,
@@ -794,6 +802,7 @@ impl Room {
         let session = Session { jid: j.from.clone(), presence: base };
         self.by_session.insert(j.from.clone(), nick.clone());
         self.empty_since = None;
+        self.awaiting_first_join = false;
         let mut own_codes = Vec::new();
         if self.config.non_anonymous() {
             own_codes.push(100);
@@ -1049,6 +1058,7 @@ impl Room {
     fn after_leave(&mut self, out: &mut Out) {
         if self.occupants.is_empty() {
             self.empty_since = Some(Instant::now());
+            // A locked room's archive is empty: whatever was said there unlocked it first.
             if !self.config.persistent || self.locked_since.is_some() {
                 self.close(out);
             }
@@ -1816,14 +1826,16 @@ impl Room {
                 self.remove_occupant(&n, &[322], None, None, out);
             }
         }
-        if self.occupants.is_empty() && !self.config.persistent {
+        if self.occupants.is_empty() && !self.config.persistent && !self.awaiting_first_join {
             self.close(out);
         }
         Ok(())
     }
 
-    /// The owner accepts the defaults for a new room (an instant room, §10.1.2).
+    /// The owner accepts the defaults for a new room (an instant room, §10.1.2), or the room
+    /// accepts them for an owner who never says (see `Service::sweep`). Nothing when it isn't locked.
     pub fn unlock(&mut self, out: &mut Out) {
+        self.form_requested = false;
         if self.locked_since.take().is_some() && self.config.persistent {
             out.db.push(Op::Snapshot(Box::new(self.snapshot())));
         }

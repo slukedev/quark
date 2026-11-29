@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -23,10 +23,11 @@ mod room;
 mod service;
 mod store;
 
-pub use service::Service;
+pub use service::{Service, INSTANT_ROOM_AFTER, INSTANT_ROOM_AFTER_FORM, UNJOINED_TIMEOUT};
 
-/// How often idle rooms and unfinished new rooms are looked at.
-const SWEEP_EVERY: Duration = Duration::from_secs(30);
+/// How often idle rooms and unfinished new rooms are looked at: often enough that a new room
+/// opens soon after [`INSTANT_ROOM_AFTER`].
+const SWEEP_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct Muc {
@@ -114,10 +115,7 @@ impl Module for Muc {
                     _ = stop.changed() => return,
                 }
                 let Some(srv) = weak.upgrade() else { return };
-                let Some(muc) = state(&srv) else { return };
-                for svc in muc.all() {
-                    svc.sweep(&srv).await;
-                }
+                sweep(&srv, Instant::now()).await;
             }
         });
     }
@@ -153,6 +151,15 @@ impl Module for Muc {
             }
             _ => {}
         }
+    }
+}
+
+/// Housekeeping on every group chat service as of `now` (tests pass a later time): new rooms
+/// nobody finished setting up, idle persistent rooms, stale relays.
+pub async fn sweep(srv: &Arc<Server>, now: Instant) {
+    let Some(muc) = state(srv) else { return };
+    for svc in muc.all() {
+        svc.sweep(srv, now).await;
     }
 }
 
