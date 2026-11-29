@@ -44,9 +44,9 @@ features they use. Anything that misbehaves is a bug report with the library's w
 ### OMEMO
 
 `crates/testkit/tests/omemo.rs` covers the patterns of the OMEMO apps: Conversations, Cheogram,
-Monal and Siskin (legacy device list and bundle nodes with publish-options, reconfiguring after
-precondition-not-met), Dino, Gajim and Converse.js (OMEMO 2 device list item `current`, one bundle
-item per device), Pidgin with lurch and Profanity (no item ids, no publish-options,
+Monal, Siskin and Dino (legacy device list and bundle nodes with publish-options, reconfiguring
+after precondition-not-met; Dino does only legacy OMEMO), Gajim and Converse.js (OMEMO 2 device
+list item `current`, one bundle item per device), Pidgin with lurch and Profanity (no item ids, no publish-options,
 `max_items='1'`), fetches by people who aren't contacts here and on other servers, and the group
 chat prerequisites. Trillian has no OMEMO; the same file checks that a plain client beside an
 OMEMO one on the same account gets fallback bodies and no key notifications. With real apps, check
@@ -80,3 +80,34 @@ accepts the defaults. Several apps do neither, so Quark meets them halfway, and
   them as owner; their join enters it without status 201. A temporary room made this way that
   nobody joins within 10 minutes goes away, and one person can have at most five such rooms
   waiting for them.
+
+## App notes
+
+### Pidgin
+
+- Calls: libpurple finds STUN only through a `_stun._udp` SRV record for the chat domain and
+  ignores the relay the server announces (XEP-0215). Publish one pointing at the call relay's
+  port, 3478 by default (`turn.listen` in [docs/config.md](config.md)). Calls that need a TURN
+  relay don't work from Pidgin.
+- File transfer: Pidgin has no HTTP upload. Without a direct connection between the two sides it
+  falls back to in-band bytestreams (XEP-0047), which go through the server and so count against
+  `limits.c2s_bytes_per_sec` (64 KiB a second by default, about 50 KiB of file a second). Raise
+  it if Pidgin users send large files; Quark has no SOCKS5 proxy (XEP-0065).
+
+### Trillian
+
+- Desktop connects to the server directly. Add the server as an XMPP (Jabber) account and set
+  its host and port there; the sign-in screen Trillian opens with is for Trillian's own service,
+  not for XMPP servers.
+- Mobile and web don't connect themselves: Trillian's cloud (Cerulean's servers) connects for
+  them. So the server needs public DNS for its domain (`_xmpp-client._tcp` SRV or an A/AAAA
+  record), port 5222 (or 5223) open to the internet, and a certificate from a public CA, not the
+  self-signed fallback. Servers reachable only on a LAN or VPN, through split-horizon DNS or a
+  firewall allowlist, can't be used from those apps.
+- Give each Trillian sign-in its own resource. Trillian uses the same one by default, so two
+  sign-ins on one account keep replacing each other.
+- Every mobile and web user reaches the server from the same few cloud addresses, and the
+  per-address limits (`limits.auth_failures_per_minute`, `limits.registrations_per_hour`) count
+  them together: a few wrong passwords from one user can lock all of them out for a while. List
+  those networks in `limits.trusted_networks` to count them per address and username instead
+  ([docs/config.md](config.md)), if you know them.

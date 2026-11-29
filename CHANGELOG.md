@@ -100,6 +100,31 @@
 - The upload service advertises the `message` and `profile` upload purposes, so Conversations
   uploads full-size profile pictures; they expire with other files after `files.keepDays`.
 
+### Push
+
+- Tigase's push extensions, which Siskin uses, are supported and advertised:
+  - `tigase:push:encrypt:aes-128-gcm`: notifications carry the sender, the text and the kind,
+    encrypted with the key the app sent, so they show who wrote what without the push service
+    or Apple seeing it. The payload is cut to the app's `max-size`.
+  - `tigase:push:filter:muted:0`: muted chats wake nothing.
+  - `tigase:push:filter:groupchat:0`: per room, always, only on a mention of the nickname (as a
+    whole word, in any case) or never.
+  - `tigase:push:jingle:0`: an incoming call is a VoIP push, so the phone rings; the rest of a
+    call's signalling wakes nothing.
+  - `tigase:push:priority:0`: `high` or `low`, for apps that ask for it. Apps that don't keep
+    the `high`/`normal` hint Monal's push server reads.
+- When a device fetches the messages stored while nobody was online, the other devices that use
+  these extensions get a `message-count` 0 notification, so they can clear theirs (at most once
+  a minute).
+- Members can register as offline members of a group chat (Tigase's room registration field,
+  used by Siskin): while none of their devices is in the room, its messages wake them by push,
+  following their groupchat rule.
+- Two devices binding the same resource (every iPhone running Siskin is "iPhone") no longer
+  silence each other's notifications; when Quark can't tell which one is online, the most
+  recently registered counts as the online one.
+- docs/interop.md has notes for Pidgin (calls need a `_stun._udp` record; file transfer is limited
+  by `c2s_bytes_per_sec`) and Trillian, and lists Dino with the legacy OMEMO apps.
+
 ## 0.4.0 - 2026-11-28
 
 ### Updates

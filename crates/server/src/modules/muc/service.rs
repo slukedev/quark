@@ -502,8 +502,10 @@ impl Service {
         let jid = Jid::from_parts(Some(node), &self.domain, None).map_err(|_| StanzaError::new(Condition::JidMalformed))?;
         let bare = from.to_bare();
         let mut room = Room::new(jid, Config::default(), Some(bare.clone()), quark_core::time::now_ms());
-        room.affiliations
-            .insert(bare, super::room::AffEntry { affiliation: Affiliation::Owner, reason: None, nick: None, last_nick: None });
+        room.affiliations.insert(
+            bare,
+            super::room::AffEntry { affiliation: Affiliation::Owner, reason: None, nick: None, last_nick: None, offline: false },
+        );
         Ok(room)
     }
 
@@ -754,7 +756,17 @@ impl Service {
         if p.archive && sid.is_none() {
             sid = Some(quark_core::new_id());
         }
+        // Members who asked to be woken while away (Siskin's per-room push), who'd otherwise
+        // miss it: their devices left the room when the app was closed.
+        let away = match crate::modules::push::priority(&p.msg) {
+            Some(_) => room.offline_members(&p.sender, crate::modules::push::MAX_ROOM_MEMBERS),
+            None => Vec::new(),
+        };
+        let for_push = (!away.is_empty()).then(|| p.msg.clone());
         room.commit_message(p, sid, quark_core::time::now_ms(), out);
+        if let Some(m) = for_push {
+            tokio::spawn(crate::modules::push::room_members(srv.clone(), away, m));
+        }
         // A retracted or moderated message leaves the archive too, with a tombstone in its
         // place, so reading back doesn't bring it back.
         if let Some(t) = tombstone.filter(|_| room.logging) {

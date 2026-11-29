@@ -62,7 +62,7 @@ proxy_protocol = []        # networks of TCP proxies that send PROXY v2 headers,
 [limits]
 c2s_stanza_bytes = 262144         # also caps PEP items and node list replies, with s2s_stanza_bytes; 32 KB before signing in
 s2s_stanza_bytes = 524288         # a stanza may also hold one element, attribute or text per 16 bytes of these
-c2s_bytes_per_sec = 65536       # sustained, with a 4x burst
+c2s_bytes_per_sec = 65536       # sustained, with a 4x burst; also caps in-band file transfers (Pidgin)
 auth_timeout_secs = 60
 resume_secs = 600               # how long a dropped phone can resume its session
 max_queue = 10000               # stanzas queued for a slow client before it's cut off
@@ -75,7 +75,7 @@ trusted_networks = []           # shared addresses (Movim, Trillian, carrier-gra
 
 [tls]
 cert_dir = "/etc/quark/certs"   # <domain>.crt + <domain>.key, or <domain>/fullchain.pem + privkey.pem; reloaded on change
-require_c2s = true
+require_c2s = true              # false: some apps (Movim) then sign in without TLS (see below)
 self_signed_fallback = true
 
 [http]
@@ -174,6 +174,20 @@ Relayed addresses that never get a permission end after 3 minutes, so the ones p
 setting up a call and don't use give their ports back quickly. The listener on `[::]` also takes
 IPv4 (UDP and TCP). TCP connections must authenticate within 30 seconds and one address (or IPv6
 /64) may have at most 16 open.
+
+Apps find the relay through the server (XEP-0215), except Pidgin and other libpurple apps, which
+only look for a STUN server in DNS and can't use the relay's short-lived passwords. For their calls
+through NAT, publish a `_stun._udp` SRV record for the chat domain pointing at the relay's port:
+
+```
+_stun._udp.chat.example.com. 3600 IN SRV 0 0 3478 turn.example.com.
+```
+
+### Unencrypted sign-in
+
+With `tls.require_c2s = false`, STARTTLS is offered but not `<required/>`, and some apps take
+that as optional: Movim signs in, password and all, without TLS. Keep the default unless every
+client reaches the server over a network you trust (a VPN, or a TLS proxy on the same machine).
 
 ### Certificates from Let's Encrypt
 
@@ -389,6 +403,45 @@ reject it as corrupt. Most phone apps (Conversations, Monal, Siskin) strip locat
 uploading anyway. Turn it on when you'd rather protect people whose apps don't, and accept that
 those hash checks fail for JPEGs.
 
+### Push notifications
+
+With the `push` setting on (the default), apps register an app server (XEP-0357) and Quark wakes
+them when a message arrives while their device is offline or its connection dropped. A
+notification says only that something arrived, with a priority (`tigase:push:priority:0`):
+`high` for what a person reads, `normal` for read markers, reactions and the like, at most once a
+minute per device. Monal's app server reads these as Prosody's `mod_cloud_notify_priority_tag`
+sends them.
+
+Apps can ask for more with Tigase's extensions, listed in the account's disco#info; Siskin uses
+them all:
+
+- `tigase:push:encrypt:0` (`aes-128-gcm`): the app gives a key, and the notification carries the
+  sender, the text (cut to the app's `max-size`) and a call's details, encrypted with it. Only
+  the app reads them; the text never leaves the server any other way.
+- `tigase:push:filter:muted:0`: chats the app muted wake nothing.
+- `tigase:push:filter:groupchat:0`: per room, every message, only mentions of a nickname, or none.
+  A mention is the nickname as a whole word, in any case (Tigase takes any substring).
+- `tigase:push:priority:0` with `<priority/>`: Tigase's `high` and `low` instead of `normal`.
+- `tigase:push:jingle:0`: a call invitation (XEP-0353) rings as a call. As with Tigase, apps
+  that use these extensions without this one aren't woken by calls, and the rest of a call's
+  signalling (accept, retract…) wakes no one.
+
+Apps that use any of these also get a notification with a `message-count` of 0 when another of
+the account's devices fetches the offline messages, so they can clear what they showed (at most
+once a minute).
+
+Group chats: someone registered with a room (XEP-0045 §7.10) can turn on Tigase's offline-member
+field, `{http://tigase.org/protocol/muc}offline`, in the room's registration form (Siskin's
+per-room notification switch). The room's messages then wake their apps while none of their
+devices is in the room, within the rules above; at most 100 such members per message.
+
+Apps are told apart by the resource they bind, and also by the session that turned push on, so
+devices that all bind the same resource (every Siskin iPhone binds "iPhone") don't keep each
+other from being woken. When the server can't tell (after a restart, or a device that didn't turn
+push on again), the registration enabled last under a connected resource counts as that device:
+right for a phone whose push token changed, wrong for two phones sharing a resource until one of
+them turns push on again.
+
 ### Push app server
 
 Quark always sends push notifications for its own accounts to whatever app server their apps
@@ -455,8 +508,8 @@ The app then enables push on its own server with that node and secret (XEP-0357 
 **Publishes.** A publish to the node counts when it comes from the registering account's bare JID
 or its domain, carries the secret in its publish options (compared through hashes, in constant
 time), and the device's push allowance isn't used up. Only `message-count` from the summary form
-and the `tigase:push:priority:0` priority are read; without a priority the push goes out as
-`high`. Senders and bodies some servers include are dropped. Answers: a result once the gateway
+and the `tigase:push:priority:0` priority are read; `normal` and `low` go out quietly, anything
+else, or no priority, as `high`. Senders and bodies some servers include are dropped. Answers: a result once the gateway
 took it; `item-not-found` (cancel) for an unknown node, another domain's publish, or a token the
 gateway called dead, so the user's server drops its registration; `forbidden` for a wrong or
 missing secret; `resource-constraint` or `internal-server-error` with type `wait` when the

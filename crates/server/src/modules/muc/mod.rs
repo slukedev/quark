@@ -258,7 +258,8 @@ pub async fn create_room(srv: &Arc<Server>, r: NewRoom<'_>) -> Result<String, Ro
     };
     let mut room = room::Room::new(jid.clone(), config, owner.clone(), quark_core::time::now_ms());
     if let Some(o) = owner {
-        room.affiliations.insert(o, room::AffEntry { affiliation: room::Affiliation::Owner, reason: None, nick: None, last_nick: None });
+        room.affiliations
+            .insert(o, room::AffEntry { affiliation: room::Affiliation::Owner, reason: None, nick: None, last_nick: None, offline: false });
     }
     if !svc.insert_new(srv, room).await.map_err(internal)? {
         return Err(RoomError::Exists(format!("There's already a group chat called {jid}.")));

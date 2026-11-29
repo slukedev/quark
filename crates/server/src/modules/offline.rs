@@ -142,6 +142,7 @@ pub async fn flush(srv: &Arc<Server>, host: &Arc<Host>, session: &Arc<SessionHan
     } else {
         Default::default()
     };
+    let mut fetched = false;
     for (_, stamp, mut m) in rows {
         if archive_id(&m, &bare).is_some_and(|id| archived.contains(&id)) {
             continue;
@@ -153,7 +154,10 @@ pub async fn flush(srv: &Arc<Server>, host: &Arc<Host>, session: &Arc<SessionHan
         if !m.has_child("delay", ns::DELAY) {
             m.append(quark_core::stanza::delay(&host.domain, stamp));
         }
-        session.send(m);
+        fetched |= session.send(m);
+    }
+    if fetched {
+        super::push::offline_fetched(srv, session).await;
     }
     // Handed to the session (with stream management, ones it never acknowledges are handed back
     // when it ends), or there were none: the device's next Bind2 sign-in catches up from the
