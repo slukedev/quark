@@ -1058,6 +1058,23 @@ async fn moderated_messages_leave_only_a_tombstone_in_the_archive() -> anyhow::R
     Ok(())
 }
 
+#[tokio::test]
+async fn archived_room_messages_carry_the_rooms_stanza_id() -> anyhow::Result<()> {
+    // Kaidan (QXmpp) reads the id from the forwarded message, not from the MAM result.
+    let s = TestServer::start().await?;
+    let mut alice = person(&s, "alice").await?;
+    make_room(&mut alice, "tea", "alice").await?;
+    alice.send(&groupchat("tea", "kept")).await?;
+    let live = expect_body(&mut alice, &occ("tea", "alice"), "kept").await?;
+    let archived = room_archive(&mut alice, "tea").await?;
+    let m = archived.iter().find(|m| m.child_text("body", ns::CLIENT).as_deref() == Some("kept")).expect("archived");
+    let ids: Vec<_> = m.children().filter(|c| c.is("stanza-id", ns::SID)).collect();
+    assert_eq!(ids.len(), 1, "{m}");
+    assert_eq!(ids[0].attr("by"), Some(room("tea").as_str()));
+    assert_eq!(ids[0].attr("id"), Some(sid_of(&live).as_str()));
+    Ok(())
+}
+
 fn block(jid: &str) -> Element {
     Element::new("block", ns::BLOCKING).child(Element::new("item", ns::BLOCKING).attr_set("jid", jid))
 }

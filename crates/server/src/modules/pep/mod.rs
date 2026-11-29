@@ -7,8 +7,9 @@
 //! online get the last item of each node they care about.
 //!
 //! Extras: smart defaults for well-known nodes (bookmarks private, OMEMO keys open), vCard
-//! avatars mirrored to and from PEP (XEP-0398), and legacy bookmarks kept in step with
-//! bookmarks 2 (XEP-0402 compat, XEP-0411).
+//! avatars mirrored to and from PEP (XEP-0398), legacy bookmarks kept in step with
+//! bookmarks 2 (XEP-0402 compat, XEP-0411), and the `urn:xmpp:vcard4` node over raw IQs for older
+//! vCard4 clients (XEP-0292 before 0.12).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,6 +33,7 @@ mod iq;
 mod omemo;
 mod pie;
 mod store;
+mod vcard4;
 
 use caps::{bounded, Bounded, Caps, CapsCache};
 pub use omemo::Device as OmemoDevice;
@@ -328,10 +330,13 @@ impl Module for Pep {
 
     // An IQ without `to` is already for the sender's bare JID; one to the domain isn't for PEP.
     fn iq_namespaces(&self) -> &'static [(&'static str, IqTarget)] {
-        &[(ns::PUBSUB, IqTarget::Account), (ns::PUBSUB_OWNER, IqTarget::Account)]
+        &[(ns::PUBSUB, IqTarget::Account), (ns::PUBSUB_OWNER, IqTarget::Account), (ns::VCARD4, IqTarget::Account)]
     }
 
     async fn handle_iq(&self, cx: &IqCtx<'_>) -> IqResult {
+        if cx.payload.ns() == ns::VCARD4 {
+            return self.st.vcard4_iq(cx).await;
+        }
         self.st.handle_iq(cx).await
     }
 

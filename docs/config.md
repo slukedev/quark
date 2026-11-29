@@ -166,6 +166,10 @@ can't reach, so calls that need the relay fail; the server logs a warning the fi
 hands one out. Set `external_ip` (or `QUARK_TURN_EXTERNAL_IP`) to the public address. The relay
 treats it as one of its own: peers there only reach its relayed ports.
 
+Apps learn about the relay through XEP-0215, by name (`public_host`, else the calls host) and,
+listed first, by address: `external_ip` when set, else what the name resolves to (looked up with
+a 2-second limit and remembered for 5 minutes). Kaidan only understands addresses there.
+
 Relayed addresses that never get a permission end after 3 minutes, so the ones phones open while
 setting up a call and don't use give their ports back quickly. The listener on `[::]` also takes
 IPv4 (UDP and TCP). TCP connections must authenticate within 30 seconds and one address (or IPv6
@@ -368,6 +372,11 @@ type the PUT claims, with `X-Content-Type-Options: nosniff` and a sandboxing
 browser; everything else downloads. Turning file sharing off refuses new uploads at once, slots
 already handed out included, while files already shared stay reachable until `files.keepDays`.
 A full disk is answered with 507 and the partial file removed.
+
+The upload service lists the `#message` and `#profile` upload purposes (a draft Conversations
+uses: it uploads full-size profile pictures only when `#profile` is there). Both are kept like
+any other file, so a profile picture's full-size copy also goes after `files.keepDays`; apps keep
+the small one in the profile itself.
 
 ### Photo metadata
 

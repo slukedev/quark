@@ -81,6 +81,25 @@
 - `pubsub#item_expire` is honoured (Movim stories), between a minute and a year.
 - Errors to `items` requests no longer echo the request, except `item-not-found`.
 
+### Archive, accounts and services
+
+- Messages in archive results carry the archive's `<stanza-id/>` (XEP-0359), equal to the result
+  id; Kaidan only remembers messages by it, and lost offline messages and history paging without
+  it.
+- An empty `<before/>` next to `<after>` in an archive query means just `<after>` (Movim's
+  first sync got 250 messages instead of 500).
+- Asking for the sign-up form on an invite-only or closed server without an invite now answers
+  `forbidden` with the reason, instead of a form that is refused once filled in; open sign-up
+  forms have an optional invite code field (Kaidan).
+- A password change or account removal addressed to one's own full JID is handled by the server
+  (Beagle IM and Siskin send it there), and the reply comes from that JID.
+- vCard4 requests in the old raw IQ mode (Beagle IM and Siskin's profile editor) read and write
+  the `urn:xmpp:vcard4` node, with its access rules.
+- The call relay is also listed by IP address, first, for apps that don't resolve names (Kaidan),
+  and credential requests honour a `transport` attribute.
+- The upload service advertises the `message` and `profile` upload purposes, so Conversations
+  uploads full-size profile pictures; they expire with other files after `files.keepDays`.
+
 ## 0.4.0 - 2026-11-28
 
 ### Updates

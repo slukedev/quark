@@ -336,10 +336,39 @@ pub async fn preauth_with(
     }
     match kind {
         Some(IqType::Get) => {
+            // A token can also come inside the request (`<preauth/>` in the query).
+            if let Some(t) = Fields::read(q).token.filter(|t| state.token.as_ref() != Some(t)) {
+                match check_token(srv, host, Some(&t), state).await {
+                    Ok(t) => state.token = Some(t),
+                    Err(e) => return fail(e),
+                }
+            }
             let invite = match &state.token {
-                Some(t) => invites::find(srv, &host.domain, t).await.ok().flatten().filter(|s| invites::allows_signup(s, host)),
+                Some(t) => match invites::find(srv, &host.domain, t).await {
+                    Ok(found) => found.filter(|s| invites::allows_signup(s, host)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "couldn't check an invite");
+                        return fail(StanzaError::internal());
+                    }
+                },
                 None => None,
             };
+            if invite.is_none() {
+                // Without an invite only open sign-up gets a form. Otherwise say no up front, with
+                // auth/forbidden (XEP-0077 §3.1 lets the server refuse the request): clients
+                // without `<preauth/>` (Kaidan) would show the form, then fail on submit with
+                // an error they can only call unknown. Kaidan reads `forbidden` as "sign-up
+                // isn't offered", Conversations as a failed sign-up.
+                let refused = |t: String| fail(StanzaError::forbidden().with_text(t));
+                match (host.settings().sign_up, &state.token) {
+                    (SignUp::Open, _) => {}
+                    (_, Some(_)) => return fail(StanzaError::item_not_found().with_text("This invite has expired or was already used.")),
+                    (SignUp::Invite, None) => return refused(format!("Sign-up on {} is by invitation only.", host.domain)),
+                    (SignUp::Closed, None) => {
+                        return refused(format!("Sign-up is closed on {}. Ask an admin for an account.", host.domain))
+                    }
+                }
+            }
             Some(iq_result(iq).child(form(host, invite.as_ref())))
         }
         Some(IqType::Set) => {
@@ -388,28 +417,32 @@ async fn check_token(srv: &Server, host: &Host, token: Option<&str>, state: &mut
     }
 }
 
-/// The registration form: legacy fields and the same as a data form (XEP-0077 §5).
+/// The registration form: legacy fields and the same as a data form (XEP-0077 §5). Only served
+/// with an invite or while sign-up is open.
 fn form(host: &Host, invite: Option<&invites::Stored>) -> Element {
-    let open = host.settings().sign_up == SignUp::Open;
     let instructions = match invite {
         Some(s) if s.reset => format!("Choose a new password for {}@{}.", s.username.as_deref().unwrap_or_default(), host.domain),
-        Some(_) => format!("Choose a username and password for your account on {}.", host.domain),
-        None if open => format!("Choose a username and password for your account on {}.", host.domain),
-        None => format!("You need an invite to make an account on {}. Ask someone who has one.", host.domain),
+        _ => format!("Choose a username and password for your account on {}.", host.domain),
     };
     let fixed = invite.and_then(|s| s.username.clone());
     let mut username = Element::new("username", ns::REGISTER);
     if let Some(u) = &fixed {
         username.set_text(u.clone());
     }
-    let x = Form::new("form", ns::REGISTER)
+    let mut x = Form::new("form", ns::REGISTER)
         .instructions(&instructions)
         .title(&format!("Make an account on {}", host.domain))
         .field("username", "text-single", "Username", fixed.as_deref())
         .required()
         .field("password", "text-private", "Password", None)
-        .required()
-        .build();
+        .required();
+    if invite.is_none() {
+        // Somewhere to type an invite for clients without `<preauth/>` that show the form's
+        // other fields (Kaidan): an invite still matters on open sign-up (its role, the
+        // inviter as a contact). Read back by `Fields::read`.
+        x = x.field("token", "text-single", "Invite code (optional)", None);
+    }
+    let x = x.build();
     Element::new("query", ns::REGISTER)
         .text_child("instructions", ns::REGISTER, instructions)
         .child(username)

@@ -21,7 +21,7 @@ use crate::modules::{ok, ok_empty, IqCtx, IqReply, IqResult};
 use crate::server::Server;
 
 /// The item id of a node that keeps one item (XEP-0060 singleton nodes).
-const SINGLETON_ID: &str = "current";
+pub(super) const SINGLETON_ID: &str = "current";
 
 /// Room left in an items reply for the stanza around the payloads.
 const REPLY_SLACK: u64 = 4096;

@@ -59,6 +59,13 @@ const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 /// Uploads one account may have streaming in at once.
 pub const CONCURRENT_UPLOADS: i64 = 4;
 
+/// Upload purposes (Conversations' `urn:xmpp:http:upload:purpose:0` draft) handled like any
+/// file, which are the ones advertised: Conversations only uploads full-size profile pictures,
+/// next to the inline thumbnail, when `#profile` is listed. The purpose child of a slot request
+/// is accepted and changes nothing. `#permanent` and `#ephemeral` would promise a retention
+/// this service doesn't give (files go after `files.keepDays`), so they aren't listed.
+const PURPOSES: &[&str] = &["urn:xmpp:http:upload:purpose:0#message", "urn:xmpp:http:upload:purpose:0#profile"];
+
 pub const STATE_SLOT: i64 = 0;
 pub const STATE_UPLOADING: i64 = 1;
 pub const STATE_STORED: i64 = 2;
@@ -554,6 +561,7 @@ impl UploadService {
             )
             .child(Element::new("feature", ns::DISCO_INFO).attr_set("var", ns::DISCO_INFO))
             .child(Element::new("feature", ns::DISCO_INFO).attr_set("var", ns::HTTP_UPLOAD))
+            .children_from(PURPOSES.iter().map(|p| Element::new("feature", ns::DISCO_INFO).attr_set("var", *p)))
             .child(form)
     }
 

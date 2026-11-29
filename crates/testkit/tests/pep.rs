@@ -349,6 +349,51 @@ async fn presence_access_keeps_strangers_out() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// vCard4 over raw IQs (XEP-0292 before 0.12), as TigaseSwift (Beagle IM, Siskin) uses it:
+/// the same card as the `urn:xmpp:vcard4` node, with that node's access rules.
+#[tokio::test]
+async fn raw_vcard4_iqs_read_and_write_the_vcard4_node() -> anyhow::Result<()> {
+    const VCARD4: &str = "urn:ietf:params:xml:ns:vcard-4.0";
+    let s = server(&["alice", "bob", "eve"]).await?;
+    s.make_contacts("alice", "bob").await?;
+    let mut alice = online(&s, "alice", "phone", &[]).await?;
+    let card = |r: &Element| r.get_child("vcard", VCARD4).cloned();
+
+    // Nothing yet: the owner gets an empty card to fill in.
+    let r = alice.iq_get(None, Element::new("vcard", VCARD4)).await?;
+    assert_eq!(card(&r).map(|c| c.children().count()), Some(0), "{r}");
+
+    let fn_ = Element::new("fn", VCARD4).text_child("text", VCARD4, "Alice Liddell");
+    let r = alice.iq_set(None, Element::new("vcard", VCARD4).child(fn_)).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    let r = alice.iq_get(Some(&jid("alice")), Element::new("vcard", VCARD4)).await?;
+    assert!(r.to_xml().contains("Alice Liddell"), "{r}");
+    // It's the PEP node's item.
+    let got = result_items(&alice.iq_get(None, items("urn:xmpp:vcard4")).await?)?;
+    assert_eq!(ids(&got), ["current"]);
+    assert!(got[0].has_child("vcard", VCARD4));
+
+    // A contact reads it; a stranger gets the node's refusal and can't write it.
+    let mut bob = online(&s, "bob", "pc", &[]).await?;
+    let r = bob.iq_get(Some(&jid("alice")), Element::new("vcard", VCARD4)).await?;
+    assert!(r.to_xml().contains("Alice Liddell"), "{r}");
+    let mut eve = online(&s, "eve", "pc", &[]).await?;
+    let r = eve.iq_get(Some(&jid("alice")), Element::new("vcard", VCARD4)).await?;
+    assert_eq!(error_of(&r), ("not-authorized".into(), "presence-subscription-required".into()));
+    let r = eve.iq_set(Some(&jid("alice")), Element::new("vcard", VCARD4)).await?;
+    assert_eq!(error_of(&r).0, "forbidden");
+    let r = eve.iq_get(Some(&jid("bob")), Element::new("vcard", VCARD4)).await?;
+    assert_eq!(error_of(&r).0, "item-not-found", "{r}");
+
+    // A card published over PEP is what the raw IQ returns.
+    let mut v = Element::new("vcard", VCARD4).child(Element::new("fn", VCARD4).text_child("text", VCARD4, "Alice L."));
+    v.append(Element::new("nickname", VCARD4).text_child("text", VCARD4, "al"));
+    assert_eq!(alice.iq_set(None, publish("urn:xmpp:vcard4", Some("current"), v)).await?.attr("type"), Some("result"));
+    let r = bob.iq_get(Some(&jid("alice")), Element::new("vcard", VCARD4)).await?;
+    assert!(r.to_xml().contains("Alice L.") && !r.to_xml().contains("Liddell"), "{r}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn omemo_device_lists_are_open_to_non_contacts() -> anyhow::Result<()> {
     let s = server(&["alice", "eve"]).await?;
