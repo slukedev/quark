@@ -4,10 +4,12 @@
 //!
 //! The relay is listed by name and, first, by IP address: QXmpp (Kaidan) reads each `host` as
 //! an IP literal and never looks a name up, so with names alone it has no STUN or TURN at all.
-//! XEP-0215 §3 allows either; other clients just get the same relay twice.
+//! XEP-0215 §3 allows either; other clients just get the same relay twice. Only public
+//! addresses are listed from a lookup: a name that resolves to loopback or a private network
+//! (127.0.1.1 from /etc/hosts, a Docker bridge) would be the one address such a client tries.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -31,6 +33,9 @@ const LOOKUP_CACHE: usize = 16;
 pub struct ExtDisco {
     /// Relay names looked up: their addresses (at most one IPv4 and one IPv6) and until when.
     resolved: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+    /// Held while a name is looked up, so requests that miss the cache together wait for one
+    /// lookup instead of each starting their own.
+    lookup: tokio::sync::Mutex<()>,
 }
 
 impl ExtDisco {
@@ -43,15 +48,16 @@ impl ExtDisco {
         if let Some(ip) = external_ip {
             return vec![ip];
         }
-        let now = Instant::now();
-        if let Some((ips, until)) = self.resolved.lock().get(host) {
-            if *until > now {
-                return ips.clone();
-            }
+        if let Some(ips) = self.cached(host) {
+            return ips;
+        }
+        let _lookup = self.lookup.lock().await;
+        if let Some(ips) = self.cached(host) {
+            return ips;
         }
         let found = match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port))).await {
             Ok(Ok(addrs)) => {
-                let addrs: Vec<IpAddr> = addrs.map(|a| a.ip().to_canonical()).collect();
+                let addrs: Vec<IpAddr> = addrs.map(|a| a.ip().to_canonical()).filter(|ip| is_public(*ip)).collect();
                 // One of each family, IPv4 first: it works on more networks.
                 [addrs.iter().find(|a| a.is_ipv4()), addrs.iter().find(|a| a.is_ipv6())].into_iter().flatten().copied().collect()
             }
@@ -64,6 +70,7 @@ impl ExtDisco {
                 Vec::new()
             }
         };
+        let now = Instant::now();
         let ttl = if found.is_empty() { LOOKUP_FAILED_TTL } else { LOOKUP_TTL };
         let mut cache = self.resolved.lock();
         if cache.len() >= LOOKUP_CACHE && !cache.contains_key(host) {
@@ -75,6 +82,49 @@ impl ExtDisco {
         cache.insert(host.to_string(), (found.clone(), now + ttl));
         found
     }
+
+    /// The addresses `host` was last looked up to, while that answer is still fresh.
+    fn cached(&self, host: &str) -> Option<Vec<IpAddr>> {
+        self.resolved.lock().get(host).filter(|(_, until)| *until > Instant::now()).map(|(ips, _)| ips.clone())
+    }
+}
+
+/// Whether a client elsewhere on the internet could reach `ip`: not loopback, unspecified,
+/// private (RFC 1918, ULA), shared (CGNAT), link-local, multicast, broadcast, documentation or
+/// reserved, including IPv4-mapped forms of those.
+fn is_public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => is_public_v6(v6),
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !(ip.is_unspecified()
+        || a == 0
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (a == 100 && (b & 0xc0) == 64)
+        || (a == 192 && b == 0 && ip.octets()[2] == 0)
+        || (a == 198 && (b & 0xfe) == 18)
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || a >= 240)
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    let s0 = ip.segments()[0];
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || (s0 & 0xfe00) == 0xfc00
+        || (s0 & 0xffc0) == 0xfe80
+        || (s0 & 0xffc0) == 0xfec0
+        || (s0 == 0x2001 && ip.segments()[1] == 0x0db8)
+        || (s0 == 0x0100 && ip.segments()[1..4] == [0, 0, 0]))
 }
 
 /// One advertised service.
@@ -198,5 +248,73 @@ impl Module for ExtDisco {
             }
             _ => Err(StanzaError::bad_request()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn public(s: &str) -> bool {
+        is_public(s.parse().unwrap())
+    }
+
+    #[test]
+    fn public_addresses_pass() {
+        for ip in ["1.1.1.1", "203.0.114.7", "100.128.0.1", "172.32.0.1", "2a01:4f8::1", "2606:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(public(ip), "{ip} should be public");
+        }
+    }
+
+    #[test]
+    fn unusable_addresses_are_dropped() {
+        for ip in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "127.0.1.1",
+            "10.0.0.5",
+            "172.17.0.2",
+            "192.168.1.10",
+            "169.254.1.1",
+            "100.64.0.1",
+            "192.0.0.8",
+            "198.18.0.1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "2001:db8::1",
+            "100::1",
+            "::ffff:127.0.1.1",
+            "::ffff:10.1.2.3",
+            "::ffff:172.17.0.2",
+            "::ffff:0.0.0.0",
+        ] {
+            assert!(!public(ip), "{ip} should be dropped");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_lookup_lists_no_address() {
+        let m = ExtDisco::default();
+        assert!(m.addresses("localhost", 3478, None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn configured_external_ip_is_used_as_given() {
+        let m = ExtDisco::default();
+        let ip: IpAddr = "10.0.0.5".parse().unwrap();
+        assert_eq!(m.addresses("turn.example.com", 3478, Some(ip)).await, vec![ip]);
+        assert!(m.addresses("192.0.2.1", 3478, None).await.is_empty());
     }
 }
