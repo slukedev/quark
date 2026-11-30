@@ -528,6 +528,9 @@ pub fn escape(t: &str) -> String {
 pub enum XmlError {
     #[error("not well-formed: {0}")]
     Malformed(String),
+    /// Bytes that aren't UTF-8, the only encoding XMPP allows (RFC 6120 §11.6).
+    #[error("not UTF-8")]
+    Encoding,
     #[error("comments, processing instructions and DTDs aren't allowed")]
     Restricted,
     #[error("stanza too big")]
@@ -547,6 +550,7 @@ impl From<quick_xml::Error> for XmlError {
     fn from(e: quick_xml::Error) -> Self {
         match e {
             quick_xml::Error::Io(io) => XmlError::Io(std::io::Error::new(io.kind(), io.to_string())),
+            quick_xml::Error::Encoding(_) => XmlError::Encoding,
             other => XmlError::Malformed(other.to_string()),
         }
     }
@@ -1035,6 +1039,20 @@ mod tests {
         assert_eq!(Element::parse(&el.to_xml()).unwrap(), el);
         assert!(Element::parse("<a xmlns='u:1' p:x='1'/>").is_err(), "undeclared prefix");
         assert!(Element::parse("<a xmlns='u:1' xmlns:p='u:2' xmlns:q='u:2' p:x='1' q:x='2'/>").is_err(), "same attribute twice");
+    }
+
+    #[tokio::test]
+    async fn bytes_that_are_not_utf8_are_an_encoding_error() {
+        // In text, in an attribute and split across a multi-byte sequence: all must be told
+        // apart from malformed XML so the stream error can be unsupported-encoding (RFC 6120 §11.6).
+        for bad in [&b"<a>\xff\xfe</a>"[..], b"<a v='\xc3\x28'/>", b"<a>caf\xc3</a>"] {
+            let mut data = b"<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'>".to_vec();
+            data.extend_from_slice(bad);
+            let mut r = StreamReader::new(&data[..], 1 << 16);
+            r.next().await.unwrap();
+            let got = r.next().await;
+            assert!(matches!(got, Err(XmlError::Encoding)), "{:?}: {got:?}", String::from_utf8_lossy(bad));
+        }
     }
 
     #[tokio::test]

@@ -571,9 +571,11 @@ async fn inbound_subscription(
                 Ok(true)
             })
             .await?;
+            // The stanza goes out before the roster push, so clients can tell the contact's
+            // answer from a change made on another device (RFC 6121 §3.1.6 and §3.2.3, step 1).
             if up.out {
-                up.push(srv, host, user);
                 deliver(el);
+                up.push(srv, host, user);
             }
         }
         "unsubscribe" => {
@@ -588,9 +590,10 @@ async fn inbound_subscription(
                 Ok(true)
             })
             .await?;
+            // Delivered before the roster push (RFC 6121 §3.3.3, step 1).
             if up.out {
-                up.push(srv, host, user);
                 deliver(el);
+                up.push(srv, host, user);
                 send_unavailable_to(srv, &me, contact).await;
                 srv.emit(&Event::SubscriptionRevoked { user: me.clone(), contact: contact.clone() }).await;
             }
@@ -603,9 +606,11 @@ async fn inbound_subscription(
                 Ok(true)
             })
             .await?;
+            // The stanza goes out before the roster push, so clients can tell the contact's
+            // answer from a change made on another device (RFC 6121 §3.1.6 and §3.2.3, step 1).
             if up.out {
-                up.push(srv, host, user);
                 deliver(el);
+                up.push(srv, host, user);
             }
         }
         _ => {}

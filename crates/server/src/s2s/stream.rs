@@ -326,6 +326,7 @@ impl From<XmlError> for StreamFailure {
             XmlError::TooBig | XmlError::TooDeep => StreamFailure::Local(StreamError::with_text("policy-violation", "Stanza too big.")),
             XmlError::Restricted => StreamFailure::Local(StreamError::new("restricted-xml")),
             XmlError::Malformed(_) => StreamFailure::Local(StreamError::new("not-well-formed")),
+            XmlError::Encoding => StreamFailure::Local(StreamError::new("unsupported-encoding")),
             XmlError::InvalidNamespace => StreamFailure::Local(StreamError::new("invalid-namespace")),
         }
     }
