@@ -70,7 +70,7 @@ max_sessions_per_account = 64
 max_unauthenticated = 2000      # client connections signing in at once (TCP, WebSocket and BOSH together)
 max_unauthenticated_per_ip = 64 # of those, from one address (IPv6: per /64); more are closed at once
 auth_failures_per_minute = 10   # per address; every wrong password counts, also one retried with another mechanism
-registrations_per_hour = 5      # per address (IPv6: per /64) for open sign-up; 4x for members' invites, 4x that in attempts
+registrations_per_hour = 5      # per address (IPv6: per /64) for open sign-up; 4x for members' invites, 4x that in attempts; 20x per trusted_networks address
 trusted_networks = []           # shared addresses (Movim, Trillian, carrier-grade NAT), e.g. ["203.0.113.0/24"]; see below
 
 [tls]
@@ -222,8 +222,10 @@ the Movim host, Trillian's mobile and web apps from Cerulean's servers, and phon
 carrier-grade NAT. Listing those networks in `trusted_networks` (`["203.0.113.0/24",
 "2001:db8::/48"]`) makes failed sign-ins and sign-ups from there count per address and username,
 so one person's typos don't lock out the rest, and lifts the per-address cap on connections
-signing in (they still count toward `max_unauthenticated`). Only list networks you know: from
-them, guessing many accounts' passwords at once is only slowed per account.
+signing in (they still count toward `max_unauthenticated`). Sign-ups keep a per-address cap,
+counted across usernames: one trusted address makes at most 20 times `registrations_per_hour`
+accounts an hour (100 by default), so a script can't sign up name after name. Only list networks
+you know: from them, guessing many accounts' passwords at once is only slowed per account.
 
 ### TCP proxies and the PROXY protocol
 
