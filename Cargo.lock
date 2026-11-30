@@ -3315,6 +3315,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmpp-conformance"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures",
+ "hmac",
+ "pbkdf2",
+ "quark",
+ "quark-testkit",
+ "quick-xml",
+ "rand 0.10.4",
+ "rustls",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "stringprep",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+]
+
+[[package]]
 name = "yasna"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

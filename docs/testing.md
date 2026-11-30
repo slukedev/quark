@@ -61,3 +61,11 @@ quark_core::stanza::{iq, iq_result, error_reply, StanzaError::from_stanza(&el)}
 Stanzas the client receives are in `ns::CLIENT` (`jabber:client`); stream-level elements in
 `ns::STREAM`; SASL in `ns::SASL`, SASL2 in `ns::SASL2`, and so on (`quark_core::ns` has the
 common namespaces as constants).
+
+## The conformance suite
+
+`crates/conformance` is a separate, server-agnostic suite that checks the wire protocol against
+the RFCs and XEP-0479, one test per rule, with the section cited in every assertion. It starts
+its own Quark per test, so `cargo test -p xmpp-conformance` needs nothing else. Add a test there
+when a change is about what a standard requires rather than about a Quark feature; its README
+explains the harness and how MUST and SHOULD rules are reported.
