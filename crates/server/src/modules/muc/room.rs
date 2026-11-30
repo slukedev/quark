@@ -3,7 +3,7 @@
 //! history and subject. Everything here is synchronous and does no I/O: handlers fill an
 //! [`Out`] with stanzas and storage changes, and the service delivers and saves them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use quark_core::{ns, Condition, Element, ErrorType, Jid, StanzaError};
@@ -20,6 +20,8 @@ pub const REACTIONS: &str = "urn:xmpp:reactions:0";
 const OMEMO_2: &str = "urn:xmpp:omemo:2";
 /// XEP-0317: hats are the room's to hand out, and this one hands out none.
 const HATS: &str = "urn:xmpp:hats:0";
+/// Tigase's offline-member field in the registration form (Siskin's per-room push switch).
+pub const OFFLINE_MEMBER: &str = "{http://tigase.org/protocol/muc}offline";
 
 /// Devices one person can join with under the same nickname.
 const MAX_SESSIONS: usize = 20;
@@ -115,6 +117,9 @@ pub struct AffEntry {
     /// Registered with the room (reserved for this person).
     pub nick: Option<String>,
     pub last_nick: Option<String>,
+    /// Registered as an offline member (Tigase's `{http://tigase.org/protocol/muc}offline`):
+    /// woken by push for the room's messages while none of their devices is in it.
+    pub offline: bool,
 }
 
 /// One device in the room.
@@ -423,6 +428,12 @@ pub struct Room {
     pub subject: Option<Subject>,
     /// Created and not configured yet: only owners get in (XEP-0045 §10.1.1).
     pub locked_since: Option<Instant>,
+    /// The owner asked for the settings form while the room was locked: someone is filling it
+    /// in, so the room waits longer before it's accepted as an instant room.
+    pub form_requested: bool,
+    /// Made from a settings form before anyone joined (see `Service::create_configured`): kept
+    /// while empty, even if temporary, until someone comes in.
+    pub awaiting_first_join: bool,
     pub salt: String,
     pub created: i64,
     pub creator: Option<Jid>,
@@ -450,6 +461,8 @@ impl Room {
             history_bytes: 0,
             subject: None,
             locked_since: None,
+            form_requested: false,
+            awaiting_first_join: false,
             salt: hex::encode(rand::random::<[u8; 16]>()),
             created: now,
             creator,
@@ -476,7 +489,10 @@ impl Room {
         r.set_vcard_inner(s.row.vcard);
         for a in s.affiliations {
             if let Ok(j) = Jid::parse(&a.jid) {
-                r.affiliations.insert(j, AffEntry { affiliation: a.affiliation, reason: a.reason, nick: a.nick, last_nick: a.last_nick });
+                r.affiliations.insert(
+                    j,
+                    AffEntry { affiliation: a.affiliation, reason: a.reason, nick: a.nick, last_nick: a.last_nick, offline: a.offline },
+                );
             }
         }
         for h in s.history {
@@ -524,7 +540,9 @@ impl Room {
         }
         let row = match self.affiliations.get(bare) {
             Some(a) => aff_row(bare, a),
-            None => AffRow { jid: bare.to_string(), affiliation: Affiliation::None, reason: None, nick: None, last_nick: None },
+            None => {
+                AffRow { jid: bare.to_string(), affiliation: Affiliation::None, reason: None, nick: None, last_nick: None, offline: false }
+            }
         };
         out.db.push(Op::Affiliation(row));
     }
@@ -794,6 +812,7 @@ impl Room {
         let session = Session { jid: j.from.clone(), presence: base };
         self.by_session.insert(j.from.clone(), nick.clone());
         self.empty_since = None;
+        self.awaiting_first_join = false;
         let mut own_codes = Vec::new();
         if self.config.non_anonymous() {
             own_codes.push(100);
@@ -1049,6 +1068,7 @@ impl Room {
     fn after_leave(&mut self, out: &mut Out) {
         if self.occupants.is_empty() {
             self.empty_since = Some(Instant::now());
+            // A locked room's archive is empty: whatever was said there unlocked it first.
             if !self.config.persistent || self.locked_since.is_some() {
                 self.close(out);
             }
@@ -1384,8 +1404,10 @@ impl Room {
                     return Err(err(Condition::ResourceConstraint, "This group chat has too many members."));
                 }
                 standing += 1;
-                self.affiliations
-                    .insert(invitee.clone(), AffEntry { affiliation: Affiliation::Member, reason: None, nick: None, last_nick: None });
+                self.affiliations.insert(
+                    invitee.clone(),
+                    AffEntry { affiliation: Affiliation::Member, reason: None, nick: None, last_nick: None, offline: false },
+                );
                 self.save_affiliation(&invitee, out);
             }
             if self.invited.len() >= MAX_PENDING_INVITES && !self.invited.contains_key(&invitee) {
@@ -1751,9 +1773,9 @@ impl Room {
         let prev = self.affiliations.remove(jid);
         // None means no entry at all; a reserved nickname only stays with members and up.
         if aff != Affiliation::None {
-            let (nick, last_nick) = prev.map_or((None, None), |p| (p.nick, p.last_nick));
-            let nick = if aff >= Affiliation::Member { nick } else { None };
-            self.affiliations.insert(jid.clone(), AffEntry { affiliation: aff, reason: reason.clone(), nick, last_nick });
+            let (nick, last_nick, offline) = prev.map_or((None, None, false), |p| (p.nick, p.last_nick, p.offline));
+            let (nick, offline) = if aff >= Affiliation::Member { (nick, offline) } else { (None, false) };
+            self.affiliations.insert(jid.clone(), AffEntry { affiliation: aff, reason: reason.clone(), nick, last_nick, offline });
         }
         self.save_affiliation(jid, out);
         let nicks: Vec<String> = self.occupants.values().filter(|o| o.bare == *jid).map(|o| o.nick.clone()).collect();
@@ -1816,14 +1838,16 @@ impl Room {
                 self.remove_occupant(&n, &[322], None, None, out);
             }
         }
-        if self.occupants.is_empty() && !self.config.persistent {
+        if self.occupants.is_empty() && !self.config.persistent && !self.awaiting_first_join {
             self.close(out);
         }
         Ok(())
     }
 
-    /// The owner accepts the defaults for a new room (an instant room, §10.1.2).
+    /// The owner accepts the defaults for a new room (an instant room, §10.1.2), or the room
+    /// accepts them for an owner who never says (see `Service::sweep`). Nothing when it isn't locked.
     pub fn unlock(&mut self, out: &mut Out) {
+        self.form_requested = false;
         if self.locked_since.take().is_some() && self.config.persistent {
             out.db.push(Op::Snapshot(Box::new(self.snapshot())));
         }
@@ -1836,17 +1860,26 @@ impl Room {
         if self.aff(&bare, admin) == Affiliation::Outcast {
             return Err(err(Condition::Forbidden, "You've been banned from this group chat."));
         }
-        let q = Element::new("query", ns::REGISTER);
-        if let Some(n) = self.affiliations.get(&bare).and_then(|a| a.nick.clone()) {
-            return Ok(q.child(Element::new("registered", ns::REGISTER)).text_child("username", ns::REGISTER, n));
+        let mut q = Element::new("query", ns::REGISTER);
+        let entry = self.affiliations.get(&bare).filter(|a| a.nick.is_some());
+        if let Some(n) = entry.and_then(|a| a.nick.clone()) {
+            q.append(Element::new("registered", ns::REGISTER));
+            q.append(Element::new("username", ns::REGISTER).text(n));
+        } else {
+            q.append(Element::new("instructions", ns::REGISTER).text("Choose the nickname to keep for yourself in this group chat."));
         }
-        Ok(q.text_child("instructions", ns::REGISTER, "Choose the nickname to keep for yourself in this group chat.").child(
+        // XEP-0077 §3.1 lets a registered entity see its fields with their values. Siskin reads
+        // Tigase's offline-member field from this form to show (and change) whether the room
+        // wakes the phone while the app is closed, so the form comes with `<registered/>` too.
+        q.append(
             crate::modules::forms::Form::new("form", "http://jabber.org/protocol/muc#register")
                 .title("Register with the group chat")
-                .field("muc#register_roomnick", "text-single", "Nickname", None)
+                .field("muc#register_roomnick", "text-single", "Nickname", entry.and_then(|a| a.nick.as_deref()))
                 .required()
+                .boolean(OFFLINE_MEMBER, "Notify my phone of messages while I'm away", entry.is_some_and(|a| a.offline))
                 .build(),
-        ))
+        );
+        Ok(q)
     }
 
     pub fn register_set(&mut self, from: &Jid, admin: bool, q: &Element, out: &mut Out) -> Result<(), StanzaError> {
@@ -1858,6 +1891,7 @@ impl Room {
         if q.has_child("remove", ns::REGISTER) {
             let Some(e) = self.affiliations.get_mut(&bare) else { return Ok(()) };
             e.nick = None;
+            e.offline = false;
             if e.affiliation == Affiliation::Member {
                 self.set_affiliation(&bare, Affiliation::None, None, None, out);
             } else {
@@ -1872,6 +1906,7 @@ impl Room {
             return Ok(());
         }
         let v = crate::modules::forms::Values::parse(x);
+        let offline = v.boolean(OFFLINE_MEMBER).map_err(|_| err(Condition::BadRequest, "Say yes or no to notifications while away."))?;
         let nick = v
             .get("muc#register_roomnick")
             .map(str::trim)
@@ -1913,11 +1948,16 @@ impl Room {
             reason: None,
             nick: None,
             last_nick: None,
+            offline: false,
         });
         if e.affiliation < Affiliation::Member {
             e.affiliation = Affiliation::Member;
         }
         e.nick = Some(nick);
+        // A form without the field (any client but Siskin) leaves the choice as it was.
+        if let Some(o) = offline {
+            e.offline = o;
+        }
         self.save_affiliation(&bare, out);
         if became_member {
             // Their role stays: they could talk already, and nothing else changes with it.
@@ -1927,6 +1967,18 @@ impl Room {
             }
         }
         Ok(())
+    }
+
+    /// Members registered as offline members who have no device in the room, at most `max`:
+    /// the people to wake with a push for a message in it, the sender aside.
+    pub fn offline_members(&self, sender: &Jid, max: usize) -> Vec<Jid> {
+        let present: HashSet<&Jid> = self.occupants.values().map(|o| &o.bare).collect();
+        self.affiliations
+            .iter()
+            .filter(|(j, a)| a.offline && a.nick.is_some() && *j != sender && !present.contains(j))
+            .map(|(j, _)| j.clone())
+            .take(max)
+            .collect()
     }
 
     /// disco#info node `x-roomuser-item` (§7.12): the nickname someone registered.
@@ -2082,6 +2134,7 @@ fn aff_row(j: &Jid, a: &AffEntry) -> AffRow {
         reason: a.reason.clone(),
         nick: a.nick.clone(),
         last_nick: a.last_nick.clone(),
+        offline: a.offline,
     }
 }
 
@@ -2276,7 +2329,8 @@ mod tests {
         let mut r = room();
         r.config.members_only = true;
         assert_eq!(join(&mut r, "a@x/1", "alice").unwrap_err().condition, Condition::RegistrationRequired);
-        r.affiliations.insert(j("a@x"), AffEntry { affiliation: Affiliation::Member, reason: None, nick: None, last_nick: None });
+        r.affiliations
+            .insert(j("a@x"), AffEntry { affiliation: Affiliation::Member, reason: None, nick: None, last_nick: None, offline: false });
         r.config.password = Some("pw".into());
         assert_eq!(join(&mut r, "a@x/1", "alice").unwrap_err().condition, Condition::NotAuthorized);
         r.config.password = None;
@@ -2456,7 +2510,7 @@ mod tests {
     }
 
     fn aff(a: Affiliation) -> AffEntry {
-        AffEntry { affiliation: a, reason: None, nick: None, last_nick: None }
+        AffEntry { affiliation: a, reason: None, nick: None, last_nick: None, offline: false }
     }
 
     fn register(nick: &str) -> Element {
@@ -2660,7 +2714,8 @@ mod tests {
     #[test]
     fn kicking_needs_a_moderator_and_spares_admins() {
         let mut r = room();
-        r.affiliations.insert(j("o@x"), AffEntry { affiliation: Affiliation::Owner, reason: None, nick: None, last_nick: None });
+        r.affiliations
+            .insert(j("o@x"), AffEntry { affiliation: Affiliation::Owner, reason: None, nick: None, last_nick: None, offline: false });
         join(&mut r, "o@x/1", "owner").unwrap();
         join(&mut r, "b@x/1", "bob").unwrap();
         let kick = |nick: &str| {

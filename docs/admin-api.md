@@ -215,12 +215,17 @@ Accounts move between servers in the Portable Import/Export Format, which Prosod
   when given. Accounts that already exist, invalid usernames and domains this server doesn't
   serve are skipped (nothing is overwritten); `invalid` when the text isn't an export or holds no
   accounts. Up to 32 MB per request.
-  - Keys come from `<scram-credentials/>` (SHA-1, SHA-256, SHA-512 sharing one salt), else from a
-    plain `password` attribute (kept as is, whatever `minPassword` says), else the
-    account gets a random password and a note suggests a reset invite.
-  - Prosody keeps SCRAM-SHA-1 keys only. Those accounts sign in with SCRAM-SHA-1 or PLAIN; apps
-    that insist on SCRAM-SHA-256 fail until the first PLAIN sign-in, which fills in the other
-    keys, or a new password. `notes` lists them.
+  - Keys come from `<scram-credentials/>` (SHA-1, SHA-256, SHA-512, each with its own salt and
+    iteration count), else from a plain `password` attribute (kept as is, whatever
+    `minPassword` says), else the account gets a random password and a note suggests a reset
+    invite.
+  - Prosody keeps SCRAM-SHA-1 keys only, and ejabberd may keep SCRAM-SHA-256 only. Apps that
+    sign in only with a hash the account has no keys for are told the password is wrong:
+    SCRAM-SHA-1 locks out Dino, Movim and Pidgin; SCRAM-SHA-256 Beagle IM and Siskin;
+    SCRAM-SHA-512 Conversations, Monal and Kaidan. (Saying anything else would tell anyone which
+    usernames exist.) One sign-in with the password on the dashboard, or in an app that uses
+    PLAIN, fills in the other keys, as does a new password. `notes` has one line per missing
+    hash, and the server log says when a sign-in was refused for this reason.
   - Imports don't send welcome messages.
 
 ### Invites (XEP-0401 / XEP-0379)

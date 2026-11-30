@@ -56,7 +56,7 @@ fn load(c: &rusqlite::Connection, o: &Owner) -> rusqlite::Result<Current> {
     let Some(id) = info.attr("id") else { return Ok(cur) };
     cur.id = Some(id.to_string());
     cur.public = store::node(c, o, DATA)?.is_some_and(|cfg| cfg.access == Access::Open);
-    if let Some(item) = store::items_by_id(c, o, DATA, &[id.to_string()], usize::MAX)?.pop().and_then(|i| i.payload()) {
+    if let Some(item) = store::items_by_id(c, o, DATA, &[id.to_string()], usize::MAX, i64::MIN)?.pop().and_then(|i| i.payload()) {
         let kind = info.attr("type").unwrap_or("image/png").to_string();
         cur.data = Some((item.text_content().split_whitespace().collect(), kind));
     }

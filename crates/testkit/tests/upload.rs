@@ -45,6 +45,24 @@ async fn the_upload_service_is_discoverable() -> anyhow::Result<()> {
     let form = q.get_child("x", ns::DATA_FORMS).expect("the size form");
     let max = form.children().find(|f| f.attr("var") == Some("max-file-size")).and_then(|f| f.child_text("value", ns::DATA_FORMS));
     assert_eq!(max.as_deref(), Some("104857600"));
+    // Conversations uploads full-size avatars only when `#profile` is listed.
+    for purpose in ["profile", "message"] {
+        let var = format!("urn:xmpp:http:upload:purpose:0#{purpose}");
+        assert!(q.children().any(|c| c.name() == "feature" && c.attr("var") == Some(var.as_str())), "{info}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn slot_requests_with_a_purpose_are_granted() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    let mut alice = s.login("alice", "password-a").await?;
+    for purpose in ["profile", "message"] {
+        let req = slot_request("avatar.jpg", 1000, Some("image/jpeg")).child(Element::new(purpose, "urn:xmpp:http:upload:purpose:0"));
+        let r = alice.iq_get(Some(SERVICE), req).await?;
+        assert!(r.has_child("slot", ns::HTTP_UPLOAD), "{r}");
+    }
     Ok(())
 }
 

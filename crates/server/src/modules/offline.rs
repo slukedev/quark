@@ -14,7 +14,8 @@ use crate::sessions::SessionHandle;
 
 pub static MIGRATION: Migration = Migration {
     module: "offline",
-    steps: &["CREATE TABLE offline (
+    steps: &[
+        "CREATE TABLE offline (
         id INTEGER PRIMARY KEY,
         host TEXT NOT NULL,
         user TEXT NOT NULL,
@@ -22,12 +23,74 @@ pub static MIGRATION: Migration = Migration {
         xml TEXT NOT NULL,
         FOREIGN KEY (host, user) REFERENCES accounts(host, user) ON DELETE CASCADE
     );
-    CREATE INDEX offline_by_user ON offline (host, user, id);"],
+    CREATE INDEX offline_by_user ON offline (host, user, id);",
+        // The devices (SASL2 user-agent ids) that have bound with Bind2, so a new one can be
+        // told from one that catches up from the archive.
+        "CREATE TABLE offline_devices (
+        host TEXT NOT NULL,
+        user TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        seen INTEGER NOT NULL,
+        PRIMARY KEY (host, user, agent),
+        FOREIGN KEY (host, user) REFERENCES accounts(host, user) ON DELETE CASCADE
+    ) WITHOUT ROWID",
+    ],
 };
 
 /// Messages kept per account; the oldest go first.
 const MAX_PER_ACCOUNT: i64 = 1_000;
 const KEEP_MS: i64 = 30 * 86_400_000;
+/// Devices remembered per account (any client can make up ids); the one seen longest ago is
+/// forgotten first, and would get offline messages once more if it came back.
+const MAX_DEVICES: i64 = 64;
+
+/// Whether the device `agent` has had its offline messages handled before (see
+/// [`device_handled`]), and so catches up from the archive. When that can't be told (a database
+/// error), it has: the device is then assumed to catch up from the archive, as XEP-0386 §3.2
+/// expects. Only looks: a device is noted once a session of it got its messages, so a first
+/// connection that drops before then doesn't cost the next one its messages.
+pub async fn known_device(srv: &Server, host: &str, user: &str, agent: &str) -> bool {
+    let (h, u, a) = (host.to_string(), user.to_string(), agent.to_string());
+    let r = srv
+        .db
+        .read(move |c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM offline_devices WHERE host = ?1 AND user = ?2 AND agent = ?3)",
+                params![h, u, a],
+                |r| r.get(0),
+            )
+        })
+        .await;
+    r.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "couldn't look up a device signing in");
+        true
+    })
+}
+
+/// Notes that a session of the device `agent` had its offline messages handled, so its next
+/// Bind2 sign-in catches up from the archive. Keeps [`MAX_DEVICES`] per account.
+async fn device_handled(srv: &Server, host: &str, user: &str, agent: &str) {
+    let (h, u, a, now) = (host.to_string(), user.to_string(), agent.to_string(), quark_core::time::now_ms());
+    let r = srv
+        .db
+        .write(move |t| {
+            let updated =
+                t.execute("UPDATE offline_devices SET seen = ?4 WHERE host = ?1 AND user = ?2 AND agent = ?3", params![h, u, a, now])?;
+            if updated == 0 {
+                t.execute("INSERT INTO offline_devices (host, user, agent, seen) VALUES (?1, ?2, ?3, ?4)", params![h, u, a, now])?;
+                t.execute(
+                    "DELETE FROM offline_devices WHERE host = ?1 AND user = ?2 AND agent NOT IN
+                       (SELECT agent FROM offline_devices WHERE host = ?1 AND user = ?2 ORDER BY seen DESC, agent LIMIT ?3)",
+                    params![h, u, MAX_DEVICES],
+                )?;
+            }
+            Ok(())
+        })
+        .await;
+    if let Err(e) = r {
+        tracing::warn!(error = %e, "couldn't note a device signing in");
+    }
+}
 
 /// Messages worth keeping: something a person reads, or an explicit `<store/>` hint.
 pub fn storable(msg: &Element) -> bool {
@@ -45,12 +108,15 @@ pub fn storable(msg: &Element) -> bool {
         || msg.get_child("x", ns::MUC_USER).is_some_and(|x| x.has_child("invite", ns::MUC_USER))
 }
 
-/// Hands stored messages to a session that just came online, oldest first. A Bind2 session
-/// gets them from the archive instead (XEP-0386 §3.2), so those are only cleared; messages the
-/// archive doesn't have (history off, or the account's archive preferences) are still sent.
+/// Hands stored messages to a session that just came online, oldest first. A Bind2 session from
+/// a device seen before gets them from the archive instead (XEP-0386 §3.2), so those are only
+/// cleared; messages the archive doesn't have (history off, or the account's archive
+/// preferences) are still sent. A device's first Bind2 session gets them all (see
+/// [`known_device`]), and only then is the device noted as having had them.
 pub async fn flush(srv: &Arc<Server>, host: &Arc<Host>, session: &Arc<SessionHandle>) {
     let Some(user) = session.jid.node().map(str::to_string) else { return };
     let h = host.domain.clone();
+    let account = user.clone();
     let rows: Vec<(i64, i64, String)> = match srv
         .db
         .write(move |t| {
@@ -76,6 +142,7 @@ pub async fn flush(srv: &Arc<Server>, host: &Arc<Host>, session: &Arc<SessionHan
     } else {
         Default::default()
     };
+    let mut fetched = false;
     for (_, stamp, mut m) in rows {
         if archive_id(&m, &bare).is_some_and(|id| archived.contains(&id)) {
             continue;
@@ -87,7 +154,16 @@ pub async fn flush(srv: &Arc<Server>, host: &Arc<Host>, session: &Arc<SessionHan
         if !m.has_child("delay", ns::DELAY) {
             m.append(quark_core::stanza::delay(&host.domain, stamp));
         }
-        session.send(m);
+        fetched |= session.send(m);
+    }
+    if fetched {
+        super::push::offline_fetched(srv, session).await;
+    }
+    // Handed to the session (with stream management, ones it never acknowledges are handed back
+    // when it ends), or there were none: the device's next Bind2 sign-in catches up from the
+    // archive.
+    if let Some(agent) = &session.info.device {
+        device_handled(srv, &host.domain, &account, agent).await;
     }
 }
 
@@ -160,6 +236,22 @@ impl Module for Offline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn devices_are_noted_once_handled_and_bounded_per_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = crate::run::test_server(dir.path(), "");
+        srv.accounts.create("a.test", "sam", "pencil-pencil", crate::accounts::Role::Member).await.unwrap();
+        assert!(!known_device(&srv, "a.test", "sam", "phone").await);
+        assert!(!known_device(&srv, "a.test", "sam", "phone").await, "looking doesn't note it");
+        device_handled(&srv, "a.test", "sam", "phone").await;
+        assert!(known_device(&srv, "a.test", "sam", "phone").await);
+        for i in 0..MAX_DEVICES + 10 {
+            device_handled(&srv, "a.test", "sam", &format!("d{i}")).await;
+        }
+        let n: i64 = srv.db.read(|c| c.query_row("SELECT COUNT(*) FROM offline_devices", [], |r| r.get(0))).await.unwrap();
+        assert_eq!(n, MAX_DEVICES);
+    }
 
     #[test]
     fn stores_bodies_but_not_chat_states_or_no_store() {

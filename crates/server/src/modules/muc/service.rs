@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
@@ -33,8 +33,25 @@ const MUC_REGISTER: &str = "http://jabber.org/protocol/muc#register";
 const MAX_ROOMS_PER_CREATOR: usize = 100;
 /// Temporary rooms a service holds in memory at once.
 const MAX_TEMPORARY_ROOMS: usize = 10_000;
-/// A new room nobody finished setting up is removed after this.
-pub const LOCK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Rooms one person can have made from a settings form and not joined yet.
+const MAX_UNJOINED_PER_CREATOR: usize = 5;
+/// A new room stays locked (XEP-0045 §10.1.1) until its owner configures it or accepts the
+/// default settings (§10.1.2). Dino, Trillian, and Pidgin or Movim when the person closes the
+/// settings dialog, never do either, so after this the room accepts the defaults for them (an
+/// instant room) and others can join. Clients that configure new rooms ask for the settings form
+/// as soon as they see status 201, within a second or two even on a slow phone link, and that
+/// moves them to [`INSTANT_ROOM_AFTER_FORM`]; this only has to cover a person answering Pidgin's
+/// "configure, or accept the defaults?" question, while keeping the wait for people the creator
+/// invited out of band short (the sweep runs every 10 seconds, so the room opens 30 to 40
+/// seconds after it was made). The owner sending a message or inviting someone accepts the
+/// defaults at once, and so does changing an affiliation unless they have the form open.
+pub const INSTANT_ROOM_AFTER: Duration = Duration::from_secs(30);
+/// The same once the owner has asked for the settings form: a person is filling it in, and the
+/// room shouldn't open to others before their settings (members only, a password) apply.
+pub const INSTANT_ROOM_AFTER_FORM: Duration = Duration::from_secs(10 * 60);
+/// A temporary room made from a settings form before anyone joined it is removed after this
+/// when nobody came in (a persistent one is stored, and only leaves memory).
+pub const UNJOINED_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// An empty persistent room leaves memory after this (it's read back when needed).
 pub const IDLE_UNLOAD: Duration = Duration::from_secs(10 * 60);
 const MAX_VCARD_BYTES: usize = 192 * 1024;
@@ -51,6 +68,8 @@ pub struct Summary {
     pub locked: bool,
     pub occupants: usize,
     pub creator: Option<String>,
+    /// Made from a settings form and nobody has joined yet.
+    pub awaiting_first_join: bool,
 }
 
 impl Summary {
@@ -64,12 +83,17 @@ impl Summary {
             locked: r.locked_since.is_some(),
             occupants: r.occupant_count(),
             creator: r.creator.as_ref().map(Jid::to_string),
+            awaiting_first_join: r.awaiting_first_join,
         }
+    }
+
+    fn unjoined_by(&self, creator: &str) -> bool {
+        self.awaiting_first_join && self.creator.as_deref() == Some(creator)
     }
 
     /// What a persistent room looks like while it's only in storage.
     fn stored(r: &Room) -> Summary {
-        Summary { locked: false, occupants: 0, ..Summary::of(r) }
+        Summary { locked: false, occupants: 0, awaiting_first_join: false, ..Summary::of(r) }
     }
 
     fn from_config(json: &str) -> Summary {
@@ -83,6 +107,7 @@ impl Summary {
             locked: false,
             occupants: 0,
             creator: None,
+            awaiting_first_join: false,
         }
     }
 }
@@ -130,6 +155,25 @@ fn err(c: Condition, text: &str) -> StanzaError {
 
 fn no_room(jid: &str) -> StanzaError {
     err(Condition::ItemNotFound, &format!("There's no group chat called {jid}."))
+}
+
+/// The submitted form of an owner's settings change (`muc#owner` set), if that's what `el` is.
+fn owner_submit(el: &Element) -> Option<&Element> {
+    if el.name() != "iq" || el.attr("type") != Some("set") {
+        return None;
+    }
+    el.get_child("query", ns::MUC_OWNER).and_then(form::find).filter(|x| x.attr("type") == Some("submit"))
+}
+
+/// A submitted settings form's answers.
+fn config_values(x: &Element) -> Result<Values, StanzaError> {
+    // Room for the owner and admin lists, and one more to tell a list that's too long from one
+    // that just fits (a cut list would demote whoever was cut).
+    let v = Values::parse_up_to(x, super::room::MAX_ITEMS_PER_REQUEST + 1);
+    if v.form_type().is_some_and(|t| t != super::config::ROOMCONFIG) {
+        return Err(err(Condition::BadRequest, "That isn't a group chat settings form."));
+    }
+    Ok(v)
 }
 
 impl Service {
@@ -453,17 +497,25 @@ impl Service {
         Ok(())
     }
 
+    /// A new room called `node` with default settings, owned by whoever made it.
+    fn new_room(&self, from: &Jid, node: &str) -> Result<Room, StanzaError> {
+        let jid = Jid::from_parts(Some(node), &self.domain, None).map_err(|_| StanzaError::new(Condition::JidMalformed))?;
+        let bare = from.to_bare();
+        let mut room = Room::new(jid, Config::default(), Some(bare.clone()), quark_core::time::now_ms());
+        room.affiliations.insert(
+            bare,
+            super::room::AffEntry { affiliation: Affiliation::Owner, reason: None, nick: None, last_nick: None, offline: false },
+        );
+        Ok(room)
+    }
+
     /// A presence for a room that doesn't exist yet: make it (locked until its owner configures
     /// it, unless the client is too old to know how, §10.1).
     async fn create(&self, srv: &Arc<Server>, from: &Jid, node: &str, el: &Element) -> Result<(Arc<RoomCell>, bool), StanzaError> {
         self.may_create(srv, from).await?;
-        let jid = Jid::from_parts(Some(node), &self.domain, None).map_err(|_| StanzaError::new(Condition::JidMalformed))?;
-        let bare = from.to_bare();
-        let mut room = Room::new(jid, Config::default(), Some(bare.clone()), quark_core::time::now_ms());
-        room.affiliations
-            .insert(bare, super::room::AffEntry { affiliation: Affiliation::Owner, reason: None, nick: None, last_nick: None });
+        let mut room = self.new_room(from, node)?;
         if el.has_child("x", ns::MUC) {
-            room.locked_since = Some(std::time::Instant::now());
+            room.locked_since = Some(Instant::now());
         }
         let cell = RoomCell::new(room);
         let mut m = self.rooms.write();
@@ -474,6 +526,44 @@ impl Service {
                 Ok((cell, true))
             }
         }
+    }
+
+    /// An owner's settings form for a room that doesn't exist yet. Beagle IM and Siskin
+    /// (TigaseSwift) send a new room's settings first and then join without configuring it,
+    /// because Tigase makes the room from that form. In XEP-0045 the first join makes the room
+    /// (§10.1.1), so without this they'd get item-not-found and then a room locked for good.
+    /// The room is made here, configured from the form, unlocked, with the sender as its owner;
+    /// their join then enters it like any other (no status 201). Asking for the form of a room
+    /// that doesn't exist still gets item-not-found.
+    async fn create_configured(&self, srv: &Arc<Server>, from: &Jid, node: &str, el: &Element) -> Result<(), StanzaError> {
+        let x = owner_submit(el).ok_or_else(StanzaError::bad_request)?;
+        let v = config_values(x)?;
+        self.may_create(srv, from).await?;
+        let creator = from.to_bare().to_string();
+        let unjoined = self.cells().iter().filter(|c| c.summary.lock().unjoined_by(&creator)).count();
+        if unjoined >= MAX_UNJOINED_PER_CREATOR {
+            return Err(err(Condition::ResourceConstraint, "Join the group chats you've just created first."));
+        }
+        let mut room = self.new_room(from, node)?;
+        room.awaiting_first_join = true;
+        let mut out = Out::default();
+        if !v.is_empty() {
+            // Configured before anyone can see it, so nobody gets in under other settings.
+            room.configure(&v, &mut out)?;
+        }
+        let cell = RoomCell::new(room);
+        {
+            let mut m = self.rooms.write();
+            if m.contains_key(node) {
+                return Err(err(Condition::Conflict, "Someone just created a group chat with that name."));
+            }
+            m.insert(node.to_string(), cell.clone());
+        }
+        let mut guard = cell.state.clone().lock_owned().await;
+        guard.logging = guard.config.archive && self.history_on(srv);
+        out.push(iq_result(el));
+        self.finish(srv, &cell, guard, out).await;
+        Ok(())
     }
 
     async fn handle_room(&self, srv: &Arc<Server>, from: &Jid, to: &Jid, node: &str, el: Element) {
@@ -489,6 +579,12 @@ impl Service {
         let (cell, room, created) = match opened {
             Some((c, r)) => (c, r, false),
             None => {
+                if nick.is_none() && owner_submit(&el).is_some() {
+                    if let Err(e) = self.create_configured(srv, from, node, &el).await {
+                        self.reply_error(srv, &el, e);
+                    }
+                    return;
+                }
                 let joining = el.name() == "presence" && kind.is_none() && nick.is_some();
                 if !joining {
                     if el.name() != "presence" {
@@ -581,6 +677,14 @@ impl Service {
         let r: Result<(), StanzaError> = match (nick, kind) {
             (None, Some("groupchat")) => match room.prepare_message(from, &el) {
                 Ok(Some(p)) => {
+                    // Only the owner gets this far in a locked room: saying something there
+                    // means they're using it as it is (an instant room, §10.1.2), which clients
+                    // that never configure new rooms, like Dino, don't otherwise say. A chat
+                    // state or marker (not archived) doesn't count: apps send those while their
+                    // person is still filling in the settings form.
+                    if p.archive {
+                        room.unlock(&mut out);
+                    }
                     self.publish(srv, &mut room, p, &mut out).await;
                     Ok(())
                 }
@@ -613,7 +717,11 @@ impl Service {
     /// Invitations, declines and voice requests: non-groupchat messages to the room itself.
     fn room_normal_message(&self, room: &mut Room, from: &Jid, admin: bool, el: &Element, out: &mut Out) -> Result<(), StanzaError> {
         if let Some(x) = el.get_child("x", ns::MUC_USER) {
-            return room.invitations(from, admin, x, out);
+            room.invitations(from, admin, x, out)?;
+            // The owner of a locked room invited someone, who couldn't get in: it's an instant
+            // room now (§10.1.2; see the groupchat case in `room_message`).
+            room.unlock(out);
+            return Ok(());
         }
         if let Some(x) = form::find(el) {
             let v = Values::parse(x);
@@ -648,7 +756,17 @@ impl Service {
         if p.archive && sid.is_none() {
             sid = Some(quark_core::new_id());
         }
+        // Members who asked to be woken while away (Siskin's per-room push), who'd otherwise
+        // miss it: their devices left the room when the app was closed.
+        let away = match crate::modules::push::priority(&p.msg) {
+            Some(_) => room.offline_members(&p.sender, crate::modules::push::MAX_ROOM_MEMBERS),
+            None => Vec::new(),
+        };
+        let for_push = (!away.is_empty()).then(|| p.msg.clone());
         room.commit_message(p, sid, quark_core::time::now_ms(), out);
+        if let Some(m) = for_push {
+            tokio::spawn(crate::modules::push::room_members(srv.clone(), away, m));
+        }
         // A retracted or moderated message leaves the archive too, with a tombstone in its
         // place, so reading back doesn't bring it back.
         if let Some(t) = tombstone.filter(|_| room.logging) {
@@ -717,9 +835,20 @@ impl Service {
             ns::DISCO_ITEMS if get => Ok(Some(Element::new("query", ns::DISCO_ITEMS).attr_opt("node", p.attr("node")))),
             ns::PING if get => Ok(None),
             ns::MUC_ADMIN if get => room.admin_get(from, admin, p).map(Some),
-            ns::MUC_ADMIN => room.admin_set(from, admin, p, &mut out).map(|_| None),
+            ns::MUC_ADMIN => room.admin_set(from, admin, p, &mut out).map(|()| {
+                // Adding members or admins to a locked room is setting it up to use as it is
+                // (§10.1.2; see the groupchat case in `room_message`), unless the owner has the
+                // settings form open: then it's part of filling it in.
+                if !room.form_requested {
+                    room.unlock(&mut out);
+                }
+                None
+            }),
             ns::MUC_OWNER if !owner => Err(err(Condition::Forbidden, "Only owners can change this group chat's settings.")),
             ns::MUC_OWNER if get => {
+                if room.locked_since.is_some() {
+                    room.form_requested = true;
+                }
                 let admins = room.with_affiliation(Affiliation::Admin);
                 Ok(Some(Element::new("query", ns::MUC_OWNER).child(room.config.form(&room.owners(), &admins))))
             }
@@ -829,12 +958,7 @@ impl Service {
                 Ok(())
             }
             Some("submit") => {
-                // Room for the owner and admin lists, and one more to tell a list that's too
-                // long from one that just fits (a cut list would demote whoever was cut).
-                let v = Values::parse_up_to(x, super::room::MAX_ITEMS_PER_REQUEST + 1);
-                if v.form_type().is_some_and(|t| t != super::config::ROOMCONFIG) {
-                    return Err(err(Condition::BadRequest, "That isn't a group chat settings form."));
-                }
+                let v = config_values(x)?;
                 if v.is_empty() {
                     room.unlock(out);
                     return Ok(());
@@ -940,6 +1064,12 @@ impl Service {
         let mut out = Out::default();
         let p = room.prepare_post(nick, body);
         match p {
+            // Nothing goes into the archive of a room that isn't set up and joined yet, so
+            // closing one (its owner left, or never came) never loses history.
+            Ok(_) if room.locked_since.is_some() || room.awaiting_first_join => {
+                self.finish(srv, &cell, room, out).await;
+                return Err(err(Condition::ItemNotFound, "This group chat is still being set up."));
+            }
             Ok(p) => self.publish(srv, &mut room, p, &mut out).await,
             Err(e) => {
                 self.finish(srv, &cell, room, out).await;
@@ -977,16 +1107,30 @@ impl Service {
         Ok(true)
     }
 
-    /// Housekeeping: rooms nobody finished setting up, idle persistent rooms, stale relays.
-    pub async fn sweep(&self, srv: &Arc<Server>) {
+    /// Housekeeping, as of `now`: new rooms nobody finished setting up, idle persistent rooms,
+    /// stale relays.
+    pub async fn sweep(&self, srv: &Arc<Server>, now: Instant) {
+        let older = |t: Option<Instant>, limit: Duration| t.is_some_and(|t| now.saturating_duration_since(t) > limit);
         for cell in self.cells() {
-            let Ok(mut room) = cell.state.clone().try_lock_owned() else { continue };
+            // Rooms are only held while a stanza is handled, so this waits briefly at most.
+            let mut room = cell.state.clone().lock_owned().await;
+            if room.destroyed {
+                continue;
+            }
             room.expire();
             let mut out = Out::default();
-            if room.locked_since.is_some_and(|t| t.elapsed() > LOCK_TIMEOUT) {
-                room.destroy(None, None, Some("Nobody finished setting up this group chat."), &mut out);
+            let lock_limit = if room.form_requested { INSTANT_ROOM_AFTER_FORM } else { INSTANT_ROOM_AFTER };
+            if older(room.locked_since, lock_limit) {
+                // Accepted as an instant room rather than destroyed: the creator is in it, may
+                // be using it already, and a client like Dino would only make it again, locked.
+                room.unlock(&mut out);
                 self.finish(srv, &cell, room, out).await;
-            } else if room.is_empty() && room.config.persistent && room.empty_since.is_some_and(|t| t.elapsed() > IDLE_UNLOAD) {
+            } else if room.awaiting_first_join && !room.config.persistent && older(room.empty_since, UNJOINED_TIMEOUT) {
+                // Nobody has been in it, so nobody said anything there; it goes like a
+                // temporary room its last person left.
+                room.destroy(None, None, None, &mut out);
+                self.finish(srv, &cell, room, out).await;
+            } else if room.is_empty() && room.config.persistent && older(room.empty_since, IDLE_UNLOAD) {
                 // Everything is saved already; it comes back from storage when needed.
                 room.destroyed = true;
                 drop(room);

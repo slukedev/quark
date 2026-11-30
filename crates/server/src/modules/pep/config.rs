@@ -90,6 +90,35 @@ impl NotificationType {
     }
 }
 
+/// Who may publish to a node (`pubsub#publish_model`, XEP-0060 §16.4.4). The account itself
+/// always may; under `Publishers` so may JIDs it gave the publisher affiliation, under
+/// `Subscribers` also its explicit subscribers, and under `Open` anyone it hasn't outcast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublishModel {
+    Publishers,
+    Subscribers,
+    Open,
+}
+
+impl PublishModel {
+    fn as_str(self) -> &'static str {
+        match self {
+            PublishModel::Publishers => "publishers",
+            PublishModel::Subscribers => "subscribers",
+            PublishModel::Open => "open",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "publishers" => PublishModel::Publishers,
+            "subscribers" => PublishModel::Subscribers,
+            "open" => PublishModel::Open,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ItemReply {
@@ -118,6 +147,9 @@ pub struct NodeConfig {
     pub notification_type: NotificationType,
     pub payload_type: Option<String>,
     pub itemreply: ItemReply,
+    pub publish_model: PublishModel,
+    /// Seconds after publishing that an item is gone (`pubsub#item_expire`), if ever.
+    pub item_expire: Option<u32>,
 }
 
 impl Default for NodeConfig {
@@ -138,6 +170,8 @@ impl Default for NodeConfig {
             notification_type: NotificationType::Headline,
             payload_type: None,
             itemreply: ItemReply::Owner,
+            publish_model: PublishModel::Publishers,
+            item_expire: None,
         }
     }
 }
@@ -159,6 +193,16 @@ impl NodeConfig {
         } else {
             1
         }
+    }
+
+    /// Items last published at or before this time (ms) have expired (`pubsub#item_expire`).
+    pub fn live_after(&self, now_ms: i64) -> i64 {
+        self.item_expire.map_or(i64::MIN, |s| now_ms - i64::from(s) * 1000)
+    }
+
+    /// Whether an item last published at `updated` is still there at `now_ms`.
+    pub fn live(&self, updated: i64, now_ms: i64) -> bool {
+        updated > self.live_after(now_ms)
     }
 
     /// Applies the fields of a submitted form. Fields this server doesn't know are ignored, so
@@ -205,9 +249,8 @@ impl NodeConfig {
                         _ => return Err(bad()),
                     }
                 }
-                // Only the owner publishes to a personal node; asking for exactly that is fine.
-                "pubsub#publish_model" if one == "publishers" => {}
-                "pubsub#publish_model" => return Err(bad()),
+                "pubsub#publish_model" => self.publish_model = PublishModel::parse(one).ok_or_else(bad)?,
+                "pubsub#item_expire" => self.item_expire = item_expire(one).ok_or_else(bad)?,
                 // Supported as given: nothing to store.
                 "pubsub#presence_based_delivery" | "pubsub#purge_offline" if boolean(one) == Some(false) => {}
                 "pubsub#presence_based_delivery" | "pubsub#purge_offline" => return Err(bad()),
@@ -298,9 +341,11 @@ impl NodeConfig {
             &["owner", "publisher"],
         ));
         x.append(options(
-            field("pubsub#publish_model", "list-single", Some("Who may publish"), &["publishers".to_string()]),
-            &["publishers"],
+            field("pubsub#publish_model", "list-single", Some("Who may publish"), &[self.publish_model.as_str().to_string()]),
+            &["publishers", "subscribers", "open"],
         ));
+        let expire: Vec<String> = self.item_expire.iter().map(u32::to_string).collect();
+        x.append(field("pubsub#item_expire", "text-single", Some("Seconds after which items are removed"), &expire));
         x
     }
 }
@@ -334,6 +379,10 @@ fn differing_field(a: &NodeConfig, b: &NodeConfig) -> &'static str {
         "pubsub#type"
     } else if a.itemreply != b.itemreply {
         "pubsub#itemreply"
+    } else if a.publish_model != b.publish_model {
+        "pubsub#publish_model"
+    } else if a.item_expire != b.item_expire {
+        "pubsub#item_expire"
     } else {
         "pubsub#notify_config"
     }
@@ -360,13 +409,59 @@ fn boolean(v: &str) -> Option<bool> {
 
 /// A number, or `max` for the most this server allows. Larger numbers are capped rather than
 /// refused: a client asking for 10 000 bookmarks wants "as many as possible". A node at that
-/// cap refuses new items once full (`resource-constraint`) instead of dropping its oldest.
+/// cap refuses new items once full (`resource-constraint`) instead of dropping its oldest,
+/// except a feed ([`feed_node`]).
 fn max_items(v: &str) -> Option<u32> {
     if v == "max" {
         return Some(MAX_ITEMS);
     }
     let n: u64 = v.parse().ok()?;
     (n >= 1).then(|| n.min(u64::from(MAX_ITEMS)) as u32)
+}
+
+/// The shortest and longest `pubsub#item_expire` taken, in seconds. Expired items are never
+/// returned, and a sweep every few minutes deletes them, so anything shorter than a minute
+/// couldn't mean much; a year is as good as "keep" for any use of expiry (Movim's stories ask
+/// for a day), and a client asking for more is told so instead of losing items sooner than
+/// it asked.
+pub const MIN_ITEM_EXPIRE: u32 = 60;
+pub const MAX_ITEM_EXPIRE: u32 = 365 * 24 * 3600;
+
+/// Seconds, or no expiry for an empty value.
+fn item_expire(v: &str) -> Option<Option<u32>> {
+    if v.is_empty() {
+        return Some(None);
+    }
+    let n: u32 = v.parse().ok()?;
+    (MIN_ITEM_EXPIRE..=MAX_ITEM_EXPIRE).contains(&n).then_some(Some(n))
+}
+
+/// Feeds (XEP-0277 microblogs and their comment nodes): a client asking these to keep "as many
+/// as possible" (Movim always asks `max`) wants the newest, so a full one lets go of its oldest
+/// item, the XEP-0060 §7.1.2.5 default, instead of refusing every new post.
+pub fn feed_node(node: &str) -> bool {
+    node == "urn:xmpp:microblog:0" || node.starts_with("urn:xmpp:microblog:0:comments/")
+}
+
+/// Nodes the server converts to other formats (avatars, bookmarks), keeps private or holds keys
+/// in. Only the account writes there: someone else would change its vCard, its rooms or whom
+/// its contacts encrypt to. And their items don't expire, since nothing would carry an expiry
+/// over to the copies the server keeps from them (the vCard photo, private storage).
+pub fn account_only(node: &str) -> bool {
+    private_node(node) || key_node(node) || node.starts_with("urn:xmpp:avatar:")
+}
+
+/// Whether `node` may take this configuration: see [`account_only`].
+pub fn fits_node(node: &str, cfg: &NodeConfig) -> Result<(), BadField> {
+    if account_only(node) {
+        if cfg.publish_model != PublishModel::Publishers {
+            return Err(BadField("pubsub#publish_model".into()));
+        }
+        if cfg.item_expire.is_some() {
+            return Err(BadField("pubsub#item_expire".into()));
+        }
+    }
+    Ok(())
 }
 
 pub fn field(var: &str, kind: &str, label: Option<&str>, values: &[String]) -> Element {
@@ -402,18 +497,29 @@ fn key_node(node: &str) -> bool {
         || node.starts_with("urn:xmpp:openpgp:0:public-keys:")
 }
 
+/// Avatar images the data node keeps by default. XEP-0084 §4.2 lets the metadata list one
+/// image per format, and Beagle IM and Siskin publish two (JPEG, then PNG); their contacts
+/// fetch the JPEG, which a one-item node had already pushed out. Twice that, because a client
+/// publishes the new images before the metadata that names them (§4.1): until it does, the old
+/// images the current metadata points to must still be there. At most 1 MiB of payloads.
+pub const AVATAR_DATA_ITEMS: u32 = 4;
+
 /// The configuration a new node starts with. XEP-0060 leaves defaults to the service; these
 /// follow what each well-known node's spec asks clients to request, so a client that forgets
 /// publish-options still gets safe, working settings.
 pub fn defaults_for(node: &str) -> NodeConfig {
     let mut c = NodeConfig::default();
-    if private_node(node) {
+    if node == "storage:bookmarks" {
+        // One document (XEP-0048 §3.3), sent to the owner's own devices as they come online
+        // (the XEP-0163 §4.3 default): the only way Beagle IM and Siskin (TigaseSwift's
+        // PEPBookmarksModule) ever learn their bookmarks. Whitelist keeps everyone else out.
+        c.access = Access::Whitelist;
+    } else if private_node(node) {
         c.access = Access::Whitelist;
         c.send_last = SendLast::Never;
-        // The legacy bookmarks node holds one document; the others hold one item per entry.
-        if node != "storage:bookmarks" {
-            c.max_items = MAX_ITEMS;
-        }
+        c.max_items = MAX_ITEMS;
+    } else if node == "urn:xmpp:avatar:data" {
+        c.max_items = AVATAR_DATA_ITEMS;
     } else if key_node(node) {
         c.access = Access::Open;
         if node == "urn:xmpp:omemo:2:bundles" {
@@ -478,6 +584,50 @@ mod tests {
         let mut d = NodeConfig::default();
         d.apply_form(&f).unwrap();
         assert_eq!(c, d);
+    }
+
+    #[test]
+    fn publish_model_and_item_expire() {
+        let mut c = NodeConfig::default();
+        assert_eq!(c.publish_model, PublishModel::Publishers);
+        c.apply_form(&form(&[("pubsub#publish_model", "open"), ("pubsub#item_expire", "86400")])).unwrap();
+        assert_eq!((c.publish_model, c.item_expire), (PublishModel::Open, Some(86400)));
+        assert_eq!(c.live_after(100_000_000), 100_000_000 - 86_400_000);
+        assert!(c.live(100_000_000 - 86_399_999, 100_000_000) && !c.live(100_000_000 - 86_400_000, 100_000_000));
+        c.apply_form(&form(&[("pubsub#item_expire", "")])).unwrap();
+        assert_eq!((c.item_expire, c.live_after(5)), (None, i64::MIN));
+        for bad in ["59", "0", "31536001", "-5", "soon"] {
+            assert_eq!(c.apply_form(&form(&[("pubsub#item_expire", bad)])), Err(BadField("pubsub#item_expire".into())), "{bad}");
+        }
+        assert!(c.apply_form(&form(&[("pubsub#publish_model", "anyone")])).is_err());
+        let want = form(&[("pubsub#publish_model", "subscribers")]);
+        assert_eq!(NodeConfig::default().satisfies(&want), Err(BadField("pubsub#publish_model".into())));
+    }
+
+    #[test]
+    fn only_ordinary_nodes_open_publishing() {
+        let open = NodeConfig { publish_model: PublishModel::Open, ..NodeConfig::default() };
+        assert!(fits_node("urn:xmpp:microblog:0:comments/x", &open).is_ok());
+        let expiring = NodeConfig { item_expire: Some(3600), ..NodeConfig::default() };
+        assert!(fits_node("urn:xmpp:avatar:metadata", &expiring).is_err());
+        assert!(fits_node("urn:xmpp:pubsub-social-feed:stories:0", &expiring).is_ok());
+        for node in
+            ["urn:xmpp:bookmarks:1", "storage:bookmarks", "urn:xmpp:avatar:data", "urn:xmpp:avatar:metadata", "urn:xmpp:omemo:2:bundles"]
+        {
+            assert!(fits_node(node, &open).is_err(), "{node}");
+            assert!(fits_node(node, &NodeConfig::default()).is_ok(), "{node}");
+        }
+        assert!(feed_node("urn:xmpp:microblog:0") && feed_node("urn:xmpp:microblog:0:comments/abc"));
+        assert!(!feed_node("urn:xmpp:microblog:0:other") && !feed_node("urn:xmpp:bookmarks:1"));
+    }
+
+    #[test]
+    fn legacy_bookmarks_reach_the_owner_and_avatars_keep_several_formats() {
+        let legacy = defaults_for("storage:bookmarks");
+        assert_eq!((legacy.access, legacy.send_last, legacy.max_items), (Access::Whitelist, SendLast::OnSubAndPresence, 1));
+        assert_eq!(defaults_for("urn:xmpp:bookmarks:1").send_last, SendLast::Never);
+        assert_eq!(defaults_for("urn:xmpp:avatar:data").max_items, AVATAR_DATA_ITEMS);
+        assert_eq!(defaults_for("urn:xmpp:avatar:metadata").max_items, 1);
     }
 
     #[test]

@@ -959,9 +959,23 @@ impl<R: AsyncRead + Unpin> StreamReader<R> {
 
 /// The opening tag of a stream we send. `ns` is jabber:client or jabber:server.
 pub fn stream_header(default_ns: &str, from: Option<&str>, to: Option<&str>, id: Option<&str>, extra: &[(&str, &str)]) -> String {
+    header(default_ns, true, from, to, id, extra)
+}
+
+/// [`stream_header`] without a `version`: the answer to a header that had none, which RFC 6120
+/// §4.7.5 treats as version 0.9 ("SHOULD NOT include the version flag" in the response).
+pub fn stream_header_unversioned(default_ns: &str, from: Option<&str>, to: Option<&str>, id: Option<&str>) -> String {
+    header(default_ns, false, from, to, id, &[])
+}
+
+fn header(default_ns: &str, version: bool, from: Option<&str>, to: Option<&str>, id: Option<&str>, extra: &[(&str, &str)]) -> String {
     let mut s = String::from("<?xml version='1.0'?><stream:stream xmlns='");
     s.push_str(default_ns);
-    s.push_str("' xmlns:stream='http://etherx.jabber.org/streams' version='1.0' xml:lang='en'");
+    s.push_str("' xmlns:stream='http://etherx.jabber.org/streams'");
+    if version {
+        s.push_str(" version='1.0'");
+    }
+    s.push_str(" xml:lang='en'");
     for (k, v) in [("from", from), ("to", to), ("id", id)] {
         if let Some(v) = v {
             let _ = write!(s, " {k}='{}'", escape(v));

@@ -29,14 +29,92 @@ pub enum SessionMsg {
 
 /// A new connection taking over a hibernating session (XEP-0198 §5).
 pub struct ResumeRequest {
-    pub writer: Box<dyn StanzaWriter>,
+    pub handover: Handover,
     pub inbound: mpsc::Receiver<ReaderEvent>,
     /// The client's count of stanzas it received.
     pub h: u32,
-    /// Ok when resumed: the actor already sent `<resumed/>`.
-    pub reply: oneshot::Sender<bool>,
     /// SASL2: the `<success/>` to carry `<resumed/>` inside, instead of sending it alone.
     pub wrap: Option<Element>,
+}
+
+/// How a [`ResumeRequest`] ended.
+pub enum ResumeReply {
+    /// The session took the connection and sent `<resumed/>`.
+    Resumed,
+    /// The session refused the resume and closed the connection.
+    Refused,
+    /// The session ended, or had no stream management, before it could take the connection:
+    /// here it is back, nothing written to it, so negotiation can go on.
+    Gone(Box<dyn StanzaWriter>),
+}
+
+/// The new connection's writer, and where to say how the resume went: held for the session
+/// until it takes them, or until the connection takes them back.
+type Held = Arc<parking_lot::Mutex<Option<(Box<dyn StanzaWriter>, oneshot::Sender<ResumeReply>)>>>;
+
+/// The new connection's writer on its way to the session. If the session never takes it (the
+/// request is dropped with a session that ended meanwhile), it goes back as
+/// [`ResumeReply::Gone`].
+pub struct Handover {
+    held: Held,
+}
+
+/// The connection's side of a [`Handover`]: waits for the answer.
+pub struct HandoverWait {
+    held: Held,
+    reply: oneshot::Receiver<ResumeReply>,
+}
+
+impl Handover {
+    pub fn new(writer: Box<dyn StanzaWriter>) -> (Handover, HandoverWait) {
+        let (tx, rx) = oneshot::channel();
+        let held: Held = Arc::new(parking_lot::Mutex::new(Some((writer, tx))));
+        (Handover { held: held.clone() }, HandoverWait { held, reply: rx })
+    }
+
+    /// The writer, and where to say how it went; None once the connection took them back.
+    fn take(&mut self) -> Option<(Box<dyn StanzaWriter>, oneshot::Sender<ResumeReply>)> {
+        self.held.lock().take()
+    }
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        if let Some((w, reply)) = self.take() {
+            let _ = reply.send(ResumeReply::Gone(w));
+        }
+    }
+}
+
+/// How waiting on a [`Handover`] ended.
+pub enum Waited {
+    /// The session answered.
+    Answered(ResumeReply),
+    /// The session didn't take the connection in time (it's stuck): here it is back, nothing
+    /// written to it.
+    TimedOut(Box<dyn StanzaWriter>),
+    /// The session took the connection and went away without answering.
+    Unanswered,
+}
+
+impl HandoverWait {
+    /// How the resume went. A session that hasn't taken the connection within `limit` gives it
+    /// back ([`Waited::TimedOut`]). One that has is resuming: its writes are timed, so its
+    /// answer (or its end, which drops the reply) is waited for however long the replay takes;
+    /// giving up then would leave the client resumed with nobody reading it.
+    pub async fn wait(mut self, limit: Duration) -> Waited {
+        let reply = match tokio::time::timeout(limit, &mut self.reply).await {
+            Ok(r) => r,
+            Err(_) => {
+                let taken_back = self.held.lock().take();
+                if let Some((w, _)) = taken_back {
+                    return Waited::TimedOut(w);
+                }
+                self.reply.await
+            }
+        };
+        reply.map_or(Waited::Unanswered, Waited::Answered)
+    }
 }
 
 pub enum ReaderEvent {
@@ -749,15 +827,15 @@ impl Actor {
     }
 
     async fn resume(&mut self, mut req: ResumeRequest) -> Option<End> {
-        let Some(sm) = self.sm.as_mut() else {
-            let _ = req.reply.send(false);
-            return None;
-        };
+        // Without stream management there's nothing to resume: dropping the request gives the
+        // connection back to negotiation, which fails the resume there.
+        let sm = self.sm.as_mut()?;
+        let (mut writer, reply) = req.handover.take()?;
         if !sm.ack(req.h) {
             let f = Element::new("failed", ns::SM).child(Element::new("unexpected-request", ns::STANZAS));
-            let _ = req.writer.write(&f).await;
-            req.writer.close(None).await;
-            let _ = req.reply.send(false);
+            let _ = writer.write(&f).await;
+            writer.close(None).await;
+            let _ = reply.send(ResumeReply::Refused);
             return None;
         }
         // The old connection, if it's still half there, is dropped for the new one.
@@ -769,10 +847,12 @@ impl Actor {
         // Any question asked on the old connection died with it.
         sm.request_pending = false;
         sm.since_request = u32::try_from(replay.len()).unwrap_or(u32::MAX);
-        let mut w = TimedWriter::boxed(req.writer, WRITE_TIMEOUT);
+        let mut w = TimedWriter::boxed(writer, WRITE_TIMEOUT);
         let ok = match req.wrap {
-            // XEP-0388 §2.6.1: <success> is followed by the new stream's features (none left).
-            Some(success) => w.write(&success.child(resumed)).await.is_ok() && w.write(&Element::new("features", ns::STREAM)).await.is_ok(),
+            // XEP-0388 §2.6.1: <success> is followed by the new stream's features.
+            Some(success) => {
+                w.write(&success.child(resumed)).await.is_ok() && w.write(&super::bound_features(&self.srv, &self.host)).await.is_ok()
+            }
             None => w.write(&resumed).await.is_ok(),
         };
         for el in &replay {
@@ -786,7 +866,7 @@ impl Actor {
         self.last_heard = Instant::now();
         self.checking_since = None;
         self.handle.flags.lock().hibernating = false;
-        let _ = req.reply.send(ok);
+        let _ = reply.send(if ok { ResumeReply::Resumed } else { ResumeReply::Refused });
         tracing::debug!(jid = %self.handle.jid, resent = replay.len(), "session resumed");
         self.flush_csi().await;
         None
@@ -1013,7 +1093,7 @@ mod tests {
     }
 
     fn start(srv: &Arc<Server>, writer: Box<dyn StanzaWriter>, reader: Box<dyn StanzaReader>, sm: Option<bool>) -> Arc<SessionHandle> {
-        let info = SessionInfo { ip: None, secure: true, since: 0, transport: "tcp", client: None, bind2: false };
+        let info = SessionInfo { ip: None, secure: true, since: 0, transport: "tcp", client: None, bind2: false, device: None };
         spawn(Start {
             srv: srv.clone(),
             host: srv.host("a.test").unwrap(),

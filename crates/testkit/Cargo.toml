@@ -37,6 +37,8 @@ flate2 = "1"
 hex = "0.4"
 tar = { version = "0.4", default-features = false }
 serde_json = "1"
+# Opening encrypted push notifications.
+ring = "0.17"
 # Reading CSRs in the stand-in ACME CA.
 rcgen = { version = "0.14", features = ["x509-parser"] }
 

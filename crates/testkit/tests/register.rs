@@ -32,10 +32,12 @@ async fn registration_is_offered_with_invites() -> anyhow::Result<()> {
 #[tokio::test]
 async fn sign_up_follows_the_setting() -> anyhow::Result<()> {
     let s = TestServer::start().await?;
-    // Invite only (the default): the form says so and a plain sign-up is refused.
+    // Invite only (the default): no form without an invite, and a plain sign-up is refused.
     let mut c = unauthenticated(&s).await?;
-    let form = c.iq_get(None, Element::new("query", ns::REGISTER)).await?;
-    assert!(form.to_xml().contains("need an invite"), "{form}");
+    let r = c.iq_get(None, Element::new("query", ns::REGISTER)).await?;
+    assert_eq!(condition(&r), "forbidden", "{r}");
+    assert_eq!(r.get_child("error", ns::CLIENT).and_then(|e| e.attr("type")), Some("auth"));
+    assert!(r.to_xml().contains("by invitation only"), "{r}");
     let r = c.iq_set(None, register_query("sam", "password-1")).await?;
     assert_eq!(condition(&r), "not-allowed");
 
@@ -63,6 +65,63 @@ async fn sign_up_follows_the_setting() -> anyhow::Result<()> {
     s.set_settings(|st| st.sign_up = SignUp::Closed).await?;
     let r = c.iq_set(None, register_query("kim", "password-1")).await?;
     assert_eq!(condition(&r), "not-allowed");
+    let r = c.iq_get(None, Element::new("query", ns::REGISTER)).await?;
+    assert_eq!(condition(&r), "forbidden", "{r}");
+    assert!(r.to_xml().contains("closed"), "{r}");
+    Ok(())
+}
+
+fn form_field<'a>(form: &'a Element, var: &str) -> Option<&'a Element> {
+    form.get_child("query", ns::REGISTER)?.get_child("x", ns::DATA_FORMS)?.children().find(|f| f.attr("var") == Some(var))
+}
+
+#[tokio::test]
+async fn the_form_has_an_invite_field_kaidan_can_fill_in() -> anyhow::Result<()> {
+    // Kaidan has no `<preauth/>` but shows (and submits) the data form's other fields.
+    let s = TestServer::start().await?;
+    s.set_settings(|st| st.sign_up = SignUp::Open).await?;
+    s.add_user("sam", "password-1").await?;
+    let t = invite(&s, None, "admin", false).await;
+    let mut c = unauthenticated(&s).await?;
+    let form = c.iq_get(None, Element::new("query", ns::REGISTER)).await?;
+    assert!(form_field(&form, "token").is_some(), "{form}");
+    // Legacy fields stay, so Conversations still sees a plain username and password form.
+    let q = form.get_child("query", ns::REGISTER).unwrap();
+    assert!(q.has_child("username", ns::REGISTER) && q.has_child("password", ns::REGISTER), "{form}");
+    let field = |var: &str, v: &str| Element::new("field", ns::DATA_FORMS).attr_set("var", var).text_child("value", ns::DATA_FORMS, v);
+    let submit = |user: &str, token: &str| {
+        Element::new("query", ns::REGISTER).child(
+            Element::new("x", ns::DATA_FORMS)
+                .attr_set("type", "submit")
+                .child(field("FORM_TYPE", ns::REGISTER))
+                .child(field("username", user))
+                .child(field("password", "password-2"))
+                .child(field("token", token)),
+        )
+    };
+    assert_eq!(c.iq_set(None, submit("kim", &t)).await?.attr("type"), Some("result"));
+    assert_eq!(s.srv.accounts.info(s.domain(), "kim").await?.map(|i| i.role), Some(quark::accounts::Role::Admin));
+    // Left empty, it's an ordinary open sign-up.
+    let mut c = unauthenticated(&s).await?;
+    assert_eq!(c.iq_set(None, submit("lee", "")).await?.attr("type"), Some("result"));
+    assert_eq!(s.srv.accounts.info(s.domain(), "lee").await?.map(|i| i.role), Some(quark::accounts::Role::Member));
+
+    // Invite only: the form comes after `<preauth/>` (Conversations), or with the token in the
+    // request, and then needs no invite field.
+    s.set_settings(|st| st.sign_up = SignUp::Invite).await?;
+    let t = invite(&s, None, "member", true).await;
+    let mut c = unauthenticated(&s).await?;
+    assert_eq!(c.iq_set(None, preauth(&t)).await?.attr("type"), Some("result"));
+    let form = c.iq_get(None, Element::new("query", ns::REGISTER)).await?;
+    assert_eq!(form.attr("type"), Some("result"), "{form}");
+    assert!(form_field(&form, "username").is_some() && form_field(&form, "token").is_none(), "{form}");
+    let mut c = unauthenticated(&s).await?;
+    let form = c.iq_get(None, Element::new("query", ns::REGISTER).child(preauth(&t))).await?;
+    assert_eq!(form.attr("type"), Some("result"), "{form}");
+    assert_eq!(c.iq_set(None, register_query("max", "password-3")).await?.attr("type"), Some("result"));
+    let mut c = unauthenticated(&s).await?;
+    let r = c.iq_get(None, Element::new("query", ns::REGISTER).child(preauth("AAAAAAAAAAAAAAAAAAAAAAAA"))).await?;
+    assert_eq!(condition(&r), "item-not-found", "{r}");
     Ok(())
 }
 
@@ -172,6 +231,28 @@ async fn people_change_their_password_and_delete_their_account() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn a_password_change_to_ones_own_full_jid_reaches_the_server() -> anyhow::Result<()> {
+    // TigaseSwift (Beagle IM, Siskin) addresses it to its bound JID and matches the reply's `from`.
+    let s = TestServer::start().await?;
+    s.add_user("sam", "password-1").await?;
+    let mut sam = s.login_as("sam", "password-1", "phone").await?;
+    let full = sam.jid.clone().unwrap_or_default();
+    let r = sam.iq_set(Some(&full), register_query("sam", "password-2")).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    assert_eq!(r.attr("from"), Some(full.as_str()));
+    assert!(can_sign_in(&s, "sam", "password-2").await);
+    // To the bare JID too.
+    let bare = format!("sam@{}", s.domain());
+    assert_eq!(sam.iq_set(Some(&bare), register_query("sam", "password-3")).await?.attr("type"), Some("result"));
+    assert!(can_sign_in(&s, "sam", "password-3").await);
+    let r = sam.iq_set(Some(&full), Element::new("query", ns::REGISTER).child(Element::new("remove", ns::REGISTER))).await?;
+    assert_eq!(r.attr("type"), Some("result"), "{r}");
+    assert_eq!(stream_error(&mut sam).await, "not-authorized");
+    assert!(!s.srv.accounts.exists(s.domain(), "sam").await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn config_admin_names_are_never_signed_up_for() -> anyhow::Result<()> {
     let s = TestServer::start().await?;
     let d = s.domain().to_string();
@@ -206,6 +287,26 @@ async fn failed_sign_ups_count_against_the_address() -> anyhow::Result<()> {
         assert_eq!(condition(&c.iq_set(None, register_query("taken", "password-1")).await?), "conflict");
     }
     assert_eq!(condition(&c.iq_set(None, register_query("free", "password-1")).await?), "policy-violation");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sign_ups_from_trusted_networks_count_per_username() -> anyhow::Result<()> {
+    // Every user of a Movim instance signs up from its address.
+    let extra = "[limits]\nregistrations_per_hour = 1\ntrusted_networks = [\"127.0.0.0/8\"]\n";
+    let s = TestServer::start_with(Options { extra_config: extra.into(), ..Default::default() }).await?;
+    s.set_settings(|st| st.sign_up = SignUp::Open).await?;
+    s.add_user("taken", "password-1").await?;
+    let mut c = unauthenticated(&s).await?;
+    for u in ["m1", "m2", "m3"] {
+        assert_eq!(c.iq_set(None, register_query(u, "password-1")).await?.attr("type"), Some("result"), "{u}");
+    }
+    // One name tried over and over still runs out of attempts.
+    for _ in 0..4 {
+        assert_eq!(condition(&c.iq_set(None, register_query("taken", "password-1")).await?), "conflict");
+    }
+    assert_eq!(condition(&c.iq_set(None, register_query("taken", "password-1")).await?), "policy-violation");
+    assert_eq!(c.iq_set(None, register_query("m4", "password-1")).await?.attr("type"), Some("result"));
     Ok(())
 }
 

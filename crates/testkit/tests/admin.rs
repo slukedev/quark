@@ -418,8 +418,14 @@ async fn prosody_exports_import_and_weak_keys_heal() -> anyhow::Result<()> {
     let skipped = r["skipped"].as_array().cloned().unwrap_or_default();
     assert_eq!(skipped.len(), 2, "{r}");
     assert!(skipped.iter().any(|v| v["jid"] == "dee@other.test"));
-    let notes = r["notes"].to_string();
-    assert!(notes.contains("ana@") && notes.contains("SCRAM-SHA-1") && notes.contains("cy@"), "{notes}");
+    let notes: Vec<String> =
+        r["notes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    // A note for every hash ana lacks, naming the apps it locks out.
+    let ana: Vec<&String> = notes.iter().filter(|n| n.starts_with("ana@")).collect();
+    assert_eq!(ana.len(), 2, "{notes:?}");
+    assert!(ana.iter().any(|n| n.contains("SCRAM-SHA-256") && n.contains("Siskin") && n.contains("dashboard")), "{notes:?}");
+    assert!(ana.iter().any(|n| n.contains("SCRAM-SHA-512") && n.contains("Conversations")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with("cy@") && n.contains("random")), "{notes:?}");
 
     // Short legacy passwords keep working.
     assert!(can_sign_in(&s, "bo", "abc").await);
@@ -437,5 +443,42 @@ async fn prosody_exports_import_and_weak_keys_heal() -> anyhow::Result<()> {
         admin_code(&s, json!({ "cmd": "account.import", "args": { "xml": "<server-data xmlns='urn:xmpp:pie:0'/>" } })).await,
         "invalid"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn imported_keys_with_a_salt_per_hash_all_sign_in() -> anyhow::Result<()> {
+    // SHA-1 keys with one salt and count next to SHA-256 keys with another: both are kept.
+    let s = TestServer::start().await?;
+    let key = |h: ScramHash, salt: &[u8], iters: u32| {
+        let (stored, server) = h.keys(&h.salted_password(b"moved password", salt, iters));
+        format!(
+            "<scram-credentials xmlns='urn:xmpp:pie:0#scram' mechanism='{}'><iter-count>{iters}</iter-count><salt>{}</salt>\
+             <server-key>{}</server-key><stored-key>{}</stored-key></scram-credentials>",
+            h.mechanism(),
+            B64.encode(salt),
+            B64.encode(server),
+            B64.encode(stored)
+        )
+    };
+    let xml = format!(
+        "<server-data xmlns='urn:xmpp:pie:0'><host jid='{}'><user name='gina'>{}{}</user></host></server-data>",
+        s.domain(),
+        key(ScramHash::Sha1, b"sha1 salt", 4096),
+        key(ScramHash::Sha256, b"another salt", 15000)
+    );
+    let r = admin_ok(&s, json!({ "cmd": "account.import", "args": { "xml": xml } })).await;
+    assert_eq!(r["created"].as_array().map(Vec::len), Some(1), "{r}");
+    for m in ["SCRAM-SHA-1", "SCRAM-SHA-256"] {
+        let mut c = unauthenticated(&s).await?;
+        c.auth_scram(m, "gina", "moved password").await?;
+    }
+    // No SHA-512 keys: refused like a wrong password (anything else would tell strangers which
+    // names exist), until a password sign-in fills them in.
+    let mut c = unauthenticated(&s).await?;
+    assert!(c.auth_scram("SCRAM-SHA-512", "gina", "moved password").await.is_err());
+    plain_sign_in(&s, "gina", "moved password").await?;
+    let mut c = unauthenticated(&s).await?;
+    c.auth_scram("SCRAM-SHA-512", "gina", "moved password").await?;
     Ok(())
 }

@@ -100,6 +100,86 @@ async fn messages_are_archived_with_ids_and_page_both_ways() -> anyhow::Result<(
     Ok(())
 }
 
+/// Each result id with the forwarded message's `<stanza-id by='by'>` ids.
+async fn inner_ids(c: &mut Client, q: Element, by: &str) -> anyhow::Result<Vec<(String, Vec<String>)>> {
+    let id = quark_testkit::quark_core::new_id();
+    c.send(&quark_testkit::quark_core::stanza::iq("set", &id, None, None, q)).await?;
+    let mut out = Vec::new();
+    loop {
+        let e = c.recv().await?;
+        if e.name() == "iq" && e.attr("id") == Some(&id) {
+            anyhow::ensure!(e.attr("type") == Some("result"), "query failed: {e}");
+            return Ok(out);
+        }
+        if let Some(r) = e.get_child("result", ns::MAM) {
+            let m = r.get_child("forwarded", ns::FORWARD).and_then(|f| f.get_child("message", ns::CLIENT));
+            let sids = m
+                .map(|m| {
+                    m.children()
+                        .filter(|c| c.is("stanza-id", ns::SID) && c.attr("by") == Some(by))
+                        .filter_map(|c| c.attr("id"))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push((r.attr("id").unwrap_or_default().to_string(), sids));
+        }
+    }
+}
+
+#[tokio::test]
+async fn forwarded_messages_carry_the_archives_stanza_id() -> anyhow::Result<()> {
+    // Kaidan (QXmpp) only keeps an id from a `<stanza-id by='own JID'>` inside the message.
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    s.add_user("bob", "password-b").await?;
+    let mut alice = s.online("alice", "password-a", "phone").await?;
+    let mut bob = s.online("bob", "password-b", "desk").await?;
+    let bob_bare = format!("bob@{DOMAIN}");
+    let alice_bare = format!("alice@{DOMAIN}");
+    let mut m = message(&bob_bare, "chat", "hello");
+    m.append(Element::new("stanza-id", ns::SID).attr_set("by", &*bob_bare).attr_set("id", "forged"));
+    alice.send(&m).await?;
+    bob.expect(|e| e.name() == "message").await?;
+    bob.send(&message(&alice_bare, "chat", "hi back")).await?;
+    alice.expect(|e| e.name() == "message").await?;
+
+    for (c, by) in [(&mut bob, &bob_bare), (&mut alice, &alice_bare)] {
+        let got = inner_ids(c, query(&[], None), by).await?;
+        assert_eq!(got.len(), 2);
+        for (rid, sids) in got {
+            assert_eq!(sids, [rid], "exactly one stanza id by {by}, equal to the result id");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_before_with_after_pages_forward() -> anyhow::Result<()> {
+    // Movim sends `<before/>` and `<after>` together.
+    let s = TestServer::start().await?;
+    s.add_user("alice", "password-a").await?;
+    s.add_user("bob", "password-b").await?;
+    let mut alice = s.online("alice", "password-a", "phone").await?;
+    let mut bob = s.online("bob", "password-b", "desk").await?;
+    for body in ["one", "two", "three"] {
+        alice.send(&message(&format!("bob@{DOMAIN}"), "chat", body)).await?;
+        bob.expect(|e| e.name() == "message").await?;
+    }
+    let (all, _) = run(&mut bob, query(&[], None)).await?;
+    let mut set = page(10, Some(&all[0].0));
+    set.append(Element::new("before", ns::RSM));
+    let (rest, fin) = run(&mut bob, query(&[], Some(set))).await?;
+    assert_eq!(bodies(&rest), ["two", "three"]);
+    assert_eq!(fin.attr("complete"), Some("true"));
+
+    let mut both = page(10, Some(&all[0].0));
+    both.append(Element::new("before", ns::RSM).text(all[2].0.clone()));
+    let r = bob.iq("set", None, query(&[], Some(both))).await?;
+    assert_eq!(r.attr("type"), Some("error"), "a real before and after together is still refused: {r}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn full_text_search_finds_words() -> anyhow::Result<()> {
     let s = TestServer::start().await?;

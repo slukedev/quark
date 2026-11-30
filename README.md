@@ -43,7 +43,8 @@ Quark runs on Linux. It is free software under the GNU GPL, version 3 or later.
 - **One admin API:** typed JSON over a Unix socket, `quark ctl`, optional HTTP, and an MCP server
   (`quark mcp`) so AI assistants can manage it with the same tools.
 - **Made for phones:** SASL2, Bind2 and FAST for quick reconnects, stream management, CSI
-  batching and push with the priority hints Monal and Siskin use.
+  batching, and push with the priority hints Monal's app server reads and Siskin's encrypted,
+  per-chat notifications.
 
 ## Run it
 
@@ -162,8 +163,10 @@ management, FAST tokens (XEP-0484) for one-round-trip reconnects, in-band regist
 (XEP-0077) with invites (XEP-0401, XEP-0379, XEP-0445).
 
 **Mobile:** stream management with resumption (XEP-0198), client state indication (XEP-0352)
-with server-side batching, push (XEP-0357) with priority hints Monal and Siskin use, message
-carbons (XEP-0280), offline messages (XEP-0160). Optionally a push app server of its own on
+with server-side batching, push (XEP-0357) with the priority hints Monal's app server reads and
+Tigase's extensions Siskin uses (encrypted notifications with the sender and text, muted chats,
+per-room rules, calls, offline room members), message carbons (XEP-0280), offline messages
+(XEP-0160). Optionally a push app server of its own on
 `push.<domain>` (registration like Conversations' p2), which hands signed, content-free wake-ups
 to an APNs or FCM gateway.
 
@@ -174,7 +177,8 @@ stanza ids (XEP-0359), retention that follows the history setting.
 moderation (XEP-0425), room avatars, persistent rooms, direct and mediated invites.
 
 **Personal eventing:** PEP/PubSub (XEP-0163/0060) with entity caps (XEP-0115), publish-options
-and access models: OMEMO keys (legacy and OMEMO 2, listed and removed per device by admins),
+and access models, item paging (XEP-0059), item expiry and open publishing for comment nodes
+(XEP-0277): OMEMO keys (legacy and OMEMO 2, listed and removed per device by admins),
 avatars (XEP-0084, synced with vCard XEP-0398), nicknames, bookmarks 2 (XEP-0402, synced with
 legacy XEP-0048/0411), vCard4.
 

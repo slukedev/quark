@@ -104,6 +104,68 @@ async fn an_external_relay_secret_switches_the_credentials_to_it() -> anyhow::Re
     Ok(())
 }
 
+#[tokio::test]
+async fn the_relay_is_also_listed_by_address_first() -> anyhow::Result<()> {
+    // QXmpp (Kaidan) takes each host for an IP address and never looks a name up.
+    let s = TestServer::start().await?;
+    let port = s.listening.turn[0].port().to_string();
+    s.change_config(|c| c.turn.external_ip = Some("203.0.113.7".parse().expect("an address")))?;
+    let mut c = alice(&s).await?;
+    let r = services(&mut c, None).await?;
+    let hosts: Vec<_> = entries(&r).iter().map(|e| (e.attr("host"), e.attr("type"), e.attr("transport"))).collect();
+    assert_eq!(
+        hosts,
+        [
+            (Some("203.0.113.7"), Some("stun"), Some("udp")),
+            (Some("203.0.113.7"), Some("turn"), Some("udp")),
+            (Some("203.0.113.7"), Some("turn"), Some("tcp")),
+            (Some("quark.test"), Some("stun"), Some("udp")),
+            (Some("quark.test"), Some("turn"), Some("udp")),
+            (Some("quark.test"), Some("turn"), Some("tcp")),
+        ]
+    );
+    assert!(entries(&r).iter().all(|e| e.attr("port") == Some(port.as_str())));
+    let ask = Element::new("credentials", ns::EXTDISCO)
+        .child(Element::new("service", ns::EXTDISCO).attr_set("host", "203.0.113.7").attr_set("type", "turn"));
+    let r = c.iq_get(Some("quark.test"), ask).await?;
+    let got: Vec<&Element> = r.get_child("credentials", ns::EXTDISCO).map(|e| e.children().collect()).unwrap_or_default();
+    assert_eq!(got.len(), 2, "{r}");
+
+    // Without one, the public name's address, looked up.
+    s.change_config(|c| {
+        c.turn.external_ip = None;
+        c.turn.public_host = Some("localhost".into());
+    })?;
+    let r = services(&mut c, Some("stun")).await?;
+    let hosts: Vec<_> = entries(&r).iter().filter_map(|e| e.attr("host")).collect();
+    assert_eq!(hosts.first(), Some(&"127.0.0.1"), "{r}");
+    assert_eq!(hosts.last(), Some(&"localhost"), "{r}");
+
+    // A host that is an address already isn't listed twice.
+    s.change_config(|c| c.turn.public_host = Some("192.0.2.1".into()))?;
+    let r = services(&mut c, None).await?;
+    assert_eq!(entries(&r).len(), 3, "{r}");
+    assert!(entries(&r).iter().all(|e| e.attr("host") == Some("192.0.2.1")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn credentials_can_be_asked_for_one_transport() -> anyhow::Result<()> {
+    let s = TestServer::start().await?;
+    let mut c = alice(&s).await?;
+    for transport in ["tcp", "udp"] {
+        let ask = Element::new("credentials", ns::EXTDISCO).child(
+            Element::new("service", ns::EXTDISCO).attr_set("host", "quark.test").attr_set("type", "turn").attr_set("transport", transport),
+        );
+        let r = c.iq_get(Some("quark.test"), ask).await?;
+        let got: Vec<&Element> = r.get_child("credentials", ns::EXTDISCO).map(|e| e.children().collect()).unwrap_or_default();
+        assert_eq!(got.len(), 1, "{r}");
+        assert_eq!(got[0].attr("transport"), Some(transport));
+        assert!(got[0].attr("password").is_some());
+    }
+    Ok(())
+}
+
 /// One request over the admin socket, as `quark` and the MCP tools send it.
 async fn admin(s: &TestServer, req: Value) -> anyhow::Result<Value> {
     let sock = quark::admin::socket_path(&s.srv.config().server.data_dir);

@@ -7,8 +7,9 @@
 //! online get the last item of each node they care about.
 //!
 //! Extras: smart defaults for well-known nodes (bookmarks private, OMEMO keys open), vCard
-//! avatars mirrored to and from PEP (XEP-0398), and legacy bookmarks kept in step with
-//! bookmarks 2 (XEP-0402 compat, XEP-0411).
+//! avatars mirrored to and from PEP (XEP-0398), legacy bookmarks kept in step with
+//! bookmarks 2 (XEP-0402 compat, XEP-0411), and the `urn:xmpp:vcard4` node over raw IQs for older
+//! vCard4 clients (XEP-0292 before 0.12).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,6 +33,7 @@ mod iq;
 mod omemo;
 mod pie;
 mod store;
+mod vcard4;
 
 use caps::{bounded, Bounded, Caps, CapsCache};
 pub use omemo::Device as OmemoDevice;
@@ -40,7 +42,19 @@ pub use omemo::Device as OmemoDevice;
 const MAX_ITEM_BYTES: usize = 256 * 1024;
 /// Payload bytes one account may keep in all its nodes.
 const MAX_ACCOUNT_BYTES: i64 = 16 * 1024 * 1024;
-const MAX_NODES: u32 = 512;
+/// Nodes one account may have. Movim makes a comments node next to every microblog post
+/// (XEP-0277 §3.1, on the author's PEP when there's no comments service), and a microblog keeps
+/// up to `config::MAX_ITEMS` posts: room for a full blog with its comment nodes and the few
+/// dozen other nodes clients use. Storage stays bounded by [`MAX_ACCOUNT_BYTES`]; a node with
+/// no items is one small row.
+const MAX_NODES: u32 = 2048;
+/// What others may publish to an account's open nodes (`pubsub#publish_model` open or
+/// subscribers): items of at most this size, at most this many per person per node (the
+/// node's own limit applies as well), and all of it together no more than a quarter of the
+/// account's room, so strangers can't fill up what its avatar and keys need.
+const MAX_OTHERS_ITEM_BYTES: usize = 64 * 1024;
+const MAX_ITEMS_PER_PUBLISHER: u32 = 64;
+const MAX_OTHERS_BYTES: i64 = MAX_ACCOUNT_BYTES / 4;
 /// Longest node name or item id.
 const MAX_NAME: usize = 1024;
 /// Explicit subscriptions and affiliations per node.
@@ -74,12 +88,14 @@ const FEATURES: &[&str] = &[
     "http://jabber.org/protocol/pubsub#presence-subscribe",
     "http://jabber.org/protocol/pubsub#publish",
     "http://jabber.org/protocol/pubsub#publish-options",
+    "http://jabber.org/protocol/pubsub#publisher-affiliation",
     "http://jabber.org/protocol/pubsub#purge-nodes",
     "http://jabber.org/protocol/pubsub#retract-items",
     "http://jabber.org/protocol/pubsub#retrieve-affiliations",
     "http://jabber.org/protocol/pubsub#retrieve-default",
     "http://jabber.org/protocol/pubsub#retrieve-items",
     "http://jabber.org/protocol/pubsub#retrieve-subscriptions",
+    "http://jabber.org/protocol/pubsub#rsm",
     "http://jabber.org/protocol/pubsub#subscribe",
     avatar::CONVERSION,
     bookmarks::COMPAT,
@@ -171,6 +187,11 @@ const AVATAR_CACHE: usize = 8192;
 /// read the roster every time; briefly, as roster changes don't reach PEP.
 const CONTACT_CACHE: usize = 16_384;
 const CONTACT_TTL: Duration = Duration::from_secs(60);
+const BOOKMARKS_SEEN: usize = 16_384;
+/// How often expired items are deleted, and how many at most each time.
+const EXPIRY_SWEEP: Duration = Duration::from_secs(300);
+const EXPIRY_BATCH: u32 = 1000;
+const EXPIRY_BATCHES: usize = 20;
 
 /// What PEP keeps in memory; all of it can be rebuilt from presence and the database.
 pub(crate) struct State {
@@ -185,6 +206,9 @@ pub(crate) struct State {
     /// Avatar hashes for presence (XEP-0398), by account: None when the account has no public
     /// avatar to advertise.
     avatars: Mutex<Bounded<Jid, Option<String>>>,
+    /// The rooms of the legacy bookmarks document each of the owner's sessions last received
+    /// (by full JID), as a fingerprint: whether a document it publishes may remove rooms.
+    bookmarks_seen: Mutex<Bounded<Jid, u64>>,
 }
 
 impl Default for State {
@@ -195,15 +219,17 @@ impl Default for State {
             remote: Mutex::new(Remote::default()),
             contacts: Mutex::new(bounded(CONTACT_CACHE)),
             avatars: Mutex::new(bounded(AVATAR_CACHE)),
+            bookmarks_seen: Mutex::new(bounded(BOOKMARKS_SEEN)),
         }
     }
 }
 
 /// Who changed a node: a client, or the server keeping two representations in step (which
-/// must not trigger the reverse conversion).
+/// must not trigger the reverse conversion). For a client, what it had last received of the
+/// legacy bookmarks before the change ([`State::bookmarks_seen`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
-    Client,
+    Client { bookmarks_seen: Option<u64> },
     Sync,
 }
 
@@ -224,6 +250,34 @@ impl Module for Pep {
 
     fn migrations(&self) -> Vec<&'static Migration> {
         vec![&store::MIGRATION]
+    }
+
+    // XEP-0060 `pubsub#item_expire`: expired items are never returned; this deletes them.
+    fn start(&self, srv: &Arc<Server>) {
+        let db = srv.db.clone();
+        let mut stop = srv.shutdown_signal();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(EXPIRY_SWEEP);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = stop.changed() => return,
+                }
+                // In batches, so one sweep never holds the writer for long; what's left waits.
+                for _ in 0..EXPIRY_BATCHES {
+                    let now = quark_core::time::now_ms();
+                    match db.write(move |t| store::delete_expired(t, now, EXPIRY_BATCH)).await {
+                        Ok(n) if n < EXPIRY_BATCH as usize => break,
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "pep: deleting expired items");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn snapshot_names(&self, _host: &Host) -> Vec<&'static str> {
@@ -276,10 +330,13 @@ impl Module for Pep {
 
     // An IQ without `to` is already for the sender's bare JID; one to the domain isn't for PEP.
     fn iq_namespaces(&self) -> &'static [(&'static str, IqTarget)] {
-        &[(ns::PUBSUB, IqTarget::Account), (ns::PUBSUB_OWNER, IqTarget::Account)]
+        &[(ns::PUBSUB, IqTarget::Account), (ns::PUBSUB_OWNER, IqTarget::Account), (ns::VCARD4, IqTarget::Account)]
     }
 
     async fn handle_iq(&self, cx: &IqCtx<'_>) -> IqResult {
+        if cx.payload.ns() == ns::VCARD4 {
+            return self.st.vcard4_iq(cx).await;
+        }
         self.st.handle_iq(cx).await
     }
 
@@ -318,6 +375,7 @@ impl Module for Pep {
             }
             Event::SessionEnded { jid } => {
                 self.st.local.lock().remove(jid);
+                self.st.bookmarks_seen.lock().pop(jid);
             }
             Event::SubscriptionApproved { user, contact } => {
                 self.st.contacts.lock().pop(&(user.clone(), contact.to_bare()));
@@ -375,6 +433,11 @@ impl State {
         self.local.lock().retain(|j, _| j.to_bare() != *bare);
         self.remote.lock().remove_owner(bare);
         self.avatars.lock().pop(bare);
+        let mut seen = self.bookmarks_seen.lock();
+        let gone: Vec<Jid> = seen.iter().filter(|(j, _)| j.to_bare() == *bare).map(|(j, _)| j.clone()).collect();
+        for j in gone {
+            seen.pop(&j);
+        }
     }
 }
 

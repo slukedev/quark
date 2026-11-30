@@ -60,19 +60,22 @@ https = []                 # the same with Quark's own TLS, e.g. ["[::]:5443"]; 
 proxy_protocol = []        # networks of TCP proxies that send PROXY v2 headers, e.g. ["172.16.0.0/16"] (see below)
 
 [limits]
-c2s_stanza_bytes = 262144         # also caps PEP items replies, with s2s_stanza_bytes; 32 KB before signing in
+c2s_stanza_bytes = 262144         # also caps PEP items and node list replies, with s2s_stanza_bytes; 32 KB before signing in
 s2s_stanza_bytes = 524288         # a stanza may also hold one element, attribute or text per 16 bytes of these
-c2s_bytes_per_sec = 65536       # sustained, with a 4x burst
+c2s_bytes_per_sec = 65536       # sustained, with a 4x burst; also caps in-band file transfers (Pidgin)
 auth_timeout_secs = 60
 resume_secs = 600               # how long a dropped phone can resume its session
 max_queue = 10000               # stanzas queued for a slow client before it's cut off
 max_sessions_per_account = 64
-auth_failures_per_minute = 10   # per address
+max_unauthenticated = 2000      # client connections signing in at once (TCP, WebSocket and BOSH together)
+max_unauthenticated_per_ip = 64 # of those, from one address (IPv6: per /64); more are closed at once
+auth_failures_per_minute = 10   # per address; every wrong password counts, also one retried with another mechanism
 registrations_per_hour = 5      # per address (IPv6: per /64) for open sign-up; 4x for members' invites, 4x that in attempts
+trusted_networks = []           # shared addresses (Movim, Trillian, carrier-grade NAT), e.g. ["203.0.113.0/24"]; see below
 
 [tls]
 cert_dir = "/etc/quark/certs"   # <domain>.crt + <domain>.key, or <domain>/fullchain.pem + privkey.pem; reloaded on change
-require_c2s = true
+require_c2s = true              # false: some apps (Movim) then sign in without TLS (see below)
 self_signed_fallback = true
 
 [http]
@@ -163,10 +166,28 @@ can't reach, so calls that need the relay fail; the server logs a warning the fi
 hands one out. Set `external_ip` (or `QUARK_TURN_EXTERNAL_IP`) to the public address. The relay
 treats it as one of its own: peers there only reach its relayed ports.
 
+Apps learn about the relay through XEP-0215, by name (`public_host`, else the calls host) and,
+listed first, by address: `external_ip` when set, else what the name resolves to (looked up with
+a 2-second limit and remembered for 5 minutes). Kaidan only understands addresses there.
+
 Relayed addresses that never get a permission end after 3 minutes, so the ones phones open while
 setting up a call and don't use give their ports back quickly. The listener on `[::]` also takes
 IPv4 (UDP and TCP). TCP connections must authenticate within 30 seconds and one address (or IPv6
 /64) may have at most 16 open.
+
+Apps find the relay through the server (XEP-0215), except Pidgin and other libpurple apps, which
+only look for a STUN server in DNS and can't use the relay's short-lived passwords. For their calls
+through NAT, publish a `_stun._udp` SRV record for the chat domain pointing at the relay's port:
+
+```
+_stun._udp.chat.example.com. 3600 IN SRV 0 0 3478 turn.example.com.
+```
+
+### Unencrypted sign-in
+
+With `tls.require_c2s = false`, STARTTLS is offered but not `<required/>`, and some apps take
+that as optional: Movim signs in, password and all, without TLS. Keep the default unless every
+client reaches the server over a network you trust (a VPN, or a TLS proxy on the same machine).
 
 ### Certificates from Let's Encrypt
 
@@ -183,6 +204,26 @@ It all runs in the background: startup never waits for the CA. Renewal happens `
 before expiry, or once a third of the certificate's life is left if that's later, moved
 forward by a random part of a day. A failure is retried after 10 minutes, then 20, 40 and so on
 up to every 6 hours. Changes to `[acme]` apply on `reload`.
+
+### Sign-in limits and shared addresses
+
+Sign-in limits count per address (an IPv6 /64 is one address). `max_unauthenticated` caps the
+connections that haven't signed in yet, from everyone together, and `max_unauthenticated_per_ip`
+those from one address; a connection past either is closed before anything is read (the debug
+log says which limit it hit). After `auth_failures_per_minute` wrong passwords (or FAST tokens)
+from one address, everyone there waits a minute, right password or not
+(`temporary-auth-failure`). Every wrong password counts, and each connection gets at most 5
+tries. A client that retries one typo with every mechanism it has (Pidgin with Cyrus SASL tries
+up to three) uses up that many counts; that is the price of not letting later guesses on a
+connection go free. In-band sign-ups are limited by `registrations_per_hour`.
+
+Some clients put many people behind one address: every user of a Movim instance connects from
+the Movim host, Trillian's mobile and web apps from Cerulean's servers, and phones from a
+carrier-grade NAT. Listing those networks in `trusted_networks` (`["203.0.113.0/24",
+"2001:db8::/48"]`) makes failed sign-ins and sign-ups from there count per address and username,
+so one person's typos don't lock out the rest, and lifts the per-address cap on connections
+signing in (they still count toward `max_unauthenticated`). Only list networks you know: from
+them, guessing many accounts' passwords at once is only slowed per account.
 
 ### TCP proxies and the PROXY protocol
 
@@ -346,6 +387,11 @@ browser; everything else downloads. Turning file sharing off refuses new uploads
 already handed out included, while files already shared stay reachable until `files.keepDays`.
 A full disk is answered with 507 and the partial file removed.
 
+The upload service lists the `#message` and `#profile` upload purposes (a draft Conversations
+uses: it uploads full-size profile pictures only when `#profile` is there). Both are kept like
+any other file, so a profile picture's full-size copy also goes after `files.keepDays`; apps keep
+the small one in the profile itself.
+
 ### Photo metadata
 
 With `strip_photo_metadata = true`, JPEG uploads (recognised by their content, whatever name or
@@ -356,6 +402,45 @@ then differs from what was sent: clients that share a file's hash and size with 
 reject it as corrupt. Most phone apps (Conversations, Monal, Siskin) strip location data before
 uploading anyway. Turn it on when you'd rather protect people whose apps don't, and accept that
 those hash checks fail for JPEGs.
+
+### Push notifications
+
+With the `push` setting on (the default), apps register an app server (XEP-0357) and Quark wakes
+them when a message arrives while their device is offline or its connection dropped. A
+notification says only that something arrived, with a priority (`tigase:push:priority:0`):
+`high` for what a person reads, `normal` for read markers, reactions and the like, at most once a
+minute per device. Monal's app server reads these as Prosody's `mod_cloud_notify_priority_tag`
+sends them.
+
+Apps can ask for more with Tigase's extensions, listed in the account's disco#info; Siskin uses
+them all:
+
+- `tigase:push:encrypt:0` (`aes-128-gcm`): the app gives a key, and the notification carries the
+  sender, the text (cut to the app's `max-size`) and a call's details, encrypted with it. Only
+  the app reads them; the text never leaves the server any other way.
+- `tigase:push:filter:muted:0`: chats the app muted wake nothing.
+- `tigase:push:filter:groupchat:0`: per room, every message, only mentions of a nickname, or none.
+  A mention is the nickname as a whole word, in any case (Tigase takes any substring).
+- `tigase:push:priority:0` with `<priority/>`: Tigase's `high` and `low` instead of `normal`.
+- `tigase:push:jingle:0`: a call invitation (XEP-0353) rings as a call. As with Tigase, apps
+  that use these extensions without this one aren't woken by calls, and the rest of a call's
+  signalling (accept, retract…) wakes no one.
+
+Apps that use any of these also get a notification with a `message-count` of 0 when another of
+the account's devices fetches the offline messages, so they can clear what they showed (at most
+once a minute).
+
+Group chats: someone registered with a room (XEP-0045 §7.10) can turn on Tigase's offline-member
+field, `{http://tigase.org/protocol/muc}offline`, in the room's registration form (Siskin's
+per-room notification switch). The room's messages then wake their apps while none of their
+devices is in the room, within the rules above; at most 100 such members per message.
+
+Apps are told apart by the resource they bind, and also by the session that turned push on, so
+devices that all bind the same resource (every Siskin iPhone binds "iPhone") don't keep each
+other from being woken. When the server can't tell (after a restart, or a device that didn't turn
+push on again), the registration enabled last under a connected resource counts as that device:
+right for a phone whose push token changed, wrong for two phones sharing a resource until one of
+them turns push on again.
 
 ### Push app server
 
@@ -423,8 +508,8 @@ The app then enables push on its own server with that node and secret (XEP-0357 
 **Publishes.** A publish to the node counts when it comes from the registering account's bare JID
 or its domain, carries the secret in its publish options (compared through hashes, in constant
 time), and the device's push allowance isn't used up. Only `message-count` from the summary form
-and the `tigase:push:priority:0` priority are read; without a priority the push goes out as
-`high`. Senders and bodies some servers include are dropped. Answers: a result once the gateway
+and the `tigase:push:priority:0` priority are read; `normal` and `low` go out quietly, anything
+else, or no priority, as `high`. Senders and bodies some servers include are dropped. Answers: a result once the gateway
 took it; `item-not-found` (cancel) for an unknown node, another domain's publish, or a token the
 gateway called dead, so the user's server drops its registration; `forbidden` for a wrong or
 missing secret; `resource-constraint` or `internal-server-error` with type `wait` when the

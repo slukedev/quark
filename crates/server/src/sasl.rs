@@ -134,7 +134,72 @@ pub fn mechanisms(cb: &ChannelBindings, secure: bool) -> Vec<&'static str> {
     m
 }
 
-pub const FAST_MECHANISMS: [&str; 2] = ["HT-SHA-256-ENDP", "HT-SHA-256-NONE"];
+/// FAST mechanisms (XEP-0484 §2), strongest first. EXPR binds to `tls-exporter` and ENDP to
+/// `tls-server-end-point`, so each is only offered where that binding exists.
+pub const FAST_MECHANISMS: [&str; 3] = ["HT-SHA-256-EXPR", "HT-SHA-256-ENDP", "HT-SHA-256-NONE"];
+
+/// The username a mechanism's initial response signs in as (the localpart, prepared as the
+/// mechanism itself does), for counting failed sign-ins per name. None when it doesn't parse.
+pub fn username(mechanism: &str, initial: &[u8], host: &str) -> Option<String> {
+    let mut fields = initial.split(|b| *b == 0);
+    let field = match mechanism {
+        "PLAIN" => Some(fields.nth(1)),
+        // FAST: username "\0" HMAC.
+        m if m.starts_with("HT-") => Some(fields.next()),
+        _ => None,
+    };
+    if let Some(f) = field {
+        return localpart(std::str::from_utf8(f?).ok()?, host);
+    }
+    // SCRAM, read exactly as `scram_first` reads it, so the name counted is the name checked.
+    let first = ClientFirst::parse(std::str::from_utf8(initial).ok()?).ok()?;
+    localpart(&crate::accounts::saslprep(&first.user), host)
+}
+
+/// A SCRAM client-first message (RFC 5802 §7), split up. The one parser for it: both the sign-in
+/// itself and the per-user failure count read the username from here.
+struct ClientFirst<'a> {
+    flag: &'a str,
+    authz: &'a str,
+    bare: &'a str,
+    /// The `n=` value with `=2C` and `=3D` decoded, not yet prepared.
+    user: String,
+    cnonce: &'a str,
+}
+
+impl<'a> ClientFirst<'a> {
+    fn parse(msg: &'a str) -> Result<Self, Failure> {
+        // gs2-header: flag "," [authzid] ","
+        let mut it = msg.splitn(3, ',');
+        let (Some(flag), Some(authz), Some(bare)) = (it.next(), it.next(), it.next()) else {
+            return Err(Failure::MalformedRequest);
+        };
+        let mut user = None;
+        let mut cnonce = None;
+        for part in bare.split(',') {
+            if let Some(v) = part.strip_prefix("n=") {
+                // RFC 5802 has exactly one username. Two would let a caller be counted under
+                // one name and checked against another.
+                if user.replace(v.replace("=2C", ",").replace("=3D", "=")).is_some() {
+                    return Err(Failure::MalformedRequest);
+                }
+            } else if let Some(v) = part.strip_prefix("r=") {
+                if cnonce.replace(v).is_some() {
+                    return Err(Failure::MalformedRequest);
+                }
+            } else if part.starts_with("m=") {
+                return Err(Failure::MalformedRequest);
+            }
+        }
+        let (Some(user), Some(cnonce)) = (user, cnonce) else {
+            return Err(Failure::MalformedRequest);
+        };
+        if cnonce.is_empty() {
+            return Err(Failure::MalformedRequest);
+        }
+        Ok(ClientFirst { flag, authz, bare, user, cnonce })
+    }
+}
 
 #[expect(clippy::large_enum_variant, reason = "one short-lived value per sign-in in progress")]
 enum State {
@@ -199,6 +264,14 @@ impl Sasl {
                     Err(f) => (None, Step::Failure(f, None)),
                 }
             }
+        }
+    }
+
+    /// The mechanism, while the next response is the initial one (after an empty challenge).
+    pub fn awaiting_initial(&self) -> Option<&str> {
+        match &self.state {
+            State::AwaitInitial(m) => Some(m),
+            _ => None,
         }
     }
 
@@ -352,12 +425,7 @@ fn localpart(s: &str, host: &str) -> Option<String> {
 
 async fn scram_first(ctx: &Context<'_>, hash: ScramHash, plus: bool, initial: &[u8]) -> Result<(State, Vec<u8>), Failure> {
     let msg = std::str::from_utf8(initial).map_err(|_| Failure::IncorrectEncoding)?;
-    // gs2-header: flag "," [authzid] ","
-    let mut it = msg.splitn(3, ',');
-    let (flag, authz, bare) = match (it.next(), it.next(), it.next()) {
-        (Some(f), Some(a), Some(b)) => (f, a, b),
-        _ => return Err(Failure::MalformedRequest),
-    };
+    let ClientFirst { flag, authz, bare, user: raw_user, cnonce } = ClientFirst::parse(msg)?;
     let cb_kind = match flag {
         "n" if !plus => None,
         // The client could bind but thinks we can't: someone stripped -PLUS from our list.
@@ -367,23 +435,6 @@ async fn scram_first(ctx: &Context<'_>, hash: ScramHash, plus: bool, initial: &[
         _ => return Err(Failure::MalformedRequest),
     };
     let gs2 = format!("{flag},{authz},");
-    let mut user = None;
-    let mut cnonce = None;
-    for part in bare.split(',') {
-        if let Some(v) = part.strip_prefix("n=") {
-            user = Some(v.replace("=2C", ",").replace("=3D", "="));
-        } else if let Some(v) = part.strip_prefix("r=") {
-            cnonce = Some(v.to_string());
-        } else if part.starts_with("m=") {
-            return Err(Failure::MalformedRequest);
-        }
-    }
-    let (Some(raw_user), Some(cnonce)) = (user, cnonce) else {
-        return Err(Failure::MalformedRequest);
-    };
-    if cnonce.is_empty() || cnonce.contains(',') {
-        return Err(Failure::MalformedRequest);
-    }
     let user = localpart(&crate::accounts::saslprep(&raw_user), ctx.host).ok_or(Failure::NotAuthorized)?;
     if let Some(a) = authz.strip_prefix("a=") {
         if localpart(a, ctx.host).as_deref() != Some(user.as_str()) {
@@ -391,7 +442,19 @@ async fn scram_first(ctx: &Context<'_>, hash: ScramHash, plus: bool, initial: &[
         }
     }
     let (cred, known, enabled) = match ctx.accounts.scram(ctx.host, &user, hash).await {
-        Ok(Some((c, en))) => (c, true, en),
+        Ok(Some((Some(c), en))) => (c, true, en),
+        // An imported account without keys for this hash. Its proof can't be checked, so it
+        // fails like an unknown name: answering anything else (`credentials-expired`) would
+        // tell anyone which names exist, whatever password they sent. The log tells admins.
+        Ok(Some((None, _))) => {
+            tracing::info!(
+                host = ctx.host,
+                %user,
+                mechanism = hash.mechanism(),
+                "refused a sign-in with a SCRAM hash this imported account has no keys for; one sign-in with its password (the dashboard, or PLAIN) adds them"
+            );
+            (decoy(hash, ctx.host, &user), false, true)
+        }
         Ok(None) => (decoy(hash, ctx.host, &user), false, true),
         Err(_) => return Err(Failure::TemporaryAuthFailure),
     };
@@ -530,6 +593,70 @@ mod tests {
         let (s, Step::Challenge(sf)) = Sasl::start(&c, "SCRAM-SHA-256", Some(format!("n,,{bare}").as_bytes())).await else { panic!() };
         let (fin, _) = client_final(ScramHash::Sha256, "x", bare, &String::from_utf8(sf).unwrap(), b"n,,");
         assert!(matches!(s.unwrap().step(&c, fin.as_bytes()).await, Step::Failure(Failure::NotAuthorized, _)));
+    }
+
+    #[tokio::test]
+    async fn an_account_without_keys_for_the_hash_fails_like_an_unknown_one() {
+        let a = accounts().await;
+        let mut k = crate::accounts::keys_for("pencil-pencil");
+        k.keys[2] = None;
+        let facts = crate::accounts::Imported { role: Role::Member, enabled: true, created: None };
+        a.create_with_keys("a.test", "kim", &k, &facts).await.unwrap();
+        let cb = ChannelBindings::default();
+        let c = ctx(&a, &cb);
+        let bare = "n=kim,r=abc";
+        let (s, Step::Challenge(sf)) = Sasl::start(&c, "SCRAM-SHA-512", Some(format!("n,,{bare}").as_bytes())).await else { panic!() };
+        let (fin, _) = client_final(ScramHash::Sha512, "pencil-pencil", bare, &String::from_utf8(sf).unwrap(), b"n,,");
+        assert!(matches!(s.unwrap().step(&c, fin.as_bytes()).await, Step::Failure(Failure::NotAuthorized, None)));
+    }
+
+    #[tokio::test]
+    async fn a_second_username_or_nonce_is_malformed() {
+        let a = accounts().await;
+        let cb = ChannelBindings::default();
+        let c = ctx(&a, &cb);
+        for msg in ["n,,n=decoy,r=abc,n=user", "n,,n=user,r=abc,r=def", "n,,n=user,n=user,r=abc"] {
+            let (s, step) = Sasl::start(&c, "SCRAM-SHA-256", Some(msg.as_bytes())).await;
+            assert!(s.is_none() && matches!(step, Step::Failure(Failure::MalformedRequest, _)), "{msg}: {step:?}");
+            assert_eq!(username("SCRAM-SHA-256", msg.as_bytes(), "a.test"), None, "{msg} is counted under no name");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_name_counted_is_the_name_scram_checks() {
+        let a = accounts().await;
+        let cb = ChannelBindings::default();
+        let c = ctx(&a, &cb);
+        for msg in [
+            "n,,n=user,r=abc",
+            "n,,r=abc,n=User",
+            "n,a=user,n=user@a.test,r=abc,x=ext",
+            "n,,n=decoy,r=abc,n=user",
+            "n,,n=u=2Cser,r=abc",
+            "n,,r=abc",
+            "n,,n=user",
+        ] {
+            let counted = username("SCRAM-SHA-256", msg.as_bytes(), "a.test");
+            match Sasl::start(&c, "SCRAM-SHA-256", Some(msg.as_bytes())).await {
+                (Some(Sasl { state: State::Scram { user, .. }, .. }), Step::Challenge(_)) => {
+                    assert_eq!(counted.as_deref(), Some(user.as_str()), "{msg}");
+                }
+                (_, Step::Failure(Failure::MalformedRequest, _)) => assert_eq!(counted, None, "{msg}"),
+                (_, step) => panic!("{msg}: {step:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn usernames_come_out_of_initial_responses_as_each_mechanism_reads_them() {
+        let u = |m: &str, i: &[u8]| username(m, i, "a.test");
+        assert_eq!(u("PLAIN", b"\0Sam\0pw").as_deref(), Some("sam"));
+        assert_eq!(u("PLAIN", b"sam@a.test").as_deref(), None);
+        assert_eq!(u("SCRAM-SHA-256", b"n,,n=sam@a.test,r=abc").as_deref(), Some("sam"));
+        assert_eq!(u("SCRAM-SHA-1-PLUS", b"p=tls-exporter,a=sam,n=s=2Cm,r=abc").as_deref(), Some("s,m"), "escaped as RFC 5802 says");
+        assert_eq!(u("SCRAM-SHA-512", b"y,,r=abc").as_deref(), None);
+        assert_eq!(u("HT-SHA-256-EXPR", b"sam\0\xff\x00\xfe").as_deref(), Some("sam"));
+        assert_eq!(u("SCRAM-SHA-256", b"n,,n=sam@elsewhere.test,r=abc").as_deref(), None);
     }
 
     #[tokio::test]

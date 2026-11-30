@@ -49,6 +49,8 @@ parking_lot = "0.12"
 pbkdf2 = "0.12"
 rand = "0.10"
 rcgen = "0.14"
+# AES-128-GCM for encrypted push notifications (the same ring rustls uses).
+ring = "0.17"
 rusqlite = { version = "0.43", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # The effective user id, to check who owns the admin socket, and free disk space for updates

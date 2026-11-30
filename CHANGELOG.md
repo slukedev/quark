@@ -23,6 +23,108 @@
   with Quark and its proxy on a shared network.
 - Empty entries in `QUARK_PROXY_PROTOCOL` are ignored instead of failing the start.
 
+### Sign-in
+
+- After a SASL2 sign-in with Bind2, or an inline resume, the stream features list what the
+  modules offer (CSI, roster versioning, pre-approval), as XEP-0388 §2.6.1 asks; Conversations
+  and Monal now use CSI and roster versioning.
+- FAST offers `HT-SHA-256-EXPR` on TLS 1.3, so Conversations and Monal keep their tokens there.
+- `<sasl-channel-binding>` is only sent alongside a -PLUS mechanism; Monal took the list without
+  one on TLS 1.2 for an attack and disabled the account.
+- Carbons enabled inside Bind2 are confirmed in `<bound/>`.
+- A Bind2 device signing in for the first time gets the messages stored while nobody was online;
+  known devices keep catching up from the archive (XEP-0386 §3.2).
+- A `<resume/>` whose session ends during the handover gets `<failed/>` and can bind on the same
+  stream, inline in SASL2 too, instead of a dropped connection.
+- Imported accounts keep every hash's keys with their own salt (Prosody's SCRAM-SHA-1 is no longer
+  dropped), and the import notes say which apps a missing hash locks out until a dashboard
+  sign-in. SCRAM client-first messages with two usernames or nonces are refused.
+- New `limits.trusted_networks`: failed sign-ins and sign-ups from these networks (a Movim
+  instance, a Trillian relay, a carrier-grade NAT) count per address and username, and they skip
+  the per-address cap on connections signing in. Every wrong password counts, including each of
+  Pidgin's mechanism retries. `max_unauthenticated` and `max_unauthenticated_per_ip` are now
+  documented.
+- IPv4-mapped IPv6 networks (`::ffff:203.0.113.0/120`) in network lists are read as IPv4 and
+  match; before, they silently never matched.
+- A stream header without a version is answered without one before the refusal (RFC 6120 §4.7.5).
+
+### Group chats
+
+- A settings form sent to a room that doesn't exist yet (Beagle IM and Siskin create rooms this
+  way) creates it, configured and unlocked, with the sender as owner. Each person can have at most
+  5 such rooms nobody has joined yet; an unjoined one is removed after 10 minutes.
+- A room created by joining and never configured (Dino, Trillian, Pidgin or Movim when the
+  settings dialog is closed) still starts locked with status 201, but opens as an instant room
+  after 30 seconds, or 10 minutes while its owner has the settings form open, and at once when
+  the owner sends a message, invites someone or changes an affiliation. Such rooms used to be
+  destroyed after 10 minutes, with their history.
+- Locked rooms never hold history, and posting into one through the admin API is refused.
+
+### Personal eventing (PEP)
+
+- Legacy bookmarks (`storage:bookmarks`) reach the owner's devices when they come online, so
+  Beagle IM and Siskin see and autojoin their rooms. A legacy publish now merges into the
+  XEP-0402 bookmarks instead of replacing them: a room it leaves out is only removed when the
+  publishing device had seen the current list, so a stale one-room document no longer deletes
+  every other bookmark.
+- Nodes can be configured with `pubsub#publish_model` `open` or `subscribers`, so others can
+  comment on Movim posts. Others may retract only their own items, at most 64 items each per node,
+  and everything others publish stays under a quarter of the account's storage. Private, key,
+  avatar and bookmark nodes never take others' items. An account may have up to 2048 nodes.
+- Item retrieval supports RSM paging (`max`, `after`, `before`, newest first), wherever `<set>`
+  appears in the request, and `pubsub#rsm` is advertised. Plain requests still list oldest first.
+- Full microblog and comment nodes drop their oldest post instead of refusing a new one; the
+  account storage quota answers `policy-violation` instead of `resource-constraint`, which Movim
+  retried forever.
+- `urn:xmpp:avatar:data` keeps 4 items, so apps publishing two image formats don't lose the
+  first.
+- `pubsub#item_expire` is honoured (Movim stories), between a minute and a year.
+- Errors to `items` requests no longer echo the request, except `item-not-found`.
+
+### Archive, accounts and services
+
+- Messages in archive results carry the archive's `<stanza-id/>` (XEP-0359), equal to the result
+  id; Kaidan only remembers messages by it, and lost offline messages and history paging without
+  it.
+- An empty `<before/>` next to `<after>` in an archive query means just `<after>` (Movim's
+  first sync got 250 messages instead of 500).
+- Asking for the sign-up form on an invite-only or closed server without an invite now answers
+  `forbidden` with the reason, instead of a form that is refused once filled in; open sign-up
+  forms have an optional invite code field (Kaidan).
+- A password change or account removal addressed to one's own full JID is handled by the server
+  (Beagle IM and Siskin send it there), and the reply comes from that JID.
+- vCard4 requests in the old raw IQ mode (Beagle IM and Siskin's profile editor) read and write
+  the `urn:xmpp:vcard4` node, with its access rules.
+- The call relay is also listed by IP address, first, for apps that don't resolve names (Kaidan),
+  and credential requests honour a `transport` attribute.
+- The upload service advertises the `message` and `profile` upload purposes, so Conversations
+  uploads full-size profile pictures; they expire with other files after `files.keepDays`.
+
+### Push
+
+- Tigase's push extensions, which Siskin uses, are supported and advertised:
+  - `tigase:push:encrypt:aes-128-gcm`: notifications carry the sender, the text and the kind,
+    encrypted with the key the app sent, so they show who wrote what without the push service
+    or Apple seeing it. The payload is cut to the app's `max-size`.
+  - `tigase:push:filter:muted:0`: muted chats wake nothing.
+  - `tigase:push:filter:groupchat:0`: per room, always, only on a mention of the nickname (as a
+    whole word, in any case) or never.
+  - `tigase:push:jingle:0`: an incoming call is a VoIP push, so the phone rings; the rest of a
+    call's signalling wakes nothing.
+  - `tigase:push:priority:0`: `high` or `low`, for apps that ask for it. Apps that don't keep
+    the `high`/`normal` hint Monal's push server reads.
+- When a device fetches the messages stored while nobody was online, the other devices that use
+  these extensions get a `message-count` 0 notification, so they can clear theirs (at most once
+  a minute).
+- Members can register as offline members of a group chat (Tigase's room registration field,
+  used by Siskin): while none of their devices is in the room, its messages wake them by push,
+  following their groupchat rule.
+- Two devices binding the same resource (every iPhone running Siskin is "iPhone") no longer
+  silence each other's notifications; when Quark can't tell which one is online, the most
+  recently registered counts as the online one.
+- docs/interop.md has notes for Pidgin (calls need a `_stun._udp` record; file transfer is limited
+  by `c2s_bytes_per_sec`) and Trillian, and lists Dino with the legacy OMEMO apps.
+
 ## 0.4.0 - 2026-11-28
 
 ### Updates

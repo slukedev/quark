@@ -44,6 +44,15 @@ pub async fn from_client(srv: &Arc<Server>, host: &Arc<Host>, session: &Arc<Sess
             me.to_bare()
         }
     };
+    // TigaseSwift (Beagle IM, Siskin) sends its password change and account removal to its own
+    // full JID. RFC 6120 §10.5.3 would hand that to the session, which can't answer it, but
+    // XEP-0077 §3.3 means the server: handled as if it had no `to`, as Tigase does. The `to`
+    // attribute stays, so the reply comes from the address asked, which Martin matches it on.
+    let to = if el.name() == "iq" && el.attr("type") == Some("set") && to == *me && el.has_child("query", ns::REGISTER) {
+        me.to_bare()
+    } else {
+        to
+    };
     // Stanzas to the server itself or the account's own bare JID aren't "to someone else".
     let to_other = to.domain() != host.domain || to.node().is_some() && to.to_bare() != me.to_bare();
     if to_other {

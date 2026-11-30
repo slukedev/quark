@@ -348,7 +348,7 @@ pub fn all() -> Vec<Arc<dyn Module>> {
         Arc::new(invites::Invites),
         Arc::new(adhoc::AdHoc),
         Arc::new(contact::Contact),
-        Arc::new(extdisco::ExtDisco),
+        Arc::new(extdisco::ExtDisco::default()),
         Arc::new(carbons::Carbons),
         Arc::new(pep::Pep::default()),
         Arc::new(muc::Muc::new()),

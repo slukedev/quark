@@ -7,7 +7,8 @@ use super::room::Affiliation;
 
 pub static MIGRATION: Migration = Migration {
     module: "muc",
-    steps: &["CREATE TABLE muc_rooms (
+    steps: &[
+        "CREATE TABLE muc_rooms (
         service TEXT NOT NULL,
         room TEXT NOT NULL,
         config TEXT NOT NULL,
@@ -45,7 +46,11 @@ pub static MIGRATION: Migration = Migration {
         xml TEXT NOT NULL,
         FOREIGN KEY (service, room) REFERENCES muc_rooms (service, room) ON DELETE CASCADE
     );
-    CREATE INDEX muc_history_by_room ON muc_history (service, room, id);"],
+    CREATE INDEX muc_history_by_room ON muc_history (service, room, id);",
+        // Registered as an offline member (Tigase's extension, for Siskin): pushed the room's
+        // messages while away.
+        "ALTER TABLE muc_affiliations ADD COLUMN offline INTEGER NOT NULL DEFAULT 0;",
+    ],
 };
 
 /// The `muc_rooms` row.
@@ -68,6 +73,7 @@ pub struct AffRow {
     pub reason: Option<String>,
     pub nick: Option<String>,
     pub last_nick: Option<String>,
+    pub offline: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -189,11 +195,11 @@ fn write_affiliation(t: &rusqlite::Transaction<'_>, s: &str, r: &str, a: &AffRow
         t.prepare_cached("DELETE FROM muc_affiliations WHERE service = ?1 AND room = ?2 AND jid = ?3")?.execute(params![s, r, a.jid])?;
     } else {
         t.prepare_cached(
-            "INSERT INTO muc_affiliations (service, room, jid, affiliation, reason, nick, last_nick) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO muc_affiliations (service, room, jid, affiliation, reason, nick, last_nick, offline) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (service, room, jid) DO UPDATE SET affiliation = excluded.affiliation, reason = excluded.reason,
-                 nick = excluded.nick, last_nick = excluded.last_nick",
+                 nick = excluded.nick, last_nick = excluded.last_nick, offline = excluded.offline",
         )?
-        .execute(params![s, r, a.jid, a.affiliation.as_str(), a.reason, a.nick, a.last_nick])?;
+        .execute(params![s, r, a.jid, a.affiliation.as_str(), a.reason, a.nick, a.last_nick, a.offline])?;
     }
     Ok(())
 }
@@ -220,7 +226,7 @@ pub async fn load(db: &Db, service: &str, room: &str) -> Result<Option<Snapshot>
             })
             .optional()?;
         let Some(row) = row else { return Ok(None) };
-        let mut st = c.prepare_cached("SELECT jid, affiliation, reason, nick, last_nick FROM muc_affiliations WHERE service = ?1 AND room = ?2")?;
+        let mut st = c.prepare_cached("SELECT jid, affiliation, reason, nick, last_nick, offline FROM muc_affiliations WHERE service = ?1 AND room = ?2")?;
         let affiliations = st
             .query_map(params![s, r], |x| {
                 let aff: String = x.get(1)?;
@@ -230,6 +236,7 @@ pub async fn load(db: &Db, service: &str, room: &str) -> Result<Option<Snapshot>
                     reason: x.get(2)?,
                     nick: x.get(3)?,
                     last_nick: x.get(4)?,
+                    offline: x.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -295,7 +302,14 @@ mod tests {
     async fn rooms_round_trip_and_history_is_trimmed() {
         let db = Db::memory().unwrap();
         db.migrate(&[&MIGRATION]).unwrap();
-        let aff = AffRow { jid: "a@x".into(), affiliation: Affiliation::Owner, reason: None, nick: Some("al".into()), last_nick: None };
+        let aff = AffRow {
+            jid: "a@x".into(),
+            affiliation: Affiliation::Owner,
+            reason: None,
+            nick: Some("al".into()),
+            last_nick: None,
+            offline: true,
+        };
         let snap = Snapshot { row: row(), affiliations: vec![aff], history: vec![] };
         apply(&db, "rooms.x", "r", vec![Op::Snapshot(Box::new(snap))]).await.unwrap();
         for n in 0..5 {
@@ -305,11 +319,12 @@ mod tests {
         let back = load(&db, "rooms.x", "r").await.unwrap().unwrap();
         assert_eq!(back.row.subject.as_deref(), Some("hi"));
         assert_eq!(back.affiliations[0].affiliation, Affiliation::Owner);
+        assert!(back.affiliations[0].offline);
         assert_eq!(back.history.iter().map(|h| h.stamp).collect::<Vec<_>>(), vec![2, 4]);
         assert_eq!(count_created_by(&db, "rooms.x", "a@x").await.unwrap(), 1);
         assert_eq!(list(&db, "rooms.x").await.unwrap().len(), 1);
 
-        let none = AffRow { jid: "a@x".into(), affiliation: Affiliation::None, reason: None, nick: None, last_nick: None };
+        let none = AffRow { jid: "a@x".into(), affiliation: Affiliation::None, reason: None, nick: None, last_nick: None, offline: false };
         apply(&db, "rooms.x", "r", vec![Op::Affiliation(none)]).await.unwrap();
         assert!(load(&db, "rooms.x", "r").await.unwrap().unwrap().affiliations.is_empty());
 

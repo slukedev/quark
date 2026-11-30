@@ -945,8 +945,12 @@ fn parse_query(q: &Element) -> Result<Query, StanzaError> {
         if let Some(i) = set.child_text("index", ns::RSM) {
             out.index = Some(i.trim().parse::<usize>().map_err(|_| bad("The page index must be a number."))?);
         }
-        if out.after.is_some() && out.before.is_some() {
-            return Err(bad("A page can't be both before and after an id."));
+        match out.before {
+            // Movim sends an empty `<before/>` next to `<after>` (XEP-0059 doesn't define the
+            // pair): read it as just `<after>`, the page it means.
+            Some(None) if out.after.is_some() => out.before = None,
+            Some(Some(_)) if out.after.is_some() => return Err(bad("A page can't be both before and after an id.")),
+            _ => {}
         }
     }
     out.flip = q.has_child("flip-page", ns::MAM);
@@ -1132,11 +1136,20 @@ pub async fn query(srv: &Arc<Server>, archive: &Jid, iq: &Element, to: &Jid) -> 
     }
     // Straight to a local session keeps order without the routing pipeline; others are routed.
     let session = srv.sessions.get(to);
-    for (id, m) in items {
+    let archive_bare = archive.to_bare();
+    for (id, mut m) in items {
+        let rid = encode_id(id);
+        // The archive's own stanza id goes back inside the forwarded message (XEP-0359 §3,
+        // XEP-0313 §5.1.2 lets it be there). Most clients read the result id, but Kaidan
+        // (QXmpp) only keeps an id from a `<stanza-id by='archive'>` in the message itself, and
+        // pages and catches up from it. Ids claiming to be by this archive are replaced, so
+        // there is exactly one and it equals the result id.
+        strip_stanza_ids(&mut m, &archive_bare);
+        m.append(stanza_id(&from, &rid));
         let r = Element::new("message", ns::CLIENT).attr_set("from", from.clone()).attr_set("to", to.to_string()).child(
             Element::new("result", ns::MAM)
                 .attr_opt("queryid", queryid)
-                .attr_set("id", encode_id(id))
+                .attr_set("id", rid)
                 .child(Element::new("forwarded", ns::FORWARD).child(quark_core::stanza::delay(&from, id_stamp(id))).child(m)),
         );
         match &session {
@@ -1493,6 +1506,17 @@ mod tests {
         assert_eq!(q.max, MAX_PAGE);
         assert_eq!(q.before, Some(None));
         assert!(q.flip);
+    }
+
+    #[test]
+    fn an_empty_before_next_to_after_means_after() {
+        let id = encode_id(5 << SEQ_BITS);
+        let rsm = |inner: &str| query_el(&format!("<set xmlns='http://jabber.org/protocol/rsm'>{inner}</set>"));
+        let q = parse_query(&rsm(&format!("<max>10</max><before/><after>{id}</after>"))).unwrap();
+        assert_eq!(q.after, Some(5 << SEQ_BITS));
+        assert_eq!(q.before, None);
+        let both = parse_query(&rsm(&format!("<before>{id}</before><after>{id}</after>"))).unwrap_err();
+        assert_eq!(both.condition, Condition::BadRequest);
     }
 
     #[test]

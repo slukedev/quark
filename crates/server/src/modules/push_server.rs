@@ -324,7 +324,9 @@ fn parse_publish(pubsub: &Element) -> Result<Publish, StanzaError> {
     let count = summary.as_ref().and_then(|v| v.get("message-count")).and_then(|c| c.trim().parse().ok()).unwrap_or(1);
     // Servers that don't say (most but Quark, Tigase and Prosody with the priority tag) get the
     // alert path: a silent push iOS may hold back is worse than an extension finding nothing.
-    let high = note.and_then(|n| n.child_text("priority", PRIORITY)).as_deref().map(str::trim) != Some("normal");
+    // Prosody's tag says `normal` for the rest, Tigase's (for apps that ask) `low`.
+    let prio = note.and_then(|n| n.child_text("priority", PRIORITY));
+    let high = !matches!(prio.as_deref().map(str::trim), Some("normal" | "low"));
     Ok(Publish { node: node.to_string(), secret, high, count })
 }
 
@@ -1102,6 +1104,15 @@ mod tests {
         .unwrap();
         assert!(p.high);
         assert_eq!(p.count, 1);
+
+        // Tigase's priorities, which apps ask for: `low` is quiet too.
+        let p = parse_publish(&el("<pubsub xmlns='http://jabber.org/protocol/pubsub'><publish node='n1'><item>\
+            <notification xmlns='urn:xmpp:push:0'><priority xmlns='tigase:push:priority:0'>low</priority></notification></item></publish>\
+            <publish-options><x xmlns='jabber:x:data' type='submit'>\
+            <field var='FORM_TYPE'><value>http://jabber.org/protocol/pubsub#publish-options</value></field>\
+            <field var='secret'><value>s3</value></field></x></publish-options></pubsub>"))
+        .unwrap();
+        assert!(!p.high);
 
         let no_secret = el("<pubsub xmlns='http://jabber.org/protocol/pubsub'><publish node='n1'/></pubsub>");
         assert_eq!(parse_publish(&no_secret).unwrap_err().condition, Condition::Forbidden);
