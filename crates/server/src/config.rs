@@ -184,8 +184,9 @@ pub struct Limits {
     pub registrations_per_hour: u32,
     /// Networks many people connect from at once (a Movim instance, a Trillian relay, a
     /// carrier-grade NAT), as `"203.0.113.0/24"`. From these, failed sign-ins and sign-ups count
-    /// per address and username, and the per-address cap on connections signing in doesn't
-    /// apply (they still count toward `max_unauthenticated`).
+    /// per address and username (one address still makes at most 20 times
+    /// `registrations_per_hour` accounts an hour), and the per-address cap on connections
+    /// signing in doesn't apply (they still count toward `max_unauthenticated`).
     #[serde(default)]
     pub trusted_networks: Vec<crate::turn::Cidr>,
 }

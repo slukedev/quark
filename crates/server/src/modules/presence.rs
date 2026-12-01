@@ -253,65 +253,119 @@ async fn outbound_subscription(
     el: &Element,
 ) -> Result<(), crate::db::DbError> {
     let me = Jid::bare_unchecked(user, &host.domain);
-    let existing = roster::item(srv, &host.domain, user, contact).await?;
-    let mut it = existing.clone().unwrap_or_else(|| Item::new(contact.clone()));
+    // Each change reads and writes the item in one transaction: a request from the contact can
+    // arrive at the same moment, and its pending state must not be overwritten (see roster::update).
+    let c = contact.clone();
+    let change = move |f: fn(&mut Item, bool) -> Outbound| {
+        move |_: &rusqlite::Transaction<'_>, slot: &mut Option<Item>| {
+            let existed = slot.is_some();
+            let mut it = slot.clone().unwrap_or_else(|| Item::new(c));
+            let out = f(&mut it, existed);
+            match out {
+                Outbound::Save => *slot = Some(it),
+                Outbound::Delete => *slot = None,
+                Outbound::Keep => {}
+            }
+            Ok(())
+        }
+    };
     match kind {
         "subscribe" => {
             // Already subscribed: passed on without asking again (RFC 6121 §3.1.2). The contact's
             // automatic "subscribed" then finds no pending ask and is dropped (§3.1.6); echoing
             // one here sent clients that acknowledge approvals into an endless loop.
-            if !it.ask && !it.subscription.receives_from_contact() {
-                it.ask = true;
-                it.visible = true;
-                roster::save_and_push(srv, host, user, &it).await?;
-            }
+            let up = roster::update(
+                srv,
+                &host.domain,
+                user,
+                contact,
+                change(|it, _| {
+                    if it.ask || it.subscription.receives_from_contact() {
+                        return Outbound::Keep;
+                    }
+                    it.ask = true;
+                    it.visible = true;
+                    Outbound::Save
+                }),
+            )
+            .await?;
+            up.push(srv, host, user);
             srv.route(el.clone()).await;
         }
         "subscribed" => {
-            if it.pending_in.is_some() {
-                it.pending_in = None;
-                it.subscription = it.subscription.with_from(true);
-                it.visible = true;
-                roster::save_and_push(srv, host, user, &it).await?;
+            let up = roster::update(
+                srv,
+                &host.domain,
+                user,
+                contact,
+                change(|it, _| {
+                    if it.pending_in.is_some() {
+                        it.pending_in = None;
+                        it.subscription = it.subscription.with_from(true);
+                        it.visible = true;
+                    } else if !it.subscription.sends_to_contact() && !it.approved {
+                        // Pre-approval (RFC 6121 §3.4): accept their request when it comes.
+                        it.approved = true;
+                        it.visible = true;
+                    } else {
+                        return Outbound::Keep;
+                    }
+                    Outbound::Save
+                }),
+            )
+            .await?;
+            up.push(srv, host, user);
+            let granted = up.before.as_ref().is_some_and(|b| b.pending_in.is_some());
+            if granted {
                 srv.route(el.clone()).await;
                 // They see us now: send our current presence.
-                for s in srv.sessions.available_of(&me) {
-                    if let Some(mut p) = s.last_presence() {
-                        p.set_attr("to", contact.to_string());
-                        srv.route(p).await;
-                    }
-                }
+                send_presence_to(srv, &me, contact).await;
                 srv.emit(&Event::SubscriptionApproved { user: me.clone(), contact: contact.clone() }).await;
-            } else if !it.subscription.sends_to_contact() && !it.approved {
-                // Pre-approval (RFC 6121 §3.4): accept their request when it comes.
-                it.approved = true;
-                it.visible = true;
-                roster::save_and_push(srv, host, user, &it).await?;
             }
         }
         "unsubscribe" => {
-            if it.subscription.receives_from_contact() || it.ask {
-                it.subscription = it.subscription.with_to(false);
-                it.ask = false;
-                if existing.is_some() {
-                    roster::save_and_push(srv, host, user, &it).await?;
-                }
-            }
+            let up = roster::update(
+                srv,
+                &host.domain,
+                user,
+                contact,
+                change(|it, existed| {
+                    if !existed || !(it.subscription.receives_from_contact() || it.ask) {
+                        return Outbound::Keep;
+                    }
+                    it.subscription = it.subscription.with_to(false);
+                    it.ask = false;
+                    Outbound::Save
+                }),
+            )
+            .await?;
+            up.push(srv, host, user);
             srv.route(el.clone()).await;
         }
         "unsubscribed" => {
-            let had = it.subscription.sends_to_contact() || it.pending_in.is_some() || it.approved;
-            if had {
-                it.subscription = it.subscription.with_from(false);
-                it.pending_in = None;
-                it.approved = false;
-                if existing.is_some() {
-                    if it.visible {
-                        roster::save_and_push(srv, host, user, &it).await?;
-                    } else {
-                        roster::delete(srv, &host.domain, user, contact).await?;
+            let up = roster::update(
+                srv,
+                &host.domain,
+                user,
+                contact,
+                change(|it, existed| {
+                    let had = it.subscription.sends_to_contact() || it.pending_in.is_some() || it.approved;
+                    if !existed || !had {
+                        return Outbound::Keep;
                     }
-                }
+                    it.subscription = it.subscription.with_from(false);
+                    it.pending_in = None;
+                    it.approved = false;
+                    if it.visible {
+                        Outbound::Save
+                    } else {
+                        Outbound::Delete
+                    }
+                }),
+            )
+            .await?;
+            up.push(srv, host, user);
+            if up.before.as_ref().is_some_and(|b| b.subscription.sends_to_contact() || b.pending_in.is_some() || b.approved) {
                 send_unavailable_to(srv, &me, contact).await;
                 srv.emit(&Event::SubscriptionRevoked { user: me.clone(), contact: contact.clone() }).await;
             }
@@ -320,6 +374,23 @@ async fn outbound_subscription(
         _ => {}
     }
     Ok(())
+}
+
+/// What an outbound subscription change does to the stored item.
+enum Outbound {
+    Save,
+    Delete,
+    Keep,
+}
+
+/// Our current presence from each online device, to a contact who now sees it (RFC 6121 §3.1.5).
+async fn send_presence_to(srv: &Arc<Server>, me: &Jid, contact: &Jid) {
+    for s in srv.sessions.available_of(me) {
+        if let Some(mut p) = s.last_presence() {
+            p.set_attr("to", contact.to_string());
+            srv.route(p).await;
+        }
+    }
 }
 
 /// Subscription requests kept per account until answered. Beyond this new ones are dropped
@@ -439,90 +510,115 @@ async fn inbound_subscription(
 ) -> Result<(), crate::db::DbError> {
     let me = Jid::bare_unchecked(user, &host.domain);
     el.set_attr("from", contact.to_string());
-    let existing = roster::item(srv, &host.domain, user, contact).await?;
     // To every device, with `to` as it was sent (RFC 6121 §8.5.2.1.2).
     let deliver = |el: Element| {
         for s in srv.sessions.available_of(&me) {
             s.send(el.clone());
         }
     };
+    // Every change is read and written in one transaction (see roster::update), and is stored
+    // before the stanza reaches a device, so an answer sent right away finds it.
     match kind {
         "subscribe" => {
-            let mut it = existing.unwrap_or_else(|| {
-                let mut i = Item::new(contact.clone());
-                i.visible = false;
-                i
-            });
-            if it.subscription.sends_to_contact() {
-                // Already approved: answer for the account (RFC 6121 §3.1.3 step 2).
-                srv.route(presence(&me, contact, Some("subscribed"))).await;
-                return Ok(());
-            }
-            if it.approved {
-                it.approved = false;
-                it.subscription = it.subscription.with_from(true);
-                it.visible = true;
-                roster::save_and_push(srv, host, user, &it).await?;
-                srv.route(presence(&me, contact, Some("subscribed"))).await;
-                for s in srv.sessions.available_of(&me) {
-                    if let Some(mut p) = s.last_presence() {
-                        p.set_attr("to", contact.to_string());
-                        srv.route(p).await;
-                    }
+            let (h, u, c) = (host.domain.clone(), user.to_string(), contact.clone());
+            let stored = stored_request(&el).to_xml();
+            let up = roster::update(srv, &host.domain, user, contact, move |t, slot| {
+                let mut it = slot.clone().unwrap_or_else(|| {
+                    let mut i = Item::new(c);
+                    i.visible = false;
+                    i
+                });
+                if it.subscription.sends_to_contact() {
+                    return Ok(Inbound::AlreadyApproved);
                 }
-                srv.emit(&Event::SubscriptionApproved { user: me.clone(), contact: contact.clone() }).await;
-                return Ok(());
+                if it.approved {
+                    it.approved = false;
+                    it.subscription = it.subscription.with_from(true);
+                    it.visible = true;
+                    *slot = Some(it);
+                    return Ok(Inbound::PreApproved);
+                }
+                // Anyone can ask, so what's kept for later is bounded: a few hundred requests per
+                // account, each only the parts a person reads.
+                if it.pending_in.is_none() && roster::count_pending_in(t, &h, &u)? >= MAX_PENDING {
+                    return Ok(Inbound::Dropped);
+                }
+                it.pending_in = Some(stored);
+                *slot = Some(it);
+                Ok(Inbound::Pending)
+            })
+            .await?;
+            match up.out {
+                // Already approved: answer for the account (RFC 6121 §3.1.3 step 2).
+                Inbound::AlreadyApproved => srv.route(presence(&me, contact, Some("subscribed"))).await,
+                Inbound::PreApproved => {
+                    up.push(srv, host, user);
+                    srv.route(presence(&me, contact, Some("subscribed"))).await;
+                    send_presence_to(srv, &me, contact).await;
+                    srv.emit(&Event::SubscriptionApproved { user: me.clone(), contact: contact.clone() }).await;
+                }
+                Inbound::Dropped => tracing::debug!(%me, %contact, "dropping a subscription request: too many waiting"),
+                // Kept for when they sign in, and shown now if they're online. Nothing a roster
+                // shows changed, so there's no push.
+                Inbound::Pending => deliver(el),
             }
-            // Anyone can ask, so what's kept for later is bounded: a few hundred requests per
-            // account, each only the parts a person reads.
-            if it.pending_in.is_none() && roster::count_pending(srv, &host.domain, user).await? >= MAX_PENDING {
-                tracing::debug!(%me, %contact, "dropping a subscription request: too many waiting");
-                return Ok(());
-            }
-            // Keep it for when they sign in, and show it now if they're online.
-            it.pending_in = Some(stored_request(&el).to_xml());
-            roster::save(srv, &host.domain, user, &it).await?;
-            deliver(el);
         }
         "subscribed" => {
-            let Some(mut it) = existing else { return Ok(()) };
-            if !it.ask {
-                return Ok(());
+            let up = roster::update(srv, &host.domain, user, contact, |_, slot| {
+                let Some(it) = slot.as_mut().filter(|it| it.ask) else { return Ok(false) };
+                it.ask = false;
+                it.subscription = it.subscription.with_to(true);
+                Ok(true)
+            })
+            .await?;
+            if up.out {
+                up.push(srv, host, user);
+                deliver(el);
             }
-            it.ask = false;
-            it.subscription = it.subscription.with_to(true);
-            roster::save_and_push(srv, host, user, &it).await?;
-            deliver(el);
         }
         "unsubscribe" => {
-            let Some(mut it) = existing else { return Ok(()) };
-            if !it.subscription.sends_to_contact() && it.pending_in.is_none() {
-                return Ok(());
+            let up = roster::update(srv, &host.domain, user, contact, |_, slot| {
+                let Some(mut it) = slot.clone() else { return Ok(false) };
+                if !it.subscription.sends_to_contact() && it.pending_in.is_none() {
+                    return Ok(false);
+                }
+                it.subscription = it.subscription.with_from(false);
+                it.pending_in = None;
+                *slot = it.visible.then_some(it);
+                Ok(true)
+            })
+            .await?;
+            if up.out {
+                up.push(srv, host, user);
+                deliver(el);
+                send_unavailable_to(srv, &me, contact).await;
+                srv.emit(&Event::SubscriptionRevoked { user: me.clone(), contact: contact.clone() }).await;
             }
-            it.subscription = it.subscription.with_from(false);
-            it.pending_in = None;
-            if it.visible {
-                roster::save_and_push(srv, host, user, &it).await?;
-            } else {
-                roster::delete(srv, &host.domain, user, contact).await?;
-            }
-            deliver(el);
-            send_unavailable_to(srv, &me, contact).await;
-            srv.emit(&Event::SubscriptionRevoked { user: me.clone(), contact: contact.clone() }).await;
         }
         "unsubscribed" => {
-            let Some(mut it) = existing else { return Ok(()) };
-            if !it.subscription.receives_from_contact() && !it.ask {
-                return Ok(());
+            let up = roster::update(srv, &host.domain, user, contact, |_, slot| {
+                let Some(it) = slot.as_mut().filter(|it| it.subscription.receives_from_contact() || it.ask) else { return Ok(false) };
+                it.subscription = it.subscription.with_to(false);
+                it.ask = false;
+                Ok(true)
+            })
+            .await?;
+            if up.out {
+                up.push(srv, host, user);
+                deliver(el);
             }
-            it.subscription = it.subscription.with_to(false);
-            it.ask = false;
-            roster::save_and_push(srv, host, user, &it).await?;
-            deliver(el);
         }
         _ => {}
     }
     Ok(())
+}
+
+/// What an inbound subscription request did.
+enum Inbound {
+    AlreadyApproved,
+    PreApproved,
+    Dropped,
+    Pending,
 }
 
 #[cfg(test)]

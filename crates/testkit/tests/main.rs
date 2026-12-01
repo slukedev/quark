@@ -54,6 +54,7 @@ mod push_server;
 mod register;
 mod s2s;
 mod smoke;
+mod subscription_race;
 mod turn;
 mod update;
 mod upload;

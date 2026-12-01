@@ -93,7 +93,7 @@ impl Subscription {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     pub contact: Jid,
     pub name: Option<String>,
@@ -185,11 +185,6 @@ pub async fn presence_items(srv: &Server, host: &str, user: &str, initial: bool)
         .await
 }
 
-/// How many contacts the account sees in its roster.
-pub async fn count_visible(srv: &Server, host: &str, user: &str) -> Result<usize, DbError> {
-    count(srv, host, user, "visible = 1").await
-}
-
 /// How many subscription requests wait for an answer.
 pub async fn count_pending(srv: &Server, host: &str, user: &str) -> Result<usize, DbError> {
     count(srv, host, user, "pending_in IS NOT NULL").await
@@ -197,14 +192,24 @@ pub async fn count_pending(srv: &Server, host: &str, user: &str) -> Result<usize
 
 async fn count(srv: &Server, host: &str, user: &str, filter: &'static str) -> Result<usize, DbError> {
     let (h, u) = (host.to_string(), user.to_string());
-    srv.db
-        .read(move |c| {
-            c.query_row(&format!("SELECT COUNT(*) FROM roster WHERE host = ?1 AND user = ?2 AND {filter}"), params![h, u], |r| {
-                r.get::<_, i64>(0)
-            })
-        })
-        .await
-        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+    srv.db.read(move |c| count_in(c, &h, &u, filter)).await
+}
+
+/// [`count_pending`] inside [`update`], so the limit holds against requests saved meanwhile.
+pub fn count_pending_in(db: &rusqlite::Connection, host: &str, user: &str) -> rusqlite::Result<usize> {
+    count_in(db, host, user, "pending_in IS NOT NULL")
+}
+
+/// How many contacts the account sees in its roster, inside [`update`].
+pub fn count_visible_in(db: &rusqlite::Connection, host: &str, user: &str) -> rusqlite::Result<usize> {
+    count_in(db, host, user, "visible = 1")
+}
+
+fn count_in(db: &rusqlite::Connection, host: &str, user: &str, filter: &'static str) -> rusqlite::Result<usize> {
+    db.query_row(&format!("SELECT COUNT(*) FROM roster WHERE host = ?1 AND user = ?2 AND {filter}"), params![host, user], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 pub async fn item(srv: &Server, host: &str, user: &str, contact: &Jid) -> Result<Option<Item>, DbError> {
@@ -224,26 +229,79 @@ pub fn item_in(db: &rusqlite::Connection, host: &str, user: &str, contact: &Jid)
 pub async fn save(srv: &Server, host: &str, user: &str, it: &Item) -> Result<i64, DbError> {
     let (h, u) = (host.to_string(), user.to_string());
     let it = it.clone();
+    srv.db.write(move |t| save_in(t, &h, &u, &it)).await
+}
+
+fn save_in(t: &rusqlite::Transaction<'_>, h: &str, u: &str, it: &Item) -> rusqlite::Result<i64> {
+    t.execute(
+        "INSERT INTO roster (host, user, contact, name, subscription, ask, approved, groups, visible, pending_in) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(host, user, contact) DO UPDATE SET name = excluded.name, subscription = excluded.subscription, ask = excluded.ask,
+            approved = excluded.approved, groups = excluded.groups, visible = excluded.visible, pending_in = excluded.pending_in",
+        params![
+            h,
+            u,
+            it.contact.to_bare().to_string(),
+            it.name,
+            it.subscription.as_str(),
+            it.ask,
+            it.approved,
+            serde_json::to_string(&it.groups).unwrap_or_else(|_| "[]".into()),
+            it.visible,
+            it.pending_in
+        ],
+    )?;
+    bump(t, h, u)
+}
+
+/// What [`update`] did: the item before and after (`None`: no item), the new roster version if
+/// anything was written, and what the change function returned.
+pub struct Updated<T> {
+    pub before: Option<Item>,
+    pub after: Option<Item>,
+    pub version: Option<i64>,
+    pub out: T,
+}
+
+impl<T> Updated<T> {
+    /// Tells the account's sessions about the change, if there was one they can see.
+    pub fn push(&self, srv: &Server, host: &Host, user: &str) {
+        let Some(v) = self.version else { return };
+        let account = Jid::bare_unchecked(user, &host.domain);
+        match (&self.before, &self.after) {
+            (_, Some(it)) if it.visible => push(srv, &account, it, v, false),
+            (Some(it), None) if it.visible => push(srv, &account, it, v, true),
+            _ => {}
+        }
+    }
+}
+
+/// Reads, changes and writes back one item in a single transaction. Subscription stanzas for the
+/// same pair are handled concurrently (a request from each side can cross, RFC 6121 §3), so a
+/// separate read and save would let one change overwrite the other: an approval then finds no
+/// pending request and becomes a pre-approval, or a 'to' and a 'from' land as just one of them.
+///
+/// `f` gets the transaction (for counts) and the current item, and leaves the slot as it should
+/// be stored: changed, set to `None` to delete it, or untouched to write nothing.
+pub async fn update<T, F>(srv: &Server, host: &str, user: &str, contact: &Jid, f: F) -> Result<Updated<T>, DbError>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Transaction<'_>, &mut Option<Item>) -> rusqlite::Result<T> + Send + 'static,
+{
+    let (h, u, c) = (host.to_string(), user.to_string(), contact.to_bare());
     srv.db
         .write(move |t| {
-            t.execute(
-                "INSERT INTO roster (host, user, contact, name, subscription, ask, approved, groups, visible, pending_in) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(host, user, contact) DO UPDATE SET name = excluded.name, subscription = excluded.subscription, ask = excluded.ask,
-                    approved = excluded.approved, groups = excluded.groups, visible = excluded.visible, pending_in = excluded.pending_in",
-                params![
-                    h,
-                    u,
-                    it.contact.to_bare().to_string(),
-                    it.name,
-                    it.subscription.as_str(),
-                    it.ask,
-                    it.approved,
-                    serde_json::to_string(&it.groups).unwrap_or_else(|_| "[]".into()),
-                    it.visible,
-                    it.pending_in
-                ],
-            )?;
-            bump(t, &h, &u)
+            let before = item_in(t, &h, &u, &c)?;
+            let mut slot = before.clone();
+            let out = f(t, &mut slot)?;
+            let version = match &slot {
+                _ if slot == before => None,
+                Some(it) => Some(save_in(t, &h, &u, it)?),
+                None => {
+                    t.execute("DELETE FROM roster WHERE host = ?1 AND user = ?2 AND contact = ?3", params![h, u, c.to_string()])?;
+                    Some(bump(t, &h, &u)?)
+                }
+            };
+            Ok(Updated { before, after: slot, version, out })
         })
         .await
 }
@@ -297,15 +355,6 @@ pub fn push(srv: &Server, account: &Jid, it: &Item, version: i64, removed: bool)
         );
         s.send(iq);
     }
-}
-
-/// Saves and pushes in one go, the common case after a subscription change.
-pub async fn save_and_push(srv: &Server, host: &Host, user: &str, it: &Item) -> Result<(), DbError> {
-    let v = save(srv, &host.domain, user, it).await?;
-    if it.visible {
-        push(srv, &Jid::bare_unchecked(user, &host.domain), it, v, false);
-    }
-    Ok(())
 }
 
 pub struct Roster;
@@ -400,20 +449,35 @@ impl Module for Roster {
                 if groups.len() > MAX_GROUPS {
                     return Err(StanzaError::new(quark_core::Condition::NotAcceptable).with_text("Too many groups."));
                 }
-                let mut it = match item(cx.srv, &cx.host.domain, user, &contact).await.map_err(db)? {
-                    Some(it) => it,
-                    None => {
-                        if count_visible(cx.srv, &cx.host.domain, user).await.map_err(db)? >= MAX_ITEMS {
-                            return Err(StanzaError::new(quark_core::Condition::NotAllowed).with_text("The roster is full."));
-                        }
-                        Item::new(contact)
+                // In one transaction with the subscription changes, which may happen meanwhile.
+                let (h, u) = (cx.host.domain.clone(), user.to_string());
+                let up = update(cx.srv, &cx.host.domain, user, &contact.clone(), move |t, slot| {
+                    let mut it = match slot.take() {
+                        Some(it) => it,
+                        None if count_visible_in(t, &h, &u)? >= MAX_ITEMS => return Ok(false),
+                        None => Item::new(contact),
+                    };
+                    // Clients set names and groups; subscription state only changes through presence.
+                    it.name = name;
+                    it.groups = groups;
+                    it.visible = true;
+                    *slot = Some(it);
+                    Ok(true)
+                })
+                .await
+                .map_err(db)?;
+                if !up.out {
+                    return Err(StanzaError::new(quark_core::Condition::NotAllowed).with_text("The roster is full."));
+                }
+                match (&up.version, &up.after) {
+                    (Some(_), _) => up.push(cx.srv, cx.host, user),
+                    // Unchanged: still pushed, as every roster set is (RFC 6121 §2.3.2).
+                    (None, Some(it)) => {
+                        let v = version(cx.srv, &cx.host.domain, user).await.map_err(db)?;
+                        push(cx.srv, &Jid::bare_unchecked(user, &cx.host.domain), it, v, false);
                     }
-                };
-                // Clients set names and groups; subscription state only changes through presence.
-                it.name = name;
-                it.groups = groups;
-                it.visible = true;
-                save_and_push(cx.srv, cx.host, user, &it).await.map_err(db)?;
+                    (None, None) => {}
+                }
                 ok_empty()
             }
             _ => Err(StanzaError::bad_request()),

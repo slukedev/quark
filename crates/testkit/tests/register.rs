@@ -311,6 +311,26 @@ async fn sign_ups_from_trusted_networks_count_per_username() -> anyhow::Result<(
 }
 
 #[tokio::test]
+async fn trusted_addresses_still_have_a_cap_across_usernames() -> anyhow::Result<()> {
+    // Each name has its own allowance, but a script making bot1, bot2, bot3... runs into the
+    // address's cap: 20 times `registrations_per_hour`.
+    let extra = "[limits]\nregistrations_per_hour = 1\ntrusted_networks = [\"127.0.0.0/8\"]\n";
+    let s = TestServer::start_with(Options { extra_config: extra.into(), ..Default::default() }).await?;
+    s.set_settings(|st| st.sign_up = SignUp::Open).await?;
+    let mut c = unauthenticated(&s).await?;
+    for i in 0..20 {
+        let u = format!("bot{i}");
+        assert_eq!(c.iq_set(None, register_query(&u, "password-1")).await?.attr("type"), Some("result"), "{u}");
+    }
+    assert_eq!(condition(&c.iq_set(None, register_query("bot20", "password-1")).await?), "policy-violation");
+    // An admin's invite still works.
+    let t = invite(&s, None, "member", false).await;
+    assert_eq!(c.iq_set(None, preauth(&t)).await?.attr("type"), Some("result"));
+    assert_eq!(c.iq_set(None, register_query("bot20", "password-1")).await?.attr("type"), Some("result"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn parallel_sign_ups_cant_beat_the_limit() -> anyhow::Result<()> {
     let s = TestServer::start_with(Options { extra_config: "[limits]\nregistrations_per_hour = 1\n".into(), ..Default::default() }).await?;
     s.set_settings(|st| st.sign_up = SignUp::Open).await?;

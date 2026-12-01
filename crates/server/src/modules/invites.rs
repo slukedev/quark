@@ -504,13 +504,17 @@ pub async fn befriend(srv: &Arc<Server>, host: &Arc<Host>, a: &str, b: &str) -> 
     }
     for (user, contact) in [(a, b), (b, a)] {
         let cj = Jid::bare_unchecked(contact, &host.domain);
-        let mut it = roster::item(srv, &host.domain, user, &cj).await?.unwrap_or_else(|| Item::new(cj.clone()));
-        it.subscription = Subscription::Both;
-        it.ask = false;
-        it.approved = false;
-        it.pending_in = None;
-        it.visible = true;
-        roster::save_and_push(srv, host, user, &it).await?;
+        let up = roster::update(srv, &host.domain, user, &cj.clone(), move |_, slot| {
+            let it = slot.get_or_insert_with(|| Item::new(cj));
+            it.subscription = Subscription::Both;
+            it.ask = false;
+            it.approved = false;
+            it.pending_in = None;
+            it.visible = true;
+            Ok(())
+        })
+        .await?;
+        up.push(srv, host, user);
     }
     for (user, contact) in [(a, b), (b, a)] {
         let ev = Event::SubscriptionApproved {
@@ -530,17 +534,22 @@ async fn approve_preauth(srv: &Arc<Server>, host: &Arc<Host>, inviter: &str, con
     if s.inviter.as_deref() != Some(inviter) || claim(srv, &host.domain, token).await?.is_none() {
         return Ok(());
     }
-    let mut it = roster::item(srv, &host.domain, inviter, contact).await?.unwrap_or_else(|| Item::new(contact.clone()));
-    if !it.subscription.sends_to_contact() {
-        it.approved = true;
-    }
-    let subscribe_back = !it.subscription.receives_from_contact() && !it.ask;
-    if subscribe_back {
-        it.ask = true;
-    }
-    it.visible = true;
-    roster::save_and_push(srv, host, inviter, &it).await?;
-    if subscribe_back {
+    let c = contact.clone();
+    let up = roster::update(srv, &host.domain, inviter, contact, move |_, slot| {
+        let it = slot.get_or_insert_with(|| Item::new(c));
+        if !it.subscription.sends_to_contact() {
+            it.approved = true;
+        }
+        let subscribe_back = !it.subscription.receives_from_contact() && !it.ask;
+        if subscribe_back {
+            it.ask = true;
+        }
+        it.visible = true;
+        Ok(subscribe_back)
+    })
+    .await?;
+    up.push(srv, host, inviter);
+    if up.out {
         let me = Jid::bare_unchecked(inviter, &host.domain);
         let p = Element::new("presence", ns::CLIENT)
             .attr_set("from", me.to_string())

@@ -131,15 +131,16 @@ async fn the_relay_is_also_listed_by_address_first() -> anyhow::Result<()> {
     let got: Vec<&Element> = r.get_child("credentials", ns::EXTDISCO).map(|e| e.children().collect()).unwrap_or_default();
     assert_eq!(got.len(), 2, "{r}");
 
-    // Without one, the public name's address, looked up.
+    // Without one, the public name's address, looked up, but only a public one: a name that
+    // resolves to loopback (127.0.1.1 from /etc/hosts) or a private network is listed by name
+    // alone, or a client that reads only addresses would try one it can't reach.
     s.change_config(|c| {
         c.turn.external_ip = None;
         c.turn.public_host = Some("localhost".into());
     })?;
     let r = services(&mut c, Some("stun")).await?;
     let hosts: Vec<_> = entries(&r).iter().filter_map(|e| e.attr("host")).collect();
-    assert_eq!(hosts.first(), Some(&"127.0.0.1"), "{r}");
-    assert_eq!(hosts.last(), Some(&"localhost"), "{r}");
+    assert_eq!(hosts, ["localhost"], "{r}");
 
     // A host that is an address already isn't listed twice.
     s.change_config(|c| c.turn.public_host = Some("192.0.2.1".into()))?;

@@ -73,6 +73,10 @@ const INVITED_FACTOR: u32 = 4;
 /// Attempts, failed ones included, one address may make per allowed sign-up. Failures are cheap
 /// now, but someone trying name after name is still someone to slow down.
 const ATTEMPTS_FACTOR: u32 = 4;
+/// From a trusted network sign-ups count per username, but one address still makes at most this
+/// many times the allowance in accounts an hour, whatever the names: a Movim instance signs up
+/// many people, a script making bot1, bot2, bot3... doesn't get them all.
+const TRUSTED_FACTOR: u32 = 20;
 
 pub struct Register;
 
@@ -565,9 +569,12 @@ async fn register(srv: &Arc<Server>, host: &Arc<Host>, f: Fields, ip: Option<IpA
     // can't all slip under the limit.
     // From a network many people share (a Movim instance signs everyone up from its own
     // address), each username has the allowance instead: one name can still be retried only so
-    // often, and everyone else there can sign up meanwhile.
+    // often, and everyone else there can sign up meanwhile. The address as a whole still has a
+    // larger cap on accounts made, counted across names.
     let cfg = srv.config();
-    let ip_key = if cfg.limits.trusted(ip) { format!("{} {user}", ip_key(ip)) } else { ip_key(ip) };
+    let trusted = cfg.limits.trusted(ip);
+    let addr = ip_key(ip);
+    let key = if trusted { format!("{addr} {user}") } else { addr.clone() };
     let limit = cfg.limits.registrations_per_hour;
     let allowance = match &invite {
         None => Some(limit),
@@ -575,14 +582,16 @@ async fn register(srv: &Arc<Server>, host: &Arc<Host>, f: Fields, ip: Option<IpA
         Some(_) => None,
     };
     let slot = match allowance {
-        Some(n) => match reserve(srv, &ip_key, n).await.map_err(|e| internal(&e))? {
-            Some(id) => Some(id),
-            None => {
-                return Err(StanzaError::new(Condition::PolicyViolation)
-                    .with_type(quark_core::ErrorType::Wait)
-                    .with_text("Too many accounts were made from your address. Try again in an hour."))
+        Some(n) => {
+            match reserve(srv, &key, n, trusted.then(|| (addr, n.saturating_mul(TRUSTED_FACTOR)))).await.map_err(|e| internal(&e))? {
+                Some(id) => Some(id),
+                None => {
+                    return Err(StanzaError::new(Condition::PolicyViolation)
+                        .with_type(quark_core::ErrorType::Wait)
+                        .with_text("Too many accounts were made from your address. Try again in an hour."))
+                }
             }
-        },
+        }
         None => None,
     };
 
@@ -626,7 +635,7 @@ async fn register(srv: &Arc<Server>, host: &Arc<Host>, f: Fields, ip: Option<IpA
             tracing::warn!(error = %e, "couldn't add the inviter as a contact");
         }
     }
-    tracing::info!(account = %format!("{user}@{}", host.domain), ip = %ip_key, invited = claimed.is_some(), "account registered in-band");
+    tracing::info!(account = %format!("{user}@{}", host.domain), ip = %key, invited = claimed.is_some(), "account registered in-band");
     Ok(())
 }
 
@@ -644,9 +653,11 @@ fn ip_key(ip: Option<IpAddr>) -> String {
 }
 
 /// Logs a sign-up attempt from `key` unless the address is out of attempts: `allowance`
-/// accounts an hour, and [`ATTEMPTS_FACTOR`] times that in attempts. One transaction on the
-/// single writer, so concurrent attempts are counted one by one. Returns the log row.
-async fn reserve(srv: &Server, key: &str, allowance: u32) -> Result<Option<i64>, DbError> {
+/// accounts an hour, and [`ATTEMPTS_FACTOR`] times that in attempts. With `shared`, an address
+/// on a trusted network whose keys are `"<address> <username>"`, the accounts made under all of
+/// that address's keys together are also capped. One transaction on the single writer, so
+/// concurrent attempts are counted one by one. Returns the log row.
+async fn reserve(srv: &Server, key: &str, allowance: u32, shared: Option<(String, u32)>) -> Result<Option<i64>, DbError> {
     let (key, now) = (key.to_string(), quark_core::time::now_ms());
     let (made_max, tried_max) = (i64::from(allowance), i64::from(allowance) * i64::from(ATTEMPTS_FACTOR));
     srv.db
@@ -658,6 +669,18 @@ async fn reserve(srv: &Server, key: &str, allowance: u32) -> Result<Option<i64>,
             )?;
             if made >= made_max || tried >= tried_max {
                 return Ok(None);
+            }
+            if let Some((addr, cap)) = &shared {
+                // Every key that starts with "<address> ": ' ' sorts right before '!', so this
+                // is a range on the index.
+                let made: i64 = t.query_row(
+                    "SELECT COALESCE(SUM(ok), 0) FROM ibr_log WHERE ip > ?1 AND ip < ?2 AND at > ?3",
+                    params![format!("{addr} "), format!("{addr}!"), now - HOUR_MS],
+                    |r| r.get(0),
+                )?;
+                if made >= i64::from(*cap) {
+                    return Ok(None);
+                }
             }
             t.execute("INSERT INTO ibr_log (ip, at, ok) VALUES (?1, ?2, 1)", params![key, now])?;
             Ok(Some(t.last_insert_rowid()))
