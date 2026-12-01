@@ -1,0 +1,550 @@
+{
+  "environment": {
+    "date": "2026-11-30 22:05:49 UTC",
+    "profile": "standard",
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpus": 4,
+    "memory_mib": 16087,
+    "kernel": "6.18.44-fc-v880",
+    "docker": "29.9.3",
+    "server_cpus": "0-1",
+    "loadgen_cpus": "2-3",
+    "server_memory": "4g",
+    "quark_commit": "fcc7331",
+    "images": {
+      "ejabberd": {
+        "image": "ghcr.io/processone/ejabberd:26.09",
+        "id": "sha256:ec5cf7bc85627fd9bde47309a34600d6c16895e9808807ec9ff57426f2508115",
+        "digest": "ghcr.io/processone/ejabberd@sha256:ec5cf7bc85627fd9bde47309a34600d6c16895e9808807ec9ff57426f2508115"
+      },
+      "prosody": {
+        "image": "prosodyim/prosody:13.0",
+        "id": "sha256:12bc0b9b5ff8e2198557e53c7261dce90728557ecf0f1906c4eea3869a6bee44",
+        "digest": "prosodyim/prosody@sha256:12bc0b9b5ff8e2198557e53c7261dce90728557ecf0f1906c4eea3869a6bee44"
+      },
+      "quark": {
+        "image": "quark-bench:local",
+        "id": "sha256:14f01c727f8ab2d022fdd365da2b98b318c2df8bc6372684c634659209302682",
+        "digest": "quark-bench@sha256:14f01c727f8ab2d022fdd365da2b98b318c2df8bc6372684c634659209302682"
+      }
+    },
+    "variants": {
+      "quark": "Default settings: history kept 3 months (SQLite).",
+      "quark-nohistory": "History off: routing only.",
+      "ejabberd": "Stock ejabberd.yml: Mnesia, message archive (mod_mam) on.",
+      "ejabberd-sqlite": "Everything in SQLite, as the stock config suggests for the archive.",
+      "ejabberd-nohistory": "Stock config with mod_mam removed: routing only.",
+      "prosody": "Official image, internal file storage, archive (mod_mam, mod_muc_mam) on.",
+      "prosody-nohistory": "Official image, no archive: routing only."
+    },
+    "repeat": 3,
+    "scenarios": {
+      "login-plain": "Sign-ins, password sent as is (SASL PLAIN), 100 at once",
+      "login-scram": "Sign-ins, strongest SCRAM each server offers, 100 at once",
+      "latency": "Message round trip at light load: 10 conversations, 1 message in flight each",
+      "throughput-100": "Messages/s: 100 conversations, 10 in flight each",
+      "throughput-500": "Messages/s: 500 conversations, 10 in flight each",
+      "throughput-4k": "Messages/s with 4 KB messages: 50 conversations, 10 in flight each",
+      "rate": "Fixed-rate one-to-one messaging: highest rate with p99 under 100 ms and nothing lost",
+      "muc": "Group chats: 100 rooms of 20 people, every post delivered to all 20",
+      "presence": "Presence: a status change reaches 20 contacts",
+      "iq": "Server pings (XEP-0199): 50 clients, 10 in flight each",
+      "history": "History catch-up (XEP-0313): 20 people page back 50 messages at a time",
+      "offline": "Offline messages: 50 people sign in to 50 waiting messages each",
+      "resume": "Reconnecting phones: stream resumption (XEP-0198), 200 at a time",
+      "mixed": "A day on a community server: 1,000 people online, 200 messages/s, 50 pings/s",
+      "idle": "Memory: 5,000 people signed in and idle"
+    },
+    "versions": {
+      "quark": "quark 0.4.0",
+      "quark-nohistory": "quark 0.4.0",
+      "ejabberd": "ejabberd 26.9.0",
+      "ejabberd-sqlite": "ejabberd 26.9.0",
+      "ejabberd-nohistory": "ejabberd 26.9.0",
+      "prosody": "Prosody 13.0",
+      "prosody-nohistory": "Prosody 13.0"
+    },
+    "seconds": 11060
+  },
+  "scenarios": {
+    "login-plain": {
+      "Sign-ins per second": {
+        "quark": 898.1,
+        "ejabberd": 140.6,
+        "ejabberd-sqlite": 171.8,
+        "prosody": 99.8
+      },
+      "Sign-in time, typical (p50)": {
+        "quark": 109.056,
+        "ejabberd": 700.416,
+        "ejabberd-sqlite": 528.384,
+        "prosody": 970.752
+      },
+      "Sign-in time, slowest 1% (p99)": {
+        "quark": 136.192,
+        "ejabberd": 1003.52,
+        "ejabberd-sqlite": 1302.528,
+        "prosody": 1318.912
+      },
+      "Server CPU": {
+        "quark": 166.9,
+        "ejabberd": 181.0,
+        "ejabberd-sqlite": 169.2,
+        "prosody": 92.0
+      },
+      "Failed sign-ins": {
+        "quark": 0,
+        "ejabberd": 0,
+        "ejabberd-sqlite": 0,
+        "prosody": 0
+      }
+    },
+    "login-scram": {
+      "Sign-ins per second": {
+        "quark": 2357,
+        "ejabberd": 114.9,
+        "ejabberd-sqlite": 144.8,
+        "prosody": 116
+      },
+      "Sign-in time, typical (p50)": {
+        "quark": 40.192,
+        "ejabberd": 847.872,
+        "ejabberd-sqlite": 651.264,
+        "prosody": 815.104
+      },
+      "Sign-in time, slowest 1% (p99)": {
+        "quark": 67.072,
+        "ejabberd": 1236.992,
+        "ejabberd-sqlite": 1581.056,
+        "prosody": 1187.84
+      },
+      "Authentication step, typical": {
+        "quark": 11.84,
+        "ejabberd": 708.608,
+        "ejabberd-sqlite": 183.296,
+        "prosody": 50.944
+      },
+      "Server CPU": {
+        "quark": 150.4,
+        "ejabberd": 181.1,
+        "ejabberd-sqlite": 171.9,
+        "prosody": 92.4
+      },
+      "Failed sign-ins": {
+        "quark": 0,
+        "ejabberd": 0,
+        "ejabberd-sqlite": 0,
+        "prosody": 0
+      }
+    },
+    "latency": {
+      "Round trip, typical (p50)": {
+        "quark": 1.112,
+        "quark-nohistory": 0.322,
+        "ejabberd": 69.12,
+        "ejabberd-sqlite": 18.816,
+        "ejabberd-nohistory": 1.16,
+        "prosody": 17.28,
+        "prosody-nohistory": 3.856
+      },
+      "Round trip, slowest 1% (p99)": {
+        "quark": 2.928,
+        "quark-nohistory": 0.684,
+        "ejabberd": 118.272,
+        "ejabberd-sqlite": 35.072,
+        "ejabberd-nohistory": 2.512,
+        "prosody": 30.848,
+        "prosody-nohistory": 5.984
+      },
+      "Round trip, slowest 0.1% (p99.9)": {
+        "quark": 4.576,
+        "quark-nohistory": 1.496,
+        "ejabberd": 134.144,
+        "ejabberd-sqlite": 49.408,
+        "ejabberd-nohistory": 4.832,
+        "prosody": 40.192,
+        "prosody-nohistory": 8.512
+      },
+      "Round trip, worst": {
+        "quark": 8.526,
+        "quark-nohistory": 9.306,
+        "ejabberd": 139.789,
+        "ejabberd-sqlite": 58.238,
+        "ejabberd-nohistory": 13.35,
+        "prosody": 42.576,
+        "prosody-nohistory": 19.147
+      },
+      "Messages per second": {
+        "quark": 16306.2,
+        "quark-nohistory": 58972.1,
+        "ejabberd": 292,
+        "ejabberd-sqlite": 1025.8,
+        "ejabberd-nohistory": 16534.3,
+        "prosody": 1010.5,
+        "prosody-nohistory": 5224.6
+      }
+    },
+    "throughput-100": {
+      "Messages per second": {
+        "quark": 14738.3,
+        "quark-nohistory": 137511.4,
+        "ejabberd": 496.5,
+        "ejabberd-sqlite": 1012.3,
+        "ejabberd-nohistory": 16876.3,
+        "prosody": 1186.5,
+        "prosody-nohistory": 8887.3
+      },
+      "Round trip, typical (p50)": {
+        "quark": 123.392,
+        "quark-nohistory": 14.4,
+        "ejabberd": 3588.096,
+        "ejabberd-sqlite": 1941.504,
+        "ejabberd-nohistory": 116.224,
+        "prosody": 1613.824,
+        "prosody-nohistory": 220.16
+      },
+      "Round trip, slowest 1% (p99)": {
+        "quark": 337.92,
+        "quark-nohistory": 22.656,
+        "ejabberd": 5079.04,
+        "ejabberd-sqlite": 2173.972,
+        "ejabberd-nohistory": 203.776,
+        "prosody": 1990.656,
+        "prosody-nohistory": 313.344
+      },
+      "Server CPU": {
+        "quark": 155.2,
+        "quark-nohistory": 198.1,
+        "ejabberd": 149.3,
+        "ejabberd-sqlite": 101.1,
+        "ejabberd-nohistory": 198.6,
+        "prosody": 99.6,
+        "prosody-nohistory": 99.5
+      }
+    },
+    "throughput-500": {
+      "Messages per second": {
+        "quark": 5776,
+        "quark-nohistory": 129123.2,
+        "ejabberd": 885.5,
+        "ejabberd-sqlite": 1082.8,
+        "ejabberd-nohistory": 13771.1,
+        "prosody": 965.4,
+        "prosody-nohistory": 6536.7
+      },
+      "Round trip, typical (p50)": {
+        "quark": 1695.744,
+        "quark-nohistory": 75.264,
+        "ejabberd": 10289.152,
+        "ejabberd-sqlite": 9502.72,
+        "ejabberd-nohistory": 708.608,
+        "prosody": 10420.224,
+        "prosody-nohistory": 1548.288
+      },
+      "Round trip, slowest 1% (p99)": {
+        "quark": 2088.96,
+        "quark-nohistory": 136.192,
+        "ejabberd": 12648.448,
+        "ejabberd-sqlite": 13565.952,
+        "ejabberd-nohistory": 1089.536,
+        "prosody": 15138.816,
+        "prosody-nohistory": 1794.048
+      },
+      "Server CPU": {
+        "quark": 115.4,
+        "quark-nohistory": 197.7,
+        "ejabberd": 154.4,
+        "ejabberd-sqlite": 104.0,
+        "ejabberd-nohistory": 198.0,
+        "prosody": 99.4,
+        "prosody-nohistory": 99.4
+      }
+    },
+    "throughput-4k": {
+      "Messages per second": {
+        "quark": 10391.7,
+        "quark-nohistory": 39435.1,
+        "ejabberd": 183.7,
+        "ejabberd-sqlite": 379.2,
+        "ejabberd-nohistory": 13437.3,
+        "prosody": 416.3,
+        "prosody-nohistory": 1481.5
+      },
+      "Megabytes per second": {
+        "quark": 42.5644032,
+        "quark-nohistory": 161.5261696,
+        "ejabberd": 0.7524352,
+        "ejabberd-sqlite": 1.5532032,
+        "ejabberd-nohistory": 55.0391808,
+        "prosody": 1.7051648000000001,
+        "prosody-nohistory": 6.068224
+      },
+      "Round trip, typical (p50)": {
+        "quark": 122.368,
+        "quark-nohistory": 24.96,
+        "ejabberd": 5734.4,
+        "ejabberd-sqlite": 2736.128,
+        "ejabberd-nohistory": 73.216,
+        "prosody": 2441.216,
+        "prosody-nohistory": 684.032
+      },
+      "Round trip, slowest 1% (p99)": {
+        "quark": 244.736,
+        "quark-nohistory": 45.312,
+        "ejabberd": 7766.016,
+        "ejabberd-sqlite": 3457.024,
+        "ejabberd-nohistory": 138.24,
+        "prosody": 2699.745,
+        "prosody-nohistory": 823.296
+      },
+      "Server CPU": {
+        "quark": 180.9,
+        "quark-nohistory": 178.8,
+        "ejabberd": 133.2,
+        "ejabberd-sqlite": 77.9,
+        "ejabberd-nohistory": 198.4,
+        "prosody": 99.3,
+        "prosody-nohistory": 99.5
+      }
+    },
+    "rate": {
+      "Highest rate kept (p99 < 100 ms, none lost)": {
+        "quark": 8000,
+        "quark-nohistory": 128000,
+        "ejabberd": 0,
+        "ejabberd-sqlite": 500,
+        "ejabberd-nohistory": 8000,
+        "prosody": 500,
+        "prosody-nohistory": 4000
+      }
+    },
+    "muc": {
+      "Highest posting rate kept": {
+        "quark": 1600,
+        "quark-nohistory": 3200,
+        "ejabberd": 400,
+        "ejabberd-sqlite": 200,
+        "ejabberd-nohistory": 800,
+        "prosody": 0,
+        "prosody-nohistory": 0
+      },
+      "Deliveries per second at that rate": {
+        "quark": 32000,
+        "quark-nohistory": 64000,
+        "ejabberd": 8000,
+        "ejabberd-sqlite": 4000,
+        "ejabberd-nohistory": 16000,
+        "prosody": 0,
+        "prosody-nohistory": 0
+      }
+    },
+    "presence": {
+      "Highest status-change rate kept": {
+        "quark": 3200,
+        "ejabberd": 800,
+        "prosody": 200
+      },
+      "Presence deliveries per second at that rate": {
+        "quark": 64000,
+        "ejabberd": 16000,
+        "prosody": 4000
+      }
+    },
+    "iq": {
+      "Pings answered per second": {
+        "quark": 139749.9,
+        "ejabberd": 26474.5,
+        "prosody": 6269.5
+      },
+      "Round trip, typical (p50)": {
+        "quark": 3.472,
+        "ejabberd": 18.304,
+        "prosody": 77.312
+      },
+      "Round trip, slowest 1% (p99)": {
+        "quark": 7.328,
+        "ejabberd": 32.384,
+        "prosody": 122.368
+      },
+      "Server CPU": {
+        "quark": 191.9,
+        "ejabberd": 193.4,
+        "prosody": 99.3
+      }
+    },
+    "history": {
+      "History pages per second": {
+        "quark": 1523.2,
+        "ejabberd": 2.8,
+        "ejabberd-sqlite": 413.8,
+        "prosody": 62
+      },
+      "Page load time, typical (p50)": {
+        "quark": 13.12,
+        "ejabberd": 7176.192,
+        "ejabberd-sqlite": 47.872,
+        "prosody": 317.44
+      },
+      "Page load time, slowest 1% (p99)": {
+        "quark": 25.472,
+        "ejabberd": 10551.296,
+        "ejabberd-sqlite": 87.552,
+        "prosody": 419.84
+      },
+      "Server CPU": {
+        "quark": 168.9,
+        "ejabberd": 155.9,
+        "ejabberd-sqlite": 198.8,
+        "prosody": 99.4
+      },
+      "Short or failed pages": {
+        "quark": 0,
+        "ejabberd": 0,
+        "ejabberd-sqlite": 0,
+        "prosody": 0
+      }
+    },
+    "offline": {
+      "Sign-in to all 50 messages, typical (p50)": {
+        "quark": 55.04,
+        "ejabberd": 346.112,
+        "ejabberd-sqlite": 473.088,
+        "prosody": 741.376
+      },
+      "Sign-in to all 50 messages, slowest 1% (p99)": {
+        "quark": 179.2,
+        "ejabberd": 387.072,
+        "ejabberd-sqlite": 552.96,
+        "prosody": 1318.912
+      },
+      "Storing 50 messages, typical (p50)": {
+        "quark": 354.304,
+        "ejabberd": 2408.448,
+        "ejabberd-sqlite": 3522.56,
+        "prosody": 3620.864
+      },
+      "Storing 50 messages, slowest 1% (p99)": {
+        "quark": 436.224,
+        "ejabberd": 3096.576,
+        "ejabberd-sqlite": 3745.572,
+        "prosody": 4882.432
+      },
+      "Messages never delivered": {
+        "quark": 0,
+        "ejabberd": 0,
+        "ejabberd-sqlite": 0,
+        "prosody": 0
+      }
+    },
+    "resume": {
+      "Resumption, typical (p50)": {
+        "quark": 15.936,
+        "ejabberd": 1089.536,
+        "prosody": 350.208
+      },
+      "Resumption, slowest 1% (p99)": {
+        "quark": 28.544,
+        "ejabberd": 1253.376,
+        "prosody": 432.128
+      },
+      "Full sign-in, for comparison, typical (p50)": {
+        "quark": 160.768,
+        "ejabberd": 378.88,
+        "prosody": 432.128
+      },
+      "Failed resumptions": {
+        "quark": 0,
+        "ejabberd": 0,
+        "prosody": 0
+      }
+    },
+    "mixed": {
+      "Server CPU": {
+        "quark": 12.6,
+        "quark-nohistory": 4.5,
+        "ejabberd": 71.5,
+        "ejabberd-sqlite": 37.4,
+        "ejabberd-nohistory": 13.2,
+        "prosody": 71.5,
+        "prosody-nohistory": 16.8
+      },
+      "CPU time per 1,000 messages": {
+        "quark": 640.0911161731208,
+        "quark-nohistory": 234.40748440748442,
+        "ejabberd": 3742.1236872812137,
+        "ejabberd-sqlite": 1913.243174279153,
+        "ejabberd-nohistory": 680.2347837182596,
+        "prosody": 3638.531415594247,
+        "prosody-nohistory": 852.5560312263914
+      },
+      "Delivery, typical (p50)": {
+        "quark": 0.446,
+        "quark-nohistory": 0.322,
+        "ejabberd": 3.216,
+        "ejabberd-sqlite": 2.736,
+        "ejabberd-nohistory": 0.636,
+        "prosody": 64.256,
+        "prosody-nohistory": 0.588
+      },
+      "Delivery, slowest 1% (p99)": {
+        "quark": 0.844,
+        "quark-nohistory": 0.668,
+        "ejabberd": 17.024,
+        "ejabberd-sqlite": 16.768,
+        "ejabberd-nohistory": 1.208,
+        "prosody": 2572.288,
+        "prosody-nohistory": 42.752
+      },
+      "Server memory": {
+        "quark": 179.0,
+        "quark-nohistory": 196.7,
+        "ejabberd": 410.2,
+        "ejabberd-sqlite": 328.6,
+        "ejabberd-nohistory": 411.6,
+        "prosody": 169.4,
+        "prosody-nohistory": 167.6
+      },
+      "Messages lost": {
+        "quark": 0,
+        "quark-nohistory": 0,
+        "ejabberd": 0,
+        "ejabberd-sqlite": 0,
+        "ejabberd-nohistory": 0,
+        "prosody": 0,
+        "prosody-nohistory": 0
+      }
+    },
+    "idle": {
+      "Memory per connection": {
+        "quark": 25.333759999999998,
+        "ejabberd": 166.95296000000002,
+        "prosody": 32.993280000000006
+      },
+      "Server memory with everyone online": {
+        "quark": 304.2,
+        "ejabberd": 1174.2,
+        "prosody": 330.2
+      },
+      "Server memory before": {
+        "quark": 180.0,
+        "ejabberd": 347.6,
+        "prosody": 169.0
+      },
+      "Server CPU while idle": {
+        "quark": 1.1,
+        "ejabberd": 2.2,
+        "prosody": 0.8
+      },
+      "Sign-in time, 200 at once, typical (p50)": {
+        "quark": 618.496,
+        "ejabberd": 1662.976,
+        "prosody": 1351.68
+      },
+      "Failed sign-ins": {
+        "quark": 0,
+        "ejabberd": 0,
+        "prosody": 0
+      }
+    }
+  }
+}

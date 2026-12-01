@@ -1,89 +1,123 @@
-# XMPP server benchmark results: Quark vs ejabberd vs Prosody
+# Quark vs ejabberd vs Prosody
 
-**Quark is faster than ejabberd and Prosody in almost every test: 1.9× to 125× depending on the
-workload, with 1.8–5.1× less memory per connection.**
+How Quark compares with the two most used XMPP servers, measured the same way on the same
+machine, with every result checked for lost or late messages. The method, the code and how to
+run it yourself are in [METHOD.md](METHOD.md); every number below links back to raw data.
 
-| | vs ejabberd 26.09 | vs Prosody 13.0 |
-|---|---|---|
-| Message round trip (typical) | **125× faster** | **23× faster** |
-| Messages per second, 50 senders | **21× more** | **7.1× more** |
-| Messages per second, message history off | **6.8× more** | **26× more** |
-| Sign-ins per second | **1.9× more** | **4.0× more** |
-| Memory per connection | **5.1× less** | **1.8× less** |
+**With default settings Quark led all 15 tests: from 1.3× (memory per idle connection, against
+Prosody) to over 500× (loading message history, against ejabberd). With message history
+turned off it led all 7 routing tests as well.**
 
-Measured 2026-11-28 on one machine (Intel i7-8700, SATA SSD), Quark 0.3.0, ejabberd 26.09,
-Prosody 13.0. Each server got the same 4 CPU cores and ran alone.
+Measured 2026-11-30 on a 4-CPU cloud VM (Intel Xeon, 2.1 GHz). Each server got the same 2 CPUs
+and 4 GB, ran alone, and started every round from the same saved state; the load generator had
+the other 2 CPUs. Quark 0.4.0 (commit `fcc7331`), ejabberd 26.09, Prosody 13.0. Medians of 3
+rounds; ✱ marks results whose rounds differed by more than 10%. Full report:
+[results/2026-11-30/report.md](results/2026-11-30/report.md).
 
-## Default settings, message history on
+## Default settings
 
-This is what you get from each server's stock configuration: chat messages are stored for
-history (ejabberd `mod_mam` on Mnesia, Prosody `mod_mam` on its file store, Quark's built-in
-history on SQLite).
+What you get from each server as it ships, message history on (Quark: SQLite; ejabberd:
+Mnesia; Prosody: its file store).
 
-| test | ejabberd | Prosody | Quark | vs ejabberd | vs Prosody |
+| Test | Quark | ejabberd | Prosody | vs ejabberd | vs Prosody |
 |---|---|---|---|---|---|
-| Message round trip, 10 conversations (typical) | 83.7 ms | 15.3 ms | **0.67 ms** | 125× | 23× |
-| Message round trip, 10 conversations (worst 1%) | 145 ms | 27.8 ms | **9.4 ms** | 15× | 3.0× |
-| Messages/s, 50 senders, 1 in flight each | 376 | 1,116 | **7,881** | 21× | 7.1× |
-| Messages/s, 100 senders, 10 in flight each | 384 | 1,341 | **4,943** | 13× | 3.7× |
-| Messages/s, 500 senders, 10 in flight each | 938 | 1,074 | **2,388** | 2.5× | 2.2× |
-| Sign-ins/s, 200 at once | 269 | 128 | **509** | 1.9× | 4.0× |
-| Sign-in time, 200 at once (typical) | 719 ms | 1,149 ms | **386 ms** | 1.9× | 3.0× |
-| Memory per idle connection, 5,000 clients | 197 KiB | 68 KiB | **39 KiB** | 5.1× less | 1.8× less |
+| Message round trip, light load (typical) | **1.11 ms** ✱ | 69.1 ms | 17.3 ms | 62× | 16× |
+| Highest steady message rate (p99 under 100 ms, nothing lost) | **8,000/s** | under 250/s | 500/s | over 32× | 16× |
+| Messages/s, 100 conversations flat out | **14,738** ✱ | 496 | 1,186 ✱ | 30× | 12× |
+| Messages/s, 500 conversations flat out | **5,776** ✱ | 886 | 965 ✱ | 6.5× | 6.0× |
+| Messages/s, 4 KB messages | **10,392** ✱ | 184 | 416 | 57× | 25× |
+| Group chat deliveries/s (100 rooms of 20) | **32,000** ✱ | 8,000 | under 200 | 4.0× | over 160× |
+| Presence deliveries/s (20 contacts each) | **64,000** | 16,000 | 4,000 ✱ | 4.0× | 16× |
+| Sign-ins/s (SCRAM, 100 at once) | **2,357** ✱ | 115 | 116 ✱ | 21× | 20× |
+| Sign-ins/s (PLAIN, 100 at once) | **898** | 141 | 99.8 ✱ | 6.4× | 9.0× |
+| History pages/s (50 messages each) | **1,523** ✱ | 2.80 | 62.0 ✱ | 544× | 25× |
+| Offline messages: sign-in to all 50 delivered | **55 ms** | 346 ms | 741 ms ✱ | 6.3× | 13× |
+| Reconnecting with stream resumption | **15.9 ms** ✱ | 1,090 ms | 350 ms ✱ | 68× | 22× |
+| Server pings answered/s | **139,750** | 26,474 | 6,270 ✱ | 5.3× | 22× |
+| CPU for a busy day (1,000 online, 200 msg/s) | **12.6%** ✱ | 71.5% | 71.5% ✱ | 5.7× less | 5.7× less |
+| Memory per idle connection (5,000 online) | **25 KiB** ✱ | 167 KiB | 33 KiB | 6.6× less | 1.3× less |
 
-## Message history off (routing only)
+## Message history off
 
-The same servers with message storage turned off, which measures how fast each one moves
-messages between clients.
+The same servers with history off, which measures how fast each one moves stanzas.
 
-| test | ejabberd | Prosody | Quark | vs ejabberd | vs Prosody |
+| Test | Quark | ejabberd | Prosody | vs ejabberd | vs Prosody |
 |---|---|---|---|---|---|
-| Message round trip, 10 conversations (typical) | 0.77 ms | 2.0 ms | **0.21 ms** | 3.7× | 9.5× |
-| Message round trip, 10 conversations (worst 1%) | 1.25 ms | 10.9 ms | **0.37 ms** | 3.4× | 29× |
-| Messages/s, 50 senders, 1 in flight each | 25,920 | 4,379 | **90,162** | 3.5× | 21× |
-| Messages/s, 100 senders, 10 in flight each | 25,967 | 7,478 | **166,858** | 6.4× | 22× |
-| Messages/s, 500 senders, 10 in flight each | 23,858 | 6,320 | **162,729** | 6.8× | 26× |
+| Message round trip, light load (typical) | **0.32 ms** | 1.16 ms ✱ | 3.86 ms | 3.6× | 12× |
+| Highest steady message rate | **at least 128,000/s** | 8,000/s ✱ | 4,000/s ✱ | over 16× | over 32× |
+| Messages/s, 100 conversations flat out | **137,511** | 16,876 | 8,887 | 8.1× | 15× |
+| Messages/s, 500 conversations flat out | **129,123** | 13,771 ✱ | 6,537 ✱ | 9.4× | 20× |
+| Messages/s, 4 KB messages | **39,435** ✱ | 13,437 | 1,482 ✱ | 2.9× | 27× |
+| Group chat deliveries/s (100 rooms of 20) | **64,000** | 16,000 | under 200 | 4.0× | over 320× |
+| CPU for a busy day | **4.5%** ✱ | 13.2% ✱ | 16.8% ✱ | 2.9× less | 3.7× less |
+
+<p>
+  <img src="results/2026-11-30/charts/rate-sweep.svg" alt="p99 latency against offered message rate for each server" width="720">
+</p>
+<p>
+  <img src="results/2026-11-30/charts/muc-sweep.svg" alt="p99 latency against offered group chat posting rate for each server" width="720">
+</p>
 
 ## What the numbers say
 
-- **Quark wins almost every test.** The smallest lead is 1.9× (sign-ins vs ejabberd); the largest is
-  125× (message round trip vs ejabberd's default setup).
-- **ejabberd is held back by its default message archive.** Without it, ejabberd routes about
-  26,000 messages a second; with it, a few hundred, slowing further as the archive grows.
-  Moving ejabberd's data to SQLite, which its configuration recommends, gives a steady ~500
-  messages a second and a 37.6 ms round trip. Against that setup Quark's round trip is 56×
-  faster, not 125×.
-- **Prosody runs on one CPU core.** It is single-threaded by design, so it used one of the four
-  cores it was given, while ejabberd and Quark used all four. Its message archive costs it about
-  7× in round-trip time.
-- **Quark's lead shrinks under heavy load with history on.** Its throughput falls from 18,700
-  messages a second (20 clients) to 2,400 (1,000 clients) while its CPU use drops, which points
-  to contention in its history storage. At that load, its worst-1% round trip is level with
-  Prosody's (11.9 s vs 11.6 s, the only measurement where Quark doesn't lead), though its typical
-  round trip is still 1.9× faster (4.4 s vs 8.2 s). With history off, Quark sustains ~165,000
-  messages a second at the same load.
-- **Memory:** 5,000 idle signed-in clients took 1.1 GB on ejabberd, 356 MB on Prosody and
-  328 MB on Quark (the figures above subtract each server's starting memory).
+- **Quark wins everywhere, by the most where storage is involved.** Its biggest leads are
+  history (544× ejabberd, 25× Prosody), sign-ins (about 20× both) and round trips with history
+  on (62× ejabberd, 16× Prosody). Its smallest is idle memory against Prosody: 25 KiB per
+  connection against 33.
+- **Quark's history is its own bottleneck under heavy load.** With history on, its steady rate
+  is 8,000 messages/s and it falls from 14,700 to 5,800 messages/s when 100 conversations
+  become 500, while the CPU drops from 160% to 116%: writers wait on the archive. With history
+  off the same server keeps at least 128,000 messages/s (the top step of the test, at 196% CPU).
+  The microbenchmarks agree: routing a chat message costs about 72 µs with its archive write and
+  5 µs for one that isn't archived.
+- **ejabberd's stock archive is the slow part of ejabberd.** On Mnesia (the default, which
+  ejabberd's own log calls "not recommended") it couldn't keep a steady 250 messages/s under
+  100 ms, and a page of history took 7 s. With everything in SQLite, as its config suggests,
+  it keeps 500 messages/s and serves 414 history pages/s; with history off it routes 8,000 to
+  16,000 a second. ejabberd's stream resumption takes just over a second (1,090 ms typical),
+  against Quark's 16 ms.
+- **Prosody runs on one core.** It is single-threaded by design, so it used one of its two
+  CPUs throughout (CPU near 100%, never 200%). In group chats it delivers the typical message
+  in 3 to 6 ms, but about one in ten waits 30 to 130 ms even at 10 posts a second and 10% CPU,
+  in every round, which misses the 100 ms target for the slowest 1%. Its archive costs it about
+  5× in latency and 8× in steady rate.
+- **ejabberd uses the most memory:** 1.2 GB with 5,000 people online, against 330 MB for
+  Prosody and 304 MB for Quark.
 
-## How it was measured
+### How sure these are
 
-- **Same machine, same resources.** Each server ran in Docker pinned to the same 4 CPU cores with
-  a 4 GB memory cap, while the other servers were paused. The load generator ran on 6 separate
-  cores.
-- **Real clients.** A purpose-built Go client did the full sign-in a chat app does: TLS 1.3,
-  password authentication, resource binding and presence. Messages are one-to-one chat messages
-  with a 100-byte body. A round trip is A → server → B → server → A.
-- **5,000 test accounts** on each server.
-- **Rate limits lifted on all three.** All load came from one machine, so each server's
-  per-client protections were raised the same way: ejabberd's traffic shaper (3 KB/s per client),
-  Prosody's rate limit (10 KB/s) and Quark's per-client limit (64 KiB/s) and per-address sign-in
-  limit. Otherwise the tests would measure the protections, not the servers.
-- **Prosody's open-files limit was raised.** The Prosody Docker image starts it with a 1,024
-  open-files limit, which made it fail past ~1,000 clients. The benchmark starts it with the
-  container's limit instead.
-- **One run per test.** Each throughput test ran 30 seconds after a 3-second warm-up.
+Each result is the median of 3 rounds, each from the same starting state. Results marked ✱
+moved by more than 10% between rounds, but none of the conclusions depend on it: in every test
+above, Quark's worst round beat the other server's best round.
+The steady-rate tests double the rate at each step, so a "highest rate" is accurate to within
+a factor of 2. Two more complete runs on fresh setups are in progress to check run-to-run
+agreement; their results and a comparison will be added in [results/](results/).
 
-Raw data: [`final.jsonl`](xmpp-bench/results/final.jsonl) (one JSON line per test) and
-[`final-table.txt`](xmpp-bench/results/final-table.txt) (every metric). The code, server configs
-and exact image versions are in the [benchmark README](xmpp-bench/README.md); `setup.sh` then
-`run.sh` in `xmpp-bench/` reproduces everything.
+This machine is smaller than a typical server: 2 CPUs per server, a 2.1 GHz cloud CPU. Absolute
+numbers will be higher on real hardware; the ratios are what carries over, and even those
+depend on core count (Prosody can't use more than one).
+
+## Changes from stock
+
+All load came from one machine, so per-client protections were lifted the same way on all
+three: ejabberd's traffic shaper (3 KB/s per client), Prosody's rate limit (10 KB/s), and
+Quark's per-client limit (64 KiB/s) and per-address sign-in limit. Quark also limits each group
+chat member to 4 messages a second, which can't be switched off, so the group chat test
+spreads its load over 2,000 people. ejabberd's listeners were moved to IPv4 and its automatic
+Let's Encrypt requests turned off; Prosody gets a group chat service and the open-files limit
+its image otherwise cuts to 1,024. Details in [METHOD.md](METHOD.md#changes-from-stock-and-why).
+
+## Run it
+
+```bash
+cd benchmark
+./bench.py setup     # builds the load generator and Quark, creates every server's starting state
+./bench.py run       # 3 rounds of everything (about 3 hours on 4 CPUs), then results/<date>/report.md
+```
+
+`./bench.py run --profile quick --repeat 1` is a 15-minute smoke test. [METHOD.md](METHOD.md)
+has every option, what each test does, and how to add one.
+
+For a quick check of Quark's hot paths without Docker, the Criterion microbenchmarks
+(`cargo bench -p quark-core`, `cargo bench -p quark`) cover XML parsing, JIDs, SASL, routing,
+the archive and rosters.

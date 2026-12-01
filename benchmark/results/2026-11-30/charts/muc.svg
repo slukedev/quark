@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 176" width="640" height="176" role="img" aria-label="Group chats: Deliveries per second at that rate">
+<style>
+svg{--bg:#ffffff;--ink:#191919;--ink2:#666666;--grid:#e6e6e6;--quark:#257de0;--ejabberd:#f47230;--prosody:#00b894;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+@media (prefers-color-scheme: dark){svg{--bg:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#333333;--quark:#338ced;--ejabberd:#e76624;--prosody:#00a888}}
+.bg{fill:var(--bg)}.t{fill:var(--ink);font-size:15px;font-weight:600}.s{fill:var(--ink2);font-size:12px}
+.l{fill:var(--ink);font-size:13px}.v{fill:var(--ink);font-size:13px;font-variant-numeric:tabular-nums}
+.ax{fill:var(--ink2);font-size:11px;font-variant-numeric:tabular-nums}.g{stroke:var(--grid);stroke-width:1}
+.quark{fill:var(--quark);stroke:var(--quark)}.ejabberd{fill:var(--ejabberd);stroke:var(--ejabberd)}.prosody{fill:var(--prosody);stroke:var(--prosody)}
+.ln{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}.dash{stroke-dasharray:5 4}
+.ring{stroke:var(--bg);stroke-width:2}.slo{stroke:var(--ink2);stroke-width:1;stroke-dasharray:3 3}
+</style>
+<rect class="bg" width="640" height="176" rx="8"/>
+<text class="t" x="16" y="26">Group chats: Deliveries per second at that rate</text>
+<text class="s" x="16" y="45">Higher is better · /s</text>
+<text class="l" x="86" y="77.5" text-anchor="end">Quark</text>
+<path class="quark" d="M96,62 H540.0 Q544.0,62 544.0,66.0 V80.0 Q544.0,84 540.0,84 H96 Z"><title>Quark: 32k</title></path>
+<text class="v" x="552.0" y="77.5">32k</text>
+<text class="l" x="86" y="113.5" text-anchor="end">ejabberd</text>
+<path class="ejabberd" d="M96,98 H204.0 Q208.0,98 208.0,102.0 V116.0 Q208.0,120 204.0,120 H96 Z"><title>ejabberd: 8,000</title></path>
+<text class="v" x="216.0" y="113.5">8,000</text>
+<text class="l" x="86" y="149.5" text-anchor="end">Prosody</text>
+<path class="prosody" d="M96,134 H97.0 Q98.0,134 98.0,135.0 V155.0 Q98.0,156 97.0,156 H96 Z"><title>Prosody: 0.000</title></path>
+<text class="v" x="106.0" y="149.5">0.000</text>
+</svg>

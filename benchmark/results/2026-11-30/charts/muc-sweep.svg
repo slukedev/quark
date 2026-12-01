@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 380" width="720" height="380" role="img" aria-label="Group chats: slowest 1% vs offered load">
+<style>
+svg{--bg:#ffffff;--ink:#191919;--ink2:#666666;--grid:#e6e6e6;--quark:#257de0;--ejabberd:#f47230;--prosody:#00b894;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+@media (prefers-color-scheme: dark){svg{--bg:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#333333;--quark:#338ced;--ejabberd:#e76624;--prosody:#00a888}}
+.bg{fill:var(--bg)}.t{fill:var(--ink);font-size:15px;font-weight:600}.s{fill:var(--ink2);font-size:12px}
+.l{fill:var(--ink);font-size:13px}.v{fill:var(--ink);font-size:13px;font-variant-numeric:tabular-nums}
+.ax{fill:var(--ink2);font-size:11px;font-variant-numeric:tabular-nums}.g{stroke:var(--grid);stroke-width:1}
+.quark{fill:var(--quark);stroke:var(--quark)}.ejabberd{fill:var(--ejabberd);stroke:var(--ejabberd)}.prosody{fill:var(--prosody);stroke:var(--prosody)}
+.ln{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}.dash{stroke-dasharray:5 4}
+.ring{stroke:var(--bg);stroke-width:2}.slo{stroke:var(--ink2);stroke-width:1;stroke-dasharray:3 3}
+</style>
+<rect class="bg" width="720" height="380" rx="8"/>
+<text class="t" x="16" y="26">Group chats: slowest 1% vs offered load</text>
+<text class="s" x="16" y="45">p99 latency (ms) as the offered rate rises · dashed line: the 100 ms target</text>
+<line class="g" x1="64" x2="570" y1="332.0" y2="332.0"/>
+<text class="ax" x="56" y="336.0" text-anchor="end">1</text>
+<line class="g" x1="64" x2="570" y1="264.5" y2="264.5"/>
+<text class="ax" x="56" y="268.5" text-anchor="end">10</text>
+<line class="g" x1="64" x2="570" y1="197.0" y2="197.0"/>
+<text class="ax" x="56" y="201.0" text-anchor="end">100</text>
+<line class="g" x1="64" x2="570" y1="129.5" y2="129.5"/>
+<text class="ax" x="56" y="133.5" text-anchor="end">1,000</text>
+<line class="g" x1="64" x2="570" y1="62.0" y2="62.0"/>
+<text class="ax" x="56" y="66.0" text-anchor="end">10k</text>
+<text class="ax" x="64.0" y="350" text-anchor="middle">10</text>
+<text class="ax" x="118.3" y="350" text-anchor="middle">20</text>
+<text class="ax" x="190.0" y="350" text-anchor="middle">50</text>
+<text class="ax" x="244.3" y="350" text-anchor="middle">100</text>
+<text class="ax" x="298.6" y="350" text-anchor="middle">200</text>
+<text class="ax" x="370.4" y="350" text-anchor="middle">500</text>
+<text class="ax" x="424.6" y="350" text-anchor="middle">1,000</text>
+<text class="ax" x="478.9" y="350" text-anchor="middle">2,000</text>
+<text class="ax" x="550.7" y="350" text-anchor="middle">5,000</text>
+<text class="ax" x="317.0" y="368" text-anchor="middle">offered rate per second</text>
+<line class="slo" x1="64" x2="570" y1="197.0" y2="197.0"/>
+<path class="ln quark" d="M64.0,306.1 L135.8,305.4 L190.0,298.9 L244.3,308.1 L298.6,306.5 L352.9,303.5 L407.2,296.6 L461.4,285.1 L515.7,188.8 L570.0,97.3" style="fill:none"/>
+<circle class="quark ring" cx="64.0" cy="306.1" r="4"><title>Quark: 10.0/s offered, p99 2.42 ms</title></circle>
+<circle class="quark ring" cx="135.8" cy="305.4" r="4"><title>Quark: 25.0/s offered, p99 2.48 ms</title></circle>
+<circle class="quark ring" cx="190.0" cy="298.9" r="4"><title>Quark: 50.0/s offered, p99 3.09 ms</title></circle>
+<circle class="quark ring" cx="244.3" cy="308.1" r="4"><title>Quark: 100/s offered, p99 2.26 ms</title></circle>
+<circle class="quark ring" cx="298.6" cy="306.5" r="4"><title>Quark: 200/s offered, p99 2.38 ms</title></circle>
+<circle class="quark ring" cx="352.9" cy="303.5" r="4"><title>Quark: 400/s offered, p99 2.64 ms</title></circle>
+<circle class="quark ring" cx="407.2" cy="296.6" r="4"><title>Quark: 800/s offered, p99 3.34 ms</title></circle>
+<circle class="quark ring" cx="461.4" cy="285.1" r="4"><title>Quark: 1,600/s offered, p99 4.96 ms</title></circle>
+<circle class="quark ring" cx="515.7" cy="188.8" r="4"><title>Quark: 3,200/s offered, p99 132 ms</title></circle>
+<circle class="quark ring" cx="570.0" cy="97.3" r="4"><title>Quark: 6,400/s offered, p99 2,998 ms</title></circle>
+<path class="ln quark dash" d="M64.0,307.3 L135.8,293.9 L190.0,309.0 L244.3,310.8 L298.6,307.7 L352.9,305.4 L407.2,306.5 L461.4,293.4 L515.7,266.7 L570.0,103.3" style="fill:none"/>
+<circle class="quark ring" cx="64.0" cy="307.3" r="4"><title>Quark, history off: 10.0/s offered, p99 2.32 ms</title></circle>
+<circle class="quark ring" cx="135.8" cy="293.9" r="4"><title>Quark, history off: 25.0/s offered, p99 3.66 ms</title></circle>
+<circle class="quark ring" cx="190.0" cy="309.0" r="4"><title>Quark, history off: 50.0/s offered, p99 2.19 ms</title></circle>
+<circle class="quark ring" cx="244.3" cy="310.8" r="4"><title>Quark, history off: 100/s offered, p99 2.06 ms</title></circle>
+<circle class="quark ring" cx="298.6" cy="307.7" r="4"><title>Quark, history off: 200/s offered, p99 2.29 ms</title></circle>
+<circle class="quark ring" cx="352.9" cy="305.4" r="4"><title>Quark, history off: 400/s offered, p99 2.48 ms</title></circle>
+<circle class="quark ring" cx="407.2" cy="306.5" r="4"><title>Quark, history off: 800/s offered, p99 2.38 ms</title></circle>
+<circle class="quark ring" cx="461.4" cy="293.4" r="4"><title>Quark, history off: 1,600/s offered, p99 3.73 ms</title></circle>
+<circle class="quark ring" cx="515.7" cy="266.7" r="4"><title>Quark, history off: 3,200/s offered, p99 9.28 ms</title></circle>
+<circle class="quark ring" cx="570.0" cy="103.3" r="4"><title>Quark, history off: 6,400/s offered, p99 2,441 ms</title></circle>
+<path class="ln ejabberd" d="M64.0,273.9 L135.8,272.9 L190.0,275.7 L244.3,269.7 L298.6,254.9 L352.9,226.5 L407.2,81.9" style="fill:none"/>
+<circle class="ejabberd ring" cx="64.0" cy="273.9" r="4"><title>ejabberd: 10.0/s offered, p99 7.26 ms</title></circle>
+<circle class="ejabberd ring" cx="135.8" cy="272.9" r="4"><title>ejabberd: 25.0/s offered, p99 7.52 ms</title></circle>
+<circle class="ejabberd ring" cx="190.0" cy="275.7" r="4"><title>ejabberd: 50.0/s offered, p99 6.82 ms</title></circle>
+<circle class="ejabberd ring" cx="244.3" cy="269.7" r="4"><title>ejabberd: 100/s offered, p99 8.38 ms</title></circle>
+<circle class="ejabberd ring" cx="298.6" cy="254.9" r="4"><title>ejabberd: 200/s offered, p99 13.9 ms</title></circle>
+<circle class="ejabberd ring" cx="352.9" cy="226.5" r="4"><title>ejabberd: 400/s offered, p99 36.6 ms</title></circle>
+<circle class="ejabberd ring" cx="407.2" cy="81.9" r="4"><title>ejabberd: 800/s offered, p99 5,079 ms</title></circle>
+<path class="ln ejabberd" d="M64.0,267.1 L135.8,262.2 L190.0,260.8 L244.3,258.0 L298.6,239.9 L352.9,111.8" style="fill:none"/>
+<circle class="ejabberd ring" cx="64.0" cy="267.1" r="4"><title>ejabberd, SQLite: 10.0/s offered, p99 9.15 ms</title></circle>
+<circle class="ejabberd ring" cx="135.8" cy="262.2" r="4"><title>ejabberd, SQLite: 25.0/s offered, p99 10.8 ms</title></circle>
+<circle class="ejabberd ring" cx="190.0" cy="260.8" r="4"><title>ejabberd, SQLite: 50.0/s offered, p99 11.3 ms</title></circle>
+<circle class="ejabberd ring" cx="244.3" cy="258.0" r="4"><title>ejabberd, SQLite: 100/s offered, p99 12.5 ms</title></circle>
+<circle class="ejabberd ring" cx="298.6" cy="239.9" r="4"><title>ejabberd, SQLite: 200/s offered, p99 23.2 ms</title></circle>
+<circle class="ejabberd ring" cx="352.9" cy="111.8" r="4"><title>ejabberd, SQLite: 400/s offered, p99 1,827 ms</title></circle>
+<path class="ln ejabberd dash" d="M64.0,282.9 L135.8,278.6 L190.0,281.2 L244.3,276.6 L298.6,270.5 L352.9,247.6 L407.2,199.9 L461.4,73.4" style="fill:none"/>
+<circle class="ejabberd ring" cx="64.0" cy="282.9" r="4"><title>ejabberd, history off: 10.0/s offered, p99 5.34 ms</title></circle>
+<circle class="ejabberd ring" cx="135.8" cy="278.6" r="4"><title>ejabberd, history off: 25.0/s offered, p99 6.18 ms</title></circle>
+<circle class="ejabberd ring" cx="190.0" cy="281.2" r="4"><title>ejabberd, history off: 50.0/s offered, p99 5.66 ms</title></circle>
+<circle class="ejabberd ring" cx="244.3" cy="276.6" r="4"><title>ejabberd, history off: 100/s offered, p99 6.62 ms</title></circle>
+<circle class="ejabberd ring" cx="298.6" cy="270.5" r="4"><title>ejabberd, history off: 200/s offered, p99 8.16 ms</title></circle>
+<circle class="ejabberd ring" cx="352.9" cy="247.6" r="4"><title>ejabberd, history off: 400/s offered, p99 17.8 ms</title></circle>
+<circle class="ejabberd ring" cx="407.2" cy="199.9" r="4"><title>ejabberd, history off: 800/s offered, p99 90.6 ms</title></circle>
+<circle class="ejabberd ring" cx="461.4" cy="73.4" r="4"><title>ejabberd, history off: 1,600/s offered, p99 6,783 ms</title></circle>
+<path class="ln prosody" d="M64.0,191.9 L135.8,194.7" style="fill:none"/>
+<circle class="prosody ring" cx="64.0" cy="191.9" r="4"><title>Prosody: 10.0/s offered, p99 119 ms</title></circle>
+<circle class="prosody ring" cx="135.8" cy="194.7" r="4"><title>Prosody: 25.0/s offered, p99 108 ms</title></circle>
+<path class="ln prosody dash" d="M64.0,194.5 L135.8,203.4 L190.0,198.6 L244.3,196.5" style="fill:none"/>
+<circle class="prosody ring" cx="64.0" cy="194.5" r="4"><title>Prosody, history off: 10.0/s offered, p99 109 ms</title></circle>
+<circle class="prosody ring" cx="135.8" cy="203.4" r="4"><title>Prosody, history off: 25.0/s offered, p99 80.4 ms</title></circle>
+<circle class="prosody ring" cx="190.0" cy="198.6" r="4"><title>Prosody, history off: 50.0/s offered, p99 94.7 ms</title></circle>
+<circle class="prosody ring" cx="244.3" cy="196.5" r="4"><title>Prosody, history off: 100/s offered, p99 102 ms</title></circle>
+<circle class="ejabberd" cx="584" cy="73.4" r="4"/>
+<text class="l" x="594" y="77.9">ejabberd, history off</text>
+<circle class="ejabberd" cx="584" cy="88.4" r="4"/>
+<text class="l" x="594" y="92.9">ejabberd</text>
+<circle class="quark" cx="584" cy="103.4" r="4"/>
+<text class="l" x="594" y="107.9">Quark</text>
+<circle class="quark" cx="584" cy="118.4" r="4"/>
+<text class="l" x="594" y="122.9">Quark, history off</text>
+<circle class="ejabberd" cx="584" cy="133.4" r="4"/>
+<text class="l" x="594" y="137.9">ejabberd, SQLite</text>
+<circle class="prosody" cx="584" cy="194.7" r="4"/>
+<text class="l" x="594" y="199.2">Prosody</text>
+<circle class="prosody" cx="584" cy="209.7" r="4"/>
+<text class="l" x="594" y="214.2">Prosody, history off</text>
+</svg>
