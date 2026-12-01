@@ -255,6 +255,13 @@ On top of what's under [At a glance](#at-a-glance):
 - Stranger filter: link-carrying messages from unknown remote senders are rate-limited and never
   wake phones.
 
+## Performance
+
+Against ejabberd and Prosody on the same machine, with default settings, Quark led every test:
+65× and 12× faster message round trips, about 20× the sign-ins, 31× to 737× the history pages,
+and an eighth of ejabberd's memory per connection. The method, every number and how to run it
+are in [benchmark/](benchmark/README.md).
+
 ## Tested with
 
 Besides its own protocol suite (about 600 tests that drive a real server over the wire), Quark is
@@ -283,6 +290,7 @@ its version.
 | `crates/server` | the server and the `quark` binary |
 | `crates/mcp` | MCP tools |
 | `crates/testkit` | a real server on random ports plus a raw client; the protocol test suite lives in `crates/testkit/tests` |
+| `benchmark` | the comparison with ejabberd and Prosody: load generator, orchestrator, results |
 
 More in [docs/architecture.md](docs/architecture.md), [docs/config.md](docs/config.md) and
 [docs/testing.md](docs/testing.md).
