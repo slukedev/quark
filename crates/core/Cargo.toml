@@ -18,7 +18,20 @@ thiserror = "2"
 tokio = { version = "1", features = ["io-util"] }
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "html_reports"] }
 tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+
+[[bench]]
+name = "xml"
+harness = false
+
+[[bench]]
+name = "jid"
+harness = false
+
+[[bench]]
+name = "stanza"
+harness = false
 
 [lints]
 workspace = true
