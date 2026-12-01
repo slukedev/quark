@@ -425,6 +425,8 @@ pub(super) async fn read_loop(mut r: Box<dyn StanzaReader>, tx: mpsc::Sender<Rea
             }
             Err(XmlError::Restricted) => ReaderEvent::Gone(Gone::Error(StreamError::new("restricted-xml"))),
             Err(XmlError::Malformed(_) | XmlError::InvalidNamespace) => ReaderEvent::Gone(Gone::Error(StreamError::new("not-well-formed"))),
+            // RFC 6120 §11.6.
+            Err(XmlError::Encoding) => ReaderEvent::Gone(Gone::Error(StreamError::new("unsupported-encoding"))),
         };
         let done = matches!(ev, ReaderEvent::Gone(_));
         if tx.send(ev).await.is_err() || done {

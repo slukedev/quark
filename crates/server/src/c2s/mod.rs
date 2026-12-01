@@ -605,6 +605,7 @@ impl Negotiation {
                 Err(XmlError::Restricted) => Some(StreamError::new("restricted-xml")),
                 Err(XmlError::InvalidNamespace) => Some(StreamError::new("invalid-namespace")),
                 Err(XmlError::Malformed(_)) => Some(StreamError::new("not-well-formed")),
+                Err(XmlError::Encoding) => Some(StreamError::new("unsupported-encoding")),
             };
             // A stream error goes inside a stream: send our header first if we haven't yet
             // (RFC 6120 §4.9.1.2).
@@ -641,7 +642,9 @@ impl Negotiation {
         let to = StreamEvent::open_attr(attrs, "to")
             .map(|t| Jid::domain_jid(t).map_or_else(|_| t.to_ascii_lowercase(), |j| j.domain().to_string()));
         let fallback = self.srv.hosts().first().map(|h| h.domain.clone()).unwrap_or_default();
-        let from = to.clone().unwrap_or_else(|| fallback.clone());
+        // Never echo a domain we don't serve: before a host-unknown error, `from` must be one of
+        // ours or empty (RFC 6120 §4.9.1.3).
+        let from = to.clone().filter(|d| self.srv.host(d).is_some()).unwrap_or_else(|| fallback.clone());
         // Our header goes `to` the client's bare JID when it named one (RFC 6120 §4.7.2), and
         // before any error (§4.9.1.2).
         let client = StreamEvent::open_attr(attrs, "from").and_then(|f| Jid::parse(f).ok()).filter(|j| j.node().is_some());
@@ -748,6 +751,11 @@ impl Negotiation {
                     return Err(None);
                 }
                 Ok(None)
+            }
+            // A stanza before negotiation is done ends the stream with not-authorized
+            // (RFC 6120 §4.3.5), TLS or not.
+            (ns::CLIENT, "message" | "presence" | "iq") if !t.secure() && cfg.tls.require_c2s => {
+                Err(Some(StreamError::with_text("not-authorized", "Use TLS first (STARTTLS).")))
             }
             _ if !t.secure() && cfg.tls.require_c2s && el.ns() != ns::TLS => Err(Some(StreamError::with_text(
                 "policy-violation",

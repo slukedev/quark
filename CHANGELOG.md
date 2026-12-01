@@ -125,6 +125,23 @@
 - docs/interop.md has notes for Pidgin (calls need a `_stun._udp` record; file transfer is limited
   by `c2s_bytes_per_sec`) and Trillian, and lists Dino with the legacy OMEMO apps.
 
+### Standards
+
+- New `xmpp-conformance` crate: a black-box suite of 168 tests that checks a server on the wire
+  against RFC 6120, 6121, 7590 and 7622 and the server XEPs in the XMPP Compliance Suites
+  (XEP-0479). `cargo test --workspace` runs it against Quark at the advanced level; with
+  `XMPP_DOMAIN` set it tests any other server. See crates/conformance/README.md.
+- A stanza sent before STARTTLS on a server that requires TLS now ends the stream with
+  `<not-authorized/>` instead of `<policy-violation/>` (RFC 6120 §4.3.5).
+- A stream opened to a domain Quark doesn't serve gets a header `from` one of Quark's own
+  domains before the `<host-unknown/>` error, instead of echoing the unknown name
+  (RFC 6120 §4.9.1.3).
+- Bytes that aren't UTF-8 end the stream with `<unsupported-encoding/>` instead of
+  `<not-well-formed/>` (RFC 6120 §11.6), on client and server streams.
+- An inbound `subscribed`, `unsubscribe` or `unsubscribed` reaches the account's devices before
+  the roster push it causes, so clients can tell the contact's answer from a change made on
+  another device (RFC 6121 §3.1.6, §3.2.3, §3.3.3).
+
 ## 0.4.0 - 2026-11-28
 
 ### Updates
