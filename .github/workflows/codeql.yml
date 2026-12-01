@@ -1,0 +1,78 @@
+name: CodeQL
+# Static analysis for every language in the repository, with the broadest query suite and
+# Quark's own queries for the Rust server (.github/codeql). Results land in the Security tab and
+# as annotations on pull requests. This replaces GitHub's default setup, which must be turned
+# off in the repository settings for these results to be accepted.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly, so new upstream queries run against code that has not changed.
+    - cron: "17 5 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The server: crates/core, crates/server, crates/mcp and crates/testkit.
+          - language: rust
+            build-mode: none
+          # The dashboard in web/.
+          - language: javascript-typescript
+            build-mode: none
+          # The workflows themselves: injection, untrusted checkouts, excessive permissions.
+          - language: actions
+            build-mode: none
+          # The benchmark harness in benchmark/xmpp-bench.
+          - language: go
+            build-mode: manual
+          - language: python
+            build-mode: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        if: matrix.language == 'go'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: benchmark/xmpp-bench/loadgen/go.mod
+          cache: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          config-file: ./.github/codeql/codeql-config.yml
+          # Quark's own Rust queries run on top of the suite in the config file.
+          queries: ${{ matrix.language == 'rust' && '+./.github/codeql/quark-rust/quark.qls' || '' }}
+
+      - name: Build the load generator
+        if: matrix.language == 'go'
+        working-directory: benchmark/xmpp-bench/loadgen
+        run: go build ./...
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
