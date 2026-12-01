@@ -90,8 +90,8 @@ Each result is the median of 3 rounds, each from the same starting state. Result
 moved by more than 10% between rounds, but none of the conclusions depend on it: in every test
 above, Quark's worst round beat the other server's best round.
 The steady-rate tests double the rate at each step, so a "highest rate" is accurate to within
-a factor of 2. Two more complete runs on fresh setups are in progress to check run-to-run
-agreement; their results and a comparison will be added in [results/](results/).
+a factor of 2. To check how well separate runs agree, run the suite again and compare the
+folders with `./bench.py compare results/<run1> results/<run2>`.
 
 This machine is smaller than a typical server: 2 CPUs per server, a 2.1 GHz cloud CPU. Absolute
 numbers will be higher on real hardware; the ratios are what carries over, and even those
