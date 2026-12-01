@@ -16,8 +16,3 @@ paths-ignore:
   - target
   - docs
   - benchmark/xmpp-bench/results
-
-query-filters:
-  # Advisory-only notes from the quality suite that add noise without pointing at defects.
-  - exclude:
-      tags contain: readability

@@ -36,34 +36,55 @@ predicate onAsyncRuntime(AstNode n) {
   )
 }
 
-/** Holds if `n` is inside a `mod tests` block, where blocking setup is harmless. */
-predicate inTestModule(AstNode n) {
+/**
+ * Holds if `n` is test code, where blocking setup is harmless: a `mod tests` block, a `tests/`
+ * directory or the test harness crate.
+ */
+predicate isTestCode(AstNode n) {
   exists(Module m | m.getName().getText() = "tests" | n.getParentNode+() = m)
+  or
+  n.getLocation().getFile().getRelativePath().regexpMatch("(?:.*/)?tests/.*|crates/testkit/.*")
 }
 
-/** Gets a description of why the function at canonical path `path` blocks. */
+/**
+ * Gets a description of why the function at canonical path `path` blocks. Standard-library
+ * items live in internal modules (`std::thread::functions::sleep`), so each pattern allows
+ * extra path segments between the public module and the item.
+ */
 bindingset[path]
 string blockingReason(string path) {
-  path.regexpMatch("(?:<)?std::thread::sleep(?:>)?.*") and result = "sleeps the thread"
+  path.regexpMatch("std::thread(?:::\\w+)*::sleep(?:_ms|_until)?") and result = "sleeps the thread"
   or
-  path.regexpMatch(".*\\bstd::fs::.*") and result = "does blocking file I/O"
+  // Free functions in std::fs all touch the file system. Builder setters and metadata accessors
+  // (OpenOptions::write, Metadata::len, ...) do not, so only the calls that do I/O count.
+  (
+    path.regexpMatch("std::fs(?:::\\w+)*::[a-z_]+")
+    or
+    path.regexpMatch("<std::fs(?:::\\w+)*::File(?: as [^>]+)?>::.*")
+    or
+    path.regexpMatch("<std::fs(?:::\\w+)*::(?:OpenOptions|DirBuilder)(?: as [^>]+)?>::(?:open|create)")
+    or
+    path.regexpMatch("<std::fs(?:::\\w+)*::DirEntry(?: as [^>]+)?>::(?:metadata|file_type)")
+  ) and
+  result = "does blocking file I/O"
   or
-  path.regexpMatch(".*\\bstd::net::(?:TcpStream|TcpListener|UdpSocket)\\b.*") and
+  path.regexpMatch("<std::net(?:::\\w+)*::(?:TcpStream|TcpListener|UdpSocket)(?: as [^>]+)?>::.*") and
+  not path.regexpMatch(".*::(?:local_addr|peer_addr|set_\\w+|take_error|try_clone|as_raw_fd|into_raw_fd|from_raw_fd|nodelay|ttl)") and
   result = "does blocking network I/O"
   or
-  path.regexpMatch(".*\\bstd::net::(?:ToSocketAddrs|addr)\\b.*to_socket_addrs.*") and
+  path.regexpMatch(".*\\bstd::net(?:::\\w+)*::ToSocketAddrs\\b.*::to_socket_addrs") and
   result = "does a blocking DNS lookup"
   or
-  path.regexpMatch(".*\\bstd::process::(?:Command|Child)\\b.*::(?:output|status|wait|wait_with_output)") and
+  path.regexpMatch("<std::process(?:::\\w+)*::(?:Command|Child)(?: as [^>]+)?>::(?:output|status|wait|wait_with_output)") and
   result = "waits for a child process"
   or
-  path.regexpMatch(".*\\bstd::sync::mpsc::Receiver\\b.*::recv(?:_timeout)?") and
+  path.regexpMatch("<std::sync(?:::\\w+)*::Receiver(?:<[^>]*>)?(?: as [^>]+)?>::(?:recv|recv_timeout|iter)") and
   result = "blocks on a channel receive"
   or
-  path.regexpMatch(".*\\bstd::thread::JoinHandle\\b.*::join") and
+  path.regexpMatch("<std::thread(?:::\\w+)*::JoinHandle(?:<[^>]*>)?(?: as [^>]+)?>::join") and
   result = "blocks until a thread finishes"
   or
-  path.regexpMatch(".*\\bstd::io::(?:stdin|Stdin\\b.*::read_line)") and
+  path.regexpMatch("<std::io(?:::\\w+)*::Stdin(?: as [^>]+)?>::(?:read_line|lines|read_to_string)") and
   result = "blocks reading standard input"
 }
 
@@ -73,7 +94,7 @@ where
   path = target.getCanonicalPath() and
   reason = blockingReason(path) and
   onAsyncRuntime(call) and
-  not inTestModule(call)
+  not isTestCode(call)
 select call,
   "This call to " + path + " " + reason +
     " on the async runtime. Use the tokio equivalent or tokio::task::spawn_blocking."

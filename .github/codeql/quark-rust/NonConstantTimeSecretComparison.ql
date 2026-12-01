@@ -14,12 +14,20 @@
  */
 
 import rust
-import codeql.rust.security.SensitiveData
+import codeql.concepts.internal.SensitiveDataHeuristics
 
 /** A name that, on its own, says the value is secret. */
 bindingset[name]
 predicate secretName(string name) {
-  name.regexpMatch("(?i)(?:.*_)?(?:token|secret|password|passwd|hmac|mac|signature|proof|credential)s?(?:_.*)?") and
+  (
+    name.regexpMatch("(?i)(?:.*_)?(?:token|secret|password|passwd|hmac|mac|signature|proof|credential)s?(?:_.*)?")
+    or
+    // The shared heuristics CodeQL uses for passwords, API keys and secrets.
+    HeuristicNames::nameIndicatesSensitiveData(name,
+      [SensitiveDataClassification::password(), SensitiveDataClassification::secret()])
+  ) and
+  // Settings about a secret (min_password, max_token_age) are not secrets.
+  not name.regexpMatch("(?i)(?:min|max|allow|require|need)_.*") and
   // Names that talk about a secret rather than hold one.
   not name.regexpMatch("(?i).*(?:_len|_count|_kind|_type|_name|_id|_at|_path|_file|_ttl|_expiry|_expires|_enabled)$")
 }
@@ -31,8 +39,6 @@ Expr underlying(Expr e) {
   result = underlying(e.(RefExpr).getExpr())
   or
   result = underlying(e.(PrefixExpr).getExpr())
-  or
-  result = underlying(e.(ParenExpr).getExpr())
   or
   exists(MethodCallExpr m | m = e |
     m.getIdentifier().getText() =
@@ -51,12 +57,7 @@ predicate isSecret(Expr e) {
     or
     secretName(u.(MethodCallExpr).getIdentifier().getText())
     or
-    secretName(u.(CallExpr).getStaticTarget().(Function).getName().getText())
-    or
-    exists(SensitiveData s | s.asExpr() = u |
-      s.getClassification() =
-        [SensitiveDataClassification::password(), SensitiveDataClassification::secret()]
-    )
+    secretName(u.(Call).getStaticTarget().(Function).getName().getText())
   )
 }
 
@@ -68,9 +69,11 @@ predicate isPublicConstant(Expr e) {
   underlying(e).(PathExpr).getPath().getText().regexpMatch("None|[A-Z][A-Z0-9_]*|.*::[A-Z]\\w*")
 }
 
-/** Holds if `n` is inside a `mod tests` block. */
-predicate inTestModule(AstNode n) {
+/** Holds if `n` is test code: a `mod tests` block, a `tests/` directory or the test harness. */
+predicate isTestCode(AstNode n) {
   exists(Module m | m.getName().getText() = "tests" | n.getParentNode+() = m)
+  or
+  n.getLocation().getFile().getRelativePath().regexpMatch("(?:.*/)?tests/.*|crates/testkit/.*")
 }
 
 from BinaryExpr cmp, Expr secret
@@ -79,7 +82,7 @@ where
   secret = cmp.getAnOperand() and
   isSecret(secret) and
   not isPublicConstant(cmp.getAnOperand()) and
-  not inTestModule(cmp)
+  not isTestCode(cmp)
 select cmp,
   "This comparison of the secret $@ stops at the first differing byte, which leaks timing. Use subtle::ConstantTimeEq::ct_eq.",
   secret, secret.toString()
