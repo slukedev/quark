@@ -7,8 +7,9 @@ queries:
   - uses: security-and-quality
 
 # Code that never ships or never faces the network. Scanning it only produces alerts nobody acts
-# on. The Rust test harness (crates/testkit) stays in, since it drives the real server.
+# on: crates/testkit alone held 650+ hard-coded test passwords.
 paths-ignore:
+  - crates/testkit
   - web/e2e
   - web/mock
   - web/dist
@@ -16,3 +17,10 @@ paths-ignore:
   - target
   - docs
   - benchmark/xmpp-bench/results
+
+query-filters:
+  # Every hit in Quark is a test fixture inside a `mod tests` block (which paths-ignore cannot
+  # reach), a salt buffer filled from the RNG right after, or the deliberate dummy hash that
+  # evens out login timing for unknown accounts. Real keys come from config or the RNG.
+  - exclude:
+      id: rust/hard-coded-cryptographic-value
