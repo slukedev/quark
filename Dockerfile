@@ -21,6 +21,8 @@ FROM rust:1-slim-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml clippy.toml ./
 COPY crates crates
+# A workspace member (the benchmark's load generator); the image doesn't build it.
+COPY benchmark/loadgen benchmark/loadgen
 COPY --from=web /src/web/dist web/dist
 # What the binary says it is (`quark build-info`); CI passes them, a local build is `dev`.
 ARG QUARK_COMMIT=

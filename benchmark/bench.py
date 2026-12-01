@@ -11,8 +11,8 @@
 
 Each server runs alone in Docker on its own CPU cores, the load generator runs natively on the
 other cores, and before every round each server is put back to the same starting state, so
-earlier rounds (a growing archive, say) can't make later ones slower. Needs Docker, Go 1.24+,
-Python 3.10+ and, for --quark-source, Rust. See README.md.
+earlier rounds (a growing archive, say) can't make later ones slower. Needs Docker, Rust and
+Python 3.10+. See README.md.
 """
 from __future__ import annotations
 
@@ -317,8 +317,8 @@ def start(v: Variant, host: Host) -> str:
     ip = container_ip(v)
     # One real sign-in proves the server takes clients, not just admin commands.
     for _ in range(60):
-        p = subprocess.run([str(loadgen_bin()), "-addr", f"{ip}:5222", "-domain", v.domain, "-scenario", "login",
-                            "-users", "1", "-concurrency", "1", "-label", "ready"], capture_output=True, text=True)
+        p = subprocess.run([str(loadgen_bin()), "--addr", f"{ip}:5222", "--domain", v.domain, "--scenario", "login",
+                            "--users", "1", "--concurrency", "1", "--label", "ready"], capture_output=True, text=True)
         if p.returncode == 0 and '"failures":0' in p.stdout:
             return ip
         time.sleep(1)
@@ -334,8 +334,11 @@ def loadgen_bin() -> Path:
 
 
 def build_loadgen() -> None:
+    """The load generator is a crate in this workspace (benchmark/loadgen)."""
     BUILD.mkdir(exist_ok=True)
-    subprocess.run(["go", "build", "-trimpath", "-o", str(loadgen_bin()), "."], cwd=HERE / "loadgen", check=True)
+    env = dict(os.environ, CARGO_TARGET_DIR=str(BUILD / "target"))
+    subprocess.run(["cargo", "build", "--release", "--locked", "-p", "xmppbench"], cwd=REPO, env=env, check=True)
+    shutil.copy2(BUILD / "target/release/xmppbench", loadgen_bin())
 
 
 def build_quark() -> None:
@@ -434,6 +437,18 @@ class Sampler:
         self._stop.set()
         self._t.join()
 
+    def wait_idle(self, below_pct: float = 5.0, quiet_s: float = 2.0, limit_s: float = 60.0) -> float:
+        """Waits until the server has used under `below_pct` of a core for `quiet_s` seconds, so
+        work left over from one test (an archive still being written, say) doesn't land on the
+        next. Returns how long it waited."""
+        start = time.time()
+        while time.time() - start < limit_s:
+            time.sleep(quiet_s)
+            s = [x for x in self.samples if x[0] >= time.time() - quiet_s]
+            if len(s) >= 2 and 100 * (s[-1][1] - s[0][1]) / max(1e-9, s[-1][0] - s[0][0]) < below_pct:
+                break
+        return time.time() - start
+
     def rss_now(self) -> float:
         return self._rss()
 
@@ -481,49 +496,49 @@ def scenarios(profile: str) -> list[Scenario]:
     # can be several seconds with 5,000 messages in flight.
     sat_warm = "3s" if q else "8s"
     sat_dur = "8s" if q else ("40s" if f else "20s")
-    sweep = ["-step", step, "-warmup", warm, "-slo", "100"]
+    sweep = ["--step", step, "--warmup", warm, "--slo", "100"]
     login_users = "500" if q else "2000"
     s = [
         Scenario("login-plain", "Sign-ins, password sent as is (SASL PLAIN), 100 at once",
-                 ["-scenario", "login", "-mech", "PLAIN", "-users", login_users, "-concurrency", "100"], "base+sqlite"),
+                 ["--scenario", "login", "--mech", "PLAIN", "--users", login_users, "--concurrency", "100"], "base+sqlite"),
         Scenario("login-scram", "Sign-ins, strongest SCRAM each server offers, 100 at once",
-                 ["-scenario", "login", "-mech", "auto", "-users", login_users, "-concurrency", "100"], "base+sqlite"),
+                 ["--scenario", "login", "--mech", "auto", "--users", login_users, "--concurrency", "100"], "base+sqlite"),
         Scenario("latency", "Message round trip at light load: 10 conversations, 1 message in flight each",
-                 ["-scenario", "pingpong", "-first", str(R_MSG), "-pairs", "10", "-window", "1", "-duration", dur, "-warmup", warm]),
+                 ["--scenario", "pingpong", "--first", str(R_MSG), "--pairs", "10", "--window", "1", "--duration", dur, "--warmup", warm]),
         Scenario("throughput-100", "Messages/s: 100 conversations, 10 in flight each",
-                 ["-scenario", "pingpong", "-first", str(R_MSG), "-pairs", "100", "-window", "10", "-duration", sat_dur, "-warmup", sat_warm]),
+                 ["--scenario", "pingpong", "--first", str(R_MSG), "--pairs", "100", "--window", "10", "--duration", sat_dur, "--warmup", sat_warm]),
         Scenario("throughput-500", "Messages/s: 500 conversations, 10 in flight each",
-                 ["-scenario", "pingpong", "-first", str(R_MSG), "-pairs", "500", "-window", "10", "-duration", sat_dur, "-warmup", sat_warm]),
+                 ["--scenario", "pingpong", "--first", str(R_MSG), "--pairs", "500", "--window", "10", "--duration", sat_dur, "--warmup", sat_warm]),
         Scenario("throughput-4k", "Messages/s with 4 KB messages: 50 conversations, 10 in flight each",
-                 ["-scenario", "pingpong", "-first", str(R_MSG), "-pairs", "50", "-window", "10", "-body", "4096", "-duration", sat_dur, "-warmup", sat_warm]),
+                 ["--scenario", "pingpong", "--first", str(R_MSG), "--pairs", "50", "--window", "10", "--body", "4096", "--duration", sat_dur, "--warmup", sat_warm]),
         Scenario("rate", "Fixed-rate one-to-one messaging: highest rate with p99 under 100 ms and nothing lost",
-                 ["-scenario", "rate", "-first", str(R_MSG), "-pairs", "100",
-                  "-rates", "250,500,1000,2000,4000,8000,16000,32000,64000,128000"] + sweep),
+                 ["--scenario", "rate", "--first", str(R_MSG), "--pairs", "100",
+                  "--rates", "250,500,1000,2000,4000,8000,16000,32000,64000,128000"] + sweep),
         # 2,000 people, so even the top step is 3.2 posts a second each: Quark limits a group chat
         # member to 4 a second (a flood protection that can't be turned off), and a test that
         # crossed it would measure the limit, not the server.
         Scenario("muc", "Group chats: 100 rooms of 20 people, every post delivered to all 20",
-                 ["-scenario", "muc", "-first", str(R_MUC), "-rooms", "100", "-members", "20", "-concurrency", "100",
-                  "-rates", "10,25,50,100,200,400,800,1600,3200,6400"] + sweep),
+                 ["--scenario", "muc", "--first", str(R_MUC), "--rooms", "100", "--members", "20", "--concurrency", "100",
+                  "--rates", "10,25,50,100,200,400,800,1600,3200,6400"] + sweep),
         Scenario("presence", "Presence: a status change reaches 20 contacts",
-                 ["-scenario", "presence", "-first", str(R_PRESENCE), "-users", str(PRESENCE_USERS), "-contacts", str(CONTACTS),
-                  "-rates", "25,50,100,200,400,800,1600,3200,6400"] + sweep, "base"),
+                 ["--scenario", "presence", "--first", str(R_PRESENCE), "--users", str(PRESENCE_USERS), "--contacts", str(CONTACTS),
+                  "--rates", "25,50,100,200,400,800,1600,3200,6400"] + sweep, "base"),
         Scenario("iq", "Server pings (XEP-0199): 50 clients, 10 in flight each",
-                 ["-scenario", "iq", "-first", str(R_MSG), "-users", "50", "-window", "10", "-duration", dur, "-warmup", warm], "base"),
+                 ["--scenario", "iq", "--first", str(R_MSG), "--users", "50", "--window", "10", "--duration", dur, "--warmup", warm], "base"),
         Scenario("history", "History catch-up (XEP-0313): 20 people page back 50 messages at a time",
-                 ["-scenario", "mam", "-first", str(R_MAM), "-queriers", str(MAM_QUERIERS), "-archive", str(MAM_ARCHIVE),
-                  "-page", "50", "-fill", "never", "-duration", dur, "-warmup", warm], "history"),
+                 ["--scenario", "mam", "--first", str(R_MAM), "--queriers", str(MAM_QUERIERS), "--archive", str(MAM_ARCHIVE),
+                  "--page", "50", "--fill", "never", "--duration", dur, "--warmup", warm], "history"),
         Scenario("offline", "Offline messages: 50 people sign in to 50 waiting messages each",
-                 ["-scenario", "offline", "-first", str(R_OFFLINE), "-queriers", "50", "-offline", "50", "-rounds", "1" if q else "3"],
+                 ["--scenario", "offline", "--first", str(R_OFFLINE), "--queriers", "50", "--offline", "50", "--rounds", "1" if q else "3"],
                  "base+sqlite"),
         Scenario("resume", "Reconnecting phones: stream resumption (XEP-0198), 200 at a time",
-                 ["-scenario", "resume", "-first", str(R_MSG), "-users", "200", "-concurrency", "50", "-rounds", "2" if q else "3"], "base"),
+                 ["--scenario", "resume", "--first", str(R_MSG), "--users", "200", "--concurrency", "50", "--rounds", "2" if q else "3"], "base"),
         Scenario("mixed", "A day on a community server: 1,000 people online, 200 messages/s, 50 pings/s",
-                 ["-scenario", "mixed", "-first", str(R_MSG), "-users", "1000", "-rate", "200", "-iq-rate", "50",
-                  "-duration", "20s" if q else ("60s" if f else "40s"), "-warmup", warm]),
+                 ["--scenario", "mixed", "--first", str(R_MSG), "--users", "1000", "--rate", "200", "--iq-rate", "50",
+                  "--duration", "20s" if q else ("60s" if f else "40s"), "--warmup", warm]),
         Scenario("idle", "Memory: 5,000 people signed in and idle",
-                 ["-scenario", "idle", "-users", "2000" if q else str(USERS), "-concurrency", "200",
-                  "-duration", "15s" if q else "30s"], "base"),
+                 ["--scenario", "idle", "--users", "2000" if q else str(USERS), "--concurrency", "200",
+                  "--duration", "15s" if q else "30s"], "base"),
     ]
     return s
 
@@ -539,8 +554,8 @@ def applies(sc: Scenario, v: Variant) -> bool:
 
 
 def run_loadgen(v: Variant, ip: str, sc: Scenario, host: Host, sampler_box: list, logf) -> list[dict]:
-    cmd = ["taskset", "-c", host.loadgen_cpus, str(loadgen_bin()), "-addr", f"{ip}:5222", "-domain", v.domain,
-           "-label", f"{v.name}/{sc.id}", "-muc-domain", v.muc] + sc.args
+    cmd = ["taskset", "-c", host.loadgen_cpus, str(loadgen_bin()), "--addr", f"{ip}:5222", "--domain", v.domain,
+           "--label", f"{v.name}/{sc.id}", "--muc-domain", v.muc] + sc.args
     logf.write(f"$ {' '.join(cmd)}\n")
     logf.flush()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=logf, text=True)
@@ -576,12 +591,12 @@ def setup(args) -> None:
         launch(v, host)
         create_users(v, USERS)
         ip = start(v, host)  # restart, so settings and users are loaded the normal way
-        lg = [str(loadgen_bin()), "-addr", f"{ip}:5222", "-domain", v.domain, "-label", f"{v.name}/setup"]
-        sh(*lg, "-scenario", "presence-setup", "-first", str(R_PRESENCE), "-users", str(PRESENCE_USERS),
-           "-contacts", str(CONTACTS), capture=False)
+        lg = [str(loadgen_bin()), "--addr", f"{ip}:5222", "--domain", v.domain, "--label", f"{v.name}/setup"]
+        sh(*lg, "--scenario", "presence-setup", "--first", str(R_PRESENCE), "--users", str(PRESENCE_USERS),
+           "--contacts", str(CONTACTS), capture=False)
         if v.archive:
-            sh(*lg, "-scenario", "mam", "-first", str(R_MAM), "-queriers", str(MAM_QUERIERS), "-archive",
-               str(MAM_ARCHIVE), "-fill", "always", "-duration", "1s", "-warmup", "0s", capture=False)
+            sh(*lg, "--scenario", "mam", "--first", str(R_MAM), "--queriers", str(MAM_QUERIERS), "--archive",
+               str(MAM_ARCHIVE), "--fill", "always", "--duration", "1s", "--warmup", "0s", capture=False)
         stop(v)
         for suffix in v.volumes:
             copy_volume(v.vol(suffix), v.vol(suffix, golden=True))
@@ -596,9 +611,9 @@ def check_state(v: Variant, host: Host) -> None:
         return
     restore(v)
     ip = start(v, host)
-    out = sh(str(loadgen_bin()), "-addr", f"{ip}:5222", "-domain", v.domain, "-label", f"{v.name}/check",
-             "-scenario", "mam", "-first", str(R_MAM), "-queriers", str(MAM_QUERIERS), "-archive", str(MAM_ARCHIVE),
-             "-fill", "never", "-duration", "1s", "-warmup", "0s")
+    out = sh(str(loadgen_bin()), "--addr", f"{ip}:5222", "--domain", v.domain, "--label", f"{v.name}/check",
+             "--scenario", "mam", "--first", str(R_MAM), "--queriers", str(MAM_QUERIERS), "--archive", str(MAM_ARCHIVE),
+             "--fill", "never", "--duration", "1s", "--warmup", "0s")
     stop(v)
     r = json.loads(out.splitlines()[-1])
     seen = r.get("archive_seen", -1)
@@ -711,8 +726,8 @@ def run(args) -> None:
                         raw.write(json.dumps(r) + "\n")
                     raw.flush()
                     summary = next((x for x in lines if x.get("kind") == "summary"), lines[-1] if lines else {})
-                    log(f"  {sc.id}: {short(summary)}")
-                    time.sleep(3)  # let the server settle
+                    waited = sampler.wait_idle()
+                    log(f"  {sc.id}: {short(summary)}" + (f" (server busy {waited:.0f}s after)" if waited > 5 else ""))
                 sampler.stop()
                 stop(v)
     finally:

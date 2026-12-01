@@ -5,8 +5,8 @@ test, or running it yourself.
 
 ## Run it
 
-You need Linux, Docker, Go 1.24 or newer, Python 3.10 or newer, and Rust to build Quark from
-this checkout.
+You need Linux, Docker, Rust (the load generator and Quark are built from this checkout) and
+Python 3.10 or newer.
 
 ```bash
 cd benchmark
@@ -32,9 +32,9 @@ the rest. Each server is capped at 4 GB of memory.
 For a quick look at one server without the orchestrator, the load generator runs on its own:
 
 ```bash
-(cd loadgen && go build -o ../.build/xmppbench .)
-.build/xmppbench -addr 172.18.0.2:5222 -domain quark.bench -scenario rate -pairs 100 -rates 1000,5000,20000
-.build/xmppbench -h    # every flag
+cargo run --release -p xmppbench -- --addr 172.18.0.2:5222 --domain quark.bench --scenario rate --pairs 100 --rates 1000,5000,20000
+cargo run --release -p xmppbench -- --help    # every flag
+cargo test -p xmppbench                       # the framer, histograms and SCRAM against the RFC vectors
 ```
 
 ## What makes the numbers trustworthy
@@ -43,6 +43,9 @@ For a quick look at one server without the orchestrator, the load generator runs
   message archives once, then keeps a copy of its data volumes. Before every round the copy is
   restored, so an archive that grew in round 1 can't slow down round 2, and every server starts
   from the same 5,000 accounts and 20,000 archived messages.
+- **No test inherits another's work.** Between tests the orchestrator waits until the server
+  has been idle (under 5% of a core for 2 seconds), so an archive still being written after a
+  throughput test can't slow down the next one.
 - **One server at a time.** Only the server being measured is running, pinned to its own cores
   with a memory cap. The load generator runs natively (no Docker networking in the way) on the
   other cores, so the two never compete for a CPU.
@@ -51,9 +54,10 @@ For a quick look at one server without the orchestrator, the load generator runs
   rounds differ by more than 10%.
 - **Real clients.** Every client signs in the way a chat app does: TCP, STARTTLS, TLS 1.3, SASL,
   resource binding and initial presence, waiting for its own presence to come back. The load
-  generator is a small Go program with no dependencies. It reads stanzas with a hand-written
-  framer instead of a full XML parser, so it can keep up with the fastest server, and the report
-  flags any test where it was busier than 90% of its CPUs.
+  generator (`loadgen/`, the `xmppbench` crate) is written in Rust on Tokio and rustls, and
+  shares no code with Quark. It reads stanzas with a small hand-written framer instead of a full
+  XML parser, so it can keep up with the fastest server, and the report flags any test where it
+  was busier than 90% of its CPUs.
 - **Every stanza is counted.** Latency tests check that what was sent arrived. Lost messages,
   duplicate deliveries, short history pages and failed sign-ins are reported next to the speed.
 - **No coordinated omission.** The rate tests (`rate`, `muc`, `presence`) send on a fixed
@@ -129,8 +133,9 @@ VM flags for ejabberd, no database tuning for any of them.
 
 ## Adding a test
 
-1. Add a scenario to `loadgen/scenarios.go` (or a new file) and register it in `main.go`. Call
-   `measured(start, end)` around the measured part and `emit(...)` once with the results.
+1. Add a scenario to `loadgen/src/scenarios.rs` and to the `match` in `run`. Call
+   `ctx.out.measured(start, end)` around the measured part and `ctx.out.emit(json!(...))` once
+   with the results.
 2. Add it to `scenarios()` in `bench.py`, with the variants it applies to.
 3. Add its metrics to `METRICS` in `report/report.py`; mark the headline one `key=True`.
 4. If it needs accounts set up in advance, give it its own user range and do the setup in

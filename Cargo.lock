@@ -3485,6 +3485,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmppbench"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "hmac",
+ "pbkdf2",
+ "rustls",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "yasna"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
