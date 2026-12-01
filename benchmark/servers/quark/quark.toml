@@ -1,0 +1,16 @@
+# Benchmark copy of Quark: stock settings except the per-client limits below.
+[server]
+data_dir = "/var/lib/quark"
+log = "info"
+
+[[host]]
+domain = "quark.bench"
+admins = ["admin@quark.bench"]
+
+# All load comes from one address, which would trip the per-address sign-in limit when 100
+# clients sign in at once, and the per-client traffic limit (64 KiB/s) would throttle the
+# throughput tests. The other servers' equivalents are lifted the same way (see README).
+[limits]
+c2s_bytes_per_sec = 100000000
+max_unauthenticated = 100000
+max_unauthenticated_per_ip = 100000

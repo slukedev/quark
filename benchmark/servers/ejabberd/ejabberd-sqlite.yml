@@ -35,6 +35,13 @@ hosts:
 
 loglevel: info
 
+# Benchmark variant: everything (accounts, rosters, archive) in SQLite, the SQL backend
+# ejabberd's stock config recommends for MAM, and the same engine Quark uses.
+sql_type: sqlite
+sql_database: /opt/ejabberd/database/ejabberd.db
+default_db: sql
+auth_method: sql
+
 ## If you already have certificates, list them here
 # certfiles:
 #  - /etc/letsencrypt/live/domain.tld/fullchain.pem
@@ -47,7 +54,7 @@ certfiles:
 listen:
   -
     port: PORT_C2S
-    ip: "::"
+    ip: "0.0.0.0"  # benchmark: IPv4, works where Docker has no IPv6
     module: ejabberd_c2s
     max_stanza_size: 262144
     shaper: c2s_shaper
@@ -55,7 +62,7 @@ listen:
     starttls_required: STARTTLS_REQUIRED
   -
     port: PORT_C2S_TLS
-    ip: "::"
+    ip: "0.0.0.0"  # benchmark: IPv4, works where Docker has no IPv6
     module: ejabberd_c2s
     max_stanza_size: 262144
     shaper: c2s_shaper
@@ -63,13 +70,13 @@ listen:
     tls: true
   -
     port: PORT_S2S
-    ip: "::"
+    ip: "0.0.0.0"  # benchmark: IPv4, works where Docker has no IPv6
     module: ejabberd_s2s_in
     max_stanza_size: 524288
     shaper: s2s_shaper
   -
     port: PORT_HTTP_TLS
-    ip: "::"
+    ip: "0.0.0.0"  # benchmark: IPv4, works where Docker has no IPv6
     module: ejabberd_http
     tls: true
     request_handlers:
@@ -81,14 +88,14 @@ listen:
       /websocket: ejabberd_http_ws
   -
     port: PORT_HTTP
-    ip: "::"
+    ip: "0.0.0.0"  # benchmark: IPv4, works where Docker has no IPv6
     module: ejabberd_http
     request_handlers:
       /admin: ejabberd_web_admin
       /.well-known/acme-challenge: ejabberd_acme
   -
     port: PORT_BROWSER
-    ip: "::"
+    ip: "0.0.0.0"  # benchmark: IPv4, works where Docker has no IPv6
     module: ejabberd_http
     request_handlers:
       /: ejabberd_web_admin
@@ -101,7 +108,7 @@ listen:
       /ctl: ejabberd_ctl
   -
     port: PORT_STUN
-    ip: "::"
+    ip: "0.0.0.0"  # benchmark: IPv4, works where Docker has no IPv6
     transport: udp
     module: ejabberd_stun
     use_turn: true
@@ -113,11 +120,16 @@ listen:
     # turn_ipv6_address: "2001:db8::3"
   -
     port: PORT_MQTT
-    ip: "::"
+    ip: "0.0.0.0"  # benchmark: IPv4, works where Docker has no IPv6
     module: mod_mqtt
     backlog: 1000
 
 s2s_use_starttls: optional
+
+# Benchmark: no automatic Let's Encrypt requests for the made-up domain. Where the request
+# can't connect, ejabberd sometimes shuts itself down while starting.
+acme:
+  auto: false
 
 acl:
   local:
