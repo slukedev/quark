@@ -295,16 +295,19 @@ def stop(v: Variant) -> None:
 
 
 def launch(v: Variant, host: Host) -> None:
-    """Starts the container and waits for it. ejabberd with SQLite sometimes shuts itself down on
-    its very first start while it creates its schema; a second start always works."""
-    for attempt in range(3):
+    """Starts the container and waits for it. ejabberd sometimes restarts its listeners right
+    after starting while the old socket still holds the port, and its supervisor then stops the
+    whole application ("address already in use", then "Application ejabberd exited"). It's a
+    startup race, not load: another start works."""
+    attempts = 6
+    for attempt in range(attempts):
         stop(v)
         docker(*run_args(v, host))
         try:
             wait_ready(v)
             return
         except RuntimeError as e:
-            if attempt == 2:
+            if attempt == attempts - 1:
                 raise
             log(f"{v.container} didn't start ({str(e).splitlines()[0]}); trying again")
 

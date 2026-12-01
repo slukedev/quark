@@ -109,7 +109,10 @@ All the load comes from one machine, so per-client and per-address protections w
 the protection, not the server. Each server's were lifted the same way:
 
 - **ejabberd:** `c2s_shaper` (3 KB/s per client) set to `none`. Listeners bound to IPv4
-  (`0.0.0.0` instead of `::`) so it also starts where Docker has no IPv6.
+  (`0.0.0.0` instead of `::`) so it also starts where Docker has no IPv6, and automatic Let's
+  Encrypt requests off (`acme: auto: false`; the made-up domain can't get a certificate). Its
+  image sometimes stops itself while starting (a listener restart race); `bench.py` notices and
+  starts it again, which never affects a measurement.
 - **Prosody:** the per-client rate limit (10 KB/s) raised to 100 MB/s. Started directly as its
   user, because the image's entrypoint goes through `runuser`, whose PAM limits cut open files to
   1,024 and make stock Prosody fail past about 1,000 clients. A group chat component
