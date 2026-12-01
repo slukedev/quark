@@ -1,0 +1,23 @@
+name: Quark CodeQL config
+
+# security-and-quality is the widest standard suite: every security query in security-extended
+# (lower-precision ones included) plus the maintainability and reliability checks. Quark is a
+# public network server holding people's messages, so the extra findings are worth triaging.
+queries:
+  - uses: security-and-quality
+
+# Code that never ships or never faces the network. Scanning it only produces alerts nobody acts
+# on. The Rust test harness (crates/testkit) stays in, since it drives the real server.
+paths-ignore:
+  - web/e2e
+  - web/mock
+  - web/dist
+  - "**/node_modules"
+  - target
+  - docs
+  - benchmark/xmpp-bench/results
+
+query-filters:
+  # Advisory-only notes from the quality suite that add noise without pointing at defects.
+  - exclude:
+      tags contain: readability

@@ -1,0 +1,2 @@
+# Quark's own Rust queries, added on top of security-and-quality by .github/workflows/codeql.yml.
+- queries: .
