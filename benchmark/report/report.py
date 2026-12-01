@@ -246,9 +246,11 @@ def main(d: Path | str) -> None:
             w(r)
         w("")
 
-    headline("Headline: default settings",
-             "Each server as it ships, history on. Medians over every round; ✱ marks a result whose rounds\n"
-             "differed by more than 10%.", ("quark", "ejabberd", "prosody"), True)
+    rounds = env.get("repeat", 0)
+    how = ("One round, so there's no spread to mark." if rounds == 1 else
+           "Medians over every round; ✱ marks a result whose rounds\ndiffered by more than 10%.")
+    headline("Headline: default settings", "Each server as it ships, history on. " + how,
+             ("quark", "ejabberd", "prosody"), True)
     headline("History off: routing only",
              "The same servers with message history turned off, which measures how fast each one moves\n"
              "stanzas between people.", ("quark-nohistory", "ejabberd-nohistory", "prosody-nohistory"), False)

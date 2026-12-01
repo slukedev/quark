@@ -258,8 +258,8 @@ On top of what's under [At a glance](#at-a-glance):
 ## Performance
 
 Against ejabberd and Prosody on the same machine, with default settings, Quark led every test:
-62× and 16× faster message round trips, 20× the sign-ins, 25× to 544× the history pages, and a
-sixth of ejabberd's memory per connection. The method, every number and how to run it
+65× and 12× faster message round trips, about 20× the sign-ins, 31× to 737× the history pages,
+and an eighth of ejabberd's memory per connection. The method, every number and how to run it
 are in [benchmark/](benchmark/README.md).
 
 ## Tested with
